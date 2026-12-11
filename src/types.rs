@@ -1,0 +1,848 @@
+//! Resource types shared by every fleetr crate: Node, Pod, Deployment.
+//!
+//! The JSON produced by [`to_canonical_json`] is the canonical form: field
+//! order is fixed by the struct definitions, maps are sorted (`BTreeMap`),
+//! and every field is always emitted. Unknown fields are rejected on input,
+//! because the server must not silently drop what a client sent.
+//!
+//! Validation never panics; it returns every problem found as a
+//! [`ValidationError`] with a JSON-style path such as `spec.replicas`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// The kind of a resource, used in `dependsOn` references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Kind {
+    Node,
+    Pod,
+    Deployment,
+}
+
+/// The condition a dependency must reach. Only `Ready` exists in Phase 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Condition {
+    Ready,
+}
+
+/// "Start only after `kind/name` reaches `condition`."
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DependsOn {
+    pub kind: Kind,
+    pub name: String,
+    pub condition: Condition,
+}
+
+/// Metadata common to all resources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ObjectMeta {
+    pub name: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Store revision of the last write; 0 means "not stored yet".
+    /// Writes compare it for optimistic concurrency.
+    #[serde(default)]
+    pub resource_version: u64,
+    #[serde(default)]
+    pub depends_on: Vec<DependsOn>,
+}
+
+/// Compute and memory amounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Resources {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+}
+
+/// How to check a container's health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum Probe {
+    Tcp { port: u16 },
+    Http { path: String, port: u16 },
+    Exec { command: Vec<String> },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Container {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub resources: Resources,
+    #[serde(default)]
+    pub readiness: Option<Probe>,
+    #[serde(default)]
+    pub liveness: Option<Probe>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSpec {
+    pub capacity: Resources,
+    #[serde(default)]
+    pub unschedulable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeStatus {
+    #[serde(default)]
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Node {
+    pub metadata: ObjectMeta,
+    pub spec: NodeSpec,
+    #[serde(default)]
+    pub status: NodeStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PodSpec {
+    pub containers: Vec<Container>,
+    /// Set by the scheduler's bind; `None` means unscheduled.
+    #[serde(default)]
+    pub node_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PodPhase {
+    #[default]
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PodStatus {
+    #[serde(default)]
+    pub phase: PodPhase,
+    #[serde(default)]
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Pod {
+    pub metadata: ObjectMeta,
+    pub spec: PodSpec,
+    #[serde(default)]
+    pub status: PodStatus,
+}
+
+/// Labels and spec stamped onto every Pod a Deployment creates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PodTemplate {
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    pub spec: PodSpec,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentSpec {
+    /// Signed so that a negative input is a validation error, not a parse error.
+    pub replicas: i64,
+    /// Pods whose labels contain all of these belong to the Deployment.
+    pub selector: BTreeMap<String, String>,
+    pub template: PodTemplate,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentStatus {
+    #[serde(default)]
+    pub replicas: u64,
+    #[serde(default)]
+    pub ready_replicas: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Deployment {
+    pub metadata: ObjectMeta,
+    pub spec: DeploymentSpec,
+    #[serde(default)]
+    pub status: DeploymentStatus,
+}
+
+/// Why a field is invalid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// Not a DNS label: 1-63 chars of `[a-z0-9-]`, alphanumeric at both ends.
+    InvalidName(String),
+    Empty,
+    Duplicate(String),
+    Negative(i64),
+    InvalidPort,
+    /// HTTP probe paths must start with `/`.
+    InvalidPath(String),
+    /// Selector label missing from (or different in) the Pod template.
+    SelectorMismatch(String),
+    SelfDependency,
+    UnknownReference {
+        kind: Kind,
+        name: String,
+    },
+    /// A dependency cycle, as `Kind/name` steps; the first step is repeated at the end.
+    Cycle(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    /// JSON-style location, e.g. `spec.template.spec.containers[0].name`.
+    pub path: String,
+    pub reason: Reason,
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}", self.path, self.reason)
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+/// Serialize to the canonical JSON form.
+pub fn to_canonical_json<T: Serialize>(value: &T) -> String {
+    // Only plain structs, string-keyed maps and scalars: serialization cannot fail.
+    serde_json::to_string(value).expect("resource types always serialize")
+}
+
+/// Parse the canonical JSON form (unknown fields are rejected).
+pub fn from_json<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
+struct Errors(Vec<ValidationError>);
+
+impl Errors {
+    fn push(&mut self, path: impl Into<String>, reason: Reason) {
+        self.0.push(ValidationError {
+            path: path.into(),
+            reason,
+        });
+    }
+
+    fn name(&mut self, path: impl Into<String>, name: &str) {
+        if !is_dns_label(name) {
+            self.push(path, Reason::InvalidName(name.to_string()));
+        }
+    }
+
+    fn finish(self) -> Result<(), Vec<ValidationError>> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(self.0)
+        }
+    }
+}
+
+/// 1-63 chars of `[a-z0-9-]`, starting and ending with an alphanumeric.
+pub fn is_dns_label(s: &str) -> bool {
+    let ok_char = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let b = s.as_bytes();
+    (1..=63).contains(&b.len())
+        && ok_char(b[0])
+        && ok_char(b[b.len() - 1])
+        && b.iter().all(|&c| ok_char(c) || c == b'-')
+}
+
+fn validate_meta(e: &mut Errors, kind: Kind, m: &ObjectMeta) {
+    e.name("metadata.name", &m.name);
+    for k in m.labels.keys() {
+        e.name(format!("metadata.labels[{k}]"), k);
+    }
+    for (i, d) in m.depends_on.iter().enumerate() {
+        let path = format!("metadata.dependsOn[{i}]");
+        e.name(format!("{path}.name"), &d.name);
+        if d.kind == kind && d.name == m.name {
+            e.push(path, Reason::SelfDependency);
+        }
+    }
+}
+
+fn validate_labels(e: &mut Errors, path: &str, labels: &BTreeMap<String, String>) {
+    for k in labels.keys() {
+        e.name(format!("{path}[{k}]"), k);
+    }
+}
+
+fn validate_probe(e: &mut Errors, path: String, p: &Probe) {
+    match p {
+        Probe::Tcp { port } if *port == 0 => e.push(path, Reason::InvalidPort),
+        Probe::Http { port, .. } if *port == 0 => e.push(path, Reason::InvalidPort),
+        Probe::Http { path: p, .. } if !p.starts_with('/') => {
+            e.push(path, Reason::InvalidPath(p.clone()))
+        }
+        Probe::Exec { command } if command.is_empty() => e.push(path, Reason::Empty),
+        _ => {}
+    }
+}
+
+fn validate_pod_spec(e: &mut Errors, path: &str, s: &PodSpec) {
+    if s.containers.is_empty() {
+        e.push(format!("{path}.containers"), Reason::Empty);
+    }
+    let mut seen = BTreeSet::new();
+    for (i, c) in s.containers.iter().enumerate() {
+        let cp = format!("{path}.containers[{i}]");
+        e.name(format!("{cp}.name"), &c.name);
+        if !seen.insert(&c.name) {
+            e.push(format!("{cp}.name"), Reason::Duplicate(c.name.clone()));
+        }
+        if c.image.is_empty() {
+            e.push(format!("{cp}.image"), Reason::Empty);
+        }
+        if let Some(p) = &c.readiness {
+            validate_probe(e, format!("{cp}.readiness"), p);
+        }
+        if let Some(p) = &c.liveness {
+            validate_probe(e, format!("{cp}.liveness"), p);
+        }
+    }
+    if let Some(n) = &s.node_name {
+        e.name(format!("{path}.nodeName"), n);
+    }
+}
+
+impl Node {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Node, &self.metadata);
+        e.finish()
+    }
+}
+
+impl Pod {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Pod, &self.metadata);
+        validate_pod_spec(&mut e, "spec", &self.spec);
+        e.finish()
+    }
+}
+
+impl Deployment {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Deployment, &self.metadata);
+        let s = &self.spec;
+        if s.replicas < 0 {
+            e.push("spec.replicas", Reason::Negative(s.replicas));
+        }
+        if s.selector.is_empty() {
+            e.push("spec.selector", Reason::Empty);
+        }
+        validate_labels(&mut e, "spec.selector", &s.selector);
+        validate_labels(&mut e, "spec.template.labels", &s.template.labels);
+        for (k, v) in &s.selector {
+            if s.template.labels.get(k) != Some(v) {
+                e.push("spec.selector", Reason::SelectorMismatch(k.clone()));
+            }
+        }
+        validate_pod_spec(&mut e, "spec.template.spec", &s.template.spec);
+        e.finish()
+    }
+}
+
+/// Check `dependsOn` across a set of objects (e.g. one applied manifest
+/// plus what is already stored): every reference must name an object in
+/// the set, and the graph must be acyclic.
+///
+/// Errors are reported per object as `<Kind>/<name>.metadata.dependsOn[i]`;
+/// each cycle is reported once, at the object where it was first closed.
+pub fn validate_dependencies<'a>(
+    objects: impl IntoIterator<Item = (Kind, &'a ObjectMeta)>,
+) -> Result<(), Vec<ValidationError>> {
+    let graph: BTreeMap<(Kind, &str), &ObjectMeta> = objects
+        .into_iter()
+        .map(|(k, m)| ((k, m.name.as_str()), m))
+        .collect();
+    let mut e = Errors(Vec::new());
+
+    for (&(kind, name), m) in &graph {
+        for (i, d) in m.depends_on.iter().enumerate() {
+            if !graph.contains_key(&(d.kind, d.name.as_str())) {
+                e.push(
+                    format!("{kind:?}/{name}.metadata.dependsOn[{i}]"),
+                    Reason::UnknownReference {
+                        kind: d.kind,
+                        name: d.name.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    // Iterative DFS with three colours; a back edge to a node on the stack is a cycle.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Colour {
+        White,
+        Grey,
+        Black,
+    }
+    let mut colour: BTreeMap<(Kind, &str), Colour> =
+        graph.keys().map(|&k| (k, Colour::White)).collect();
+    for &root in graph.keys() {
+        if colour[&root] != Colour::White {
+            continue;
+        }
+        // Stack of (node, index of the next dependsOn edge to follow).
+        let mut stack: Vec<((Kind, &str), usize)> = vec![(root, 0)];
+        colour.insert(root, Colour::Grey);
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            let deps = &graph[&node].depends_on;
+            if *next == deps.len() {
+                colour.insert(node, Colour::Black);
+                stack.pop();
+                continue;
+            }
+            let i = *next;
+            *next += 1;
+            let target = (deps[i].kind, deps[i].name.as_str());
+            // Self-dependency is reported by the per-object validate().
+            if target == node {
+                continue;
+            }
+            match colour.get(&target) {
+                Some(Colour::White) => {
+                    colour.insert(target, Colour::Grey);
+                    stack.push((target, 0));
+                }
+                Some(Colour::Grey) => {
+                    let start = stack.iter().position(|&(n, _)| n == target).unwrap();
+                    let mut cycle: Vec<String> = stack[start..]
+                        .iter()
+                        .map(|&((k, n), _)| format!("{k:?}/{n}"))
+                        .collect();
+                    cycle.push(format!("{:?}/{}", target.0, target.1));
+                    e.push(
+                        format!("{:?}/{}.metadata.dependsOn[{i}]", node.0, node.1),
+                        Reason::Cycle(cycle),
+                    );
+                }
+                // Black: already fully explored. None: unknown, reported above.
+                _ => {}
+            }
+        }
+    }
+    e.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn meta(name: &str) -> ObjectMeta {
+        ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn dep(kind: Kind, name: &str) -> DependsOn {
+        DependsOn {
+            kind,
+            name: name.into(),
+            condition: Condition::Ready,
+        }
+    }
+
+    fn container(name: &str) -> Container {
+        Container {
+            name: name.into(),
+            image: "oci:test-workload".into(),
+            ..Default::default()
+        }
+    }
+
+    fn deployment(name: &str) -> Deployment {
+        Deployment {
+            metadata: meta(name),
+            spec: DeploymentSpec {
+                replicas: 2,
+                selector: labels(&[("app", name)]),
+                template: PodTemplate {
+                    labels: labels(&[("app", name), ("tier", "web")]),
+                    spec: PodSpec {
+                        containers: vec![Container {
+                            readiness: Some(Probe::Http {
+                                path: "/healthz".into(),
+                                port: 8080,
+                            }),
+                            liveness: Some(Probe::Tcp { port: 8080 }),
+                            env: labels(&[("DB_URL", "tcp://db:5432")]),
+                            resources: Resources {
+                                cpu_millis: 250,
+                                memory_bytes: 256 << 20,
+                            },
+                            ..container("main")
+                        }],
+                        node_name: None,
+                    },
+                },
+            },
+            status: Default::default(),
+        }
+    }
+
+    fn reasons(r: Result<(), Vec<ValidationError>>) -> Vec<(String, Reason)> {
+        r.err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.path, e.reason))
+            .collect()
+    }
+
+    #[test]
+    fn round_trip_is_stable_for_all_kinds() {
+        let mut d = deployment("api");
+        d.metadata.depends_on = vec![dep(Kind::Deployment, "db")];
+        d.metadata.resource_version = 42;
+        let pod = Pod {
+            metadata: meta("api-1"),
+            spec: PodSpec {
+                containers: vec![Container {
+                    readiness: Some(Probe::Exec {
+                        command: vec!["/check".into()],
+                    }),
+                    ..container("c")
+                }],
+                node_name: Some("n1".into()),
+            },
+            status: PodStatus {
+                phase: PodPhase::Running,
+                ready: true,
+            },
+        };
+        let node = Node {
+            metadata: meta("n1"),
+            spec: NodeSpec {
+                capacity: Resources {
+                    cpu_millis: 4000,
+                    memory_bytes: 8 << 30,
+                },
+                unschedulable: true,
+            },
+            status: NodeStatus { ready: true },
+        };
+        fn check<T>(v: &T)
+        where
+            T: Serialize + for<'de> Deserialize<'de> + PartialEq + fmt::Debug,
+        {
+            let json = to_canonical_json(v);
+            let back: T = from_json(&json).unwrap();
+            assert_eq!(&back, v);
+            assert_eq!(
+                to_canonical_json(&back),
+                json,
+                "canonical form is a fixed point"
+            );
+        }
+        check(&d);
+        check(&pod);
+        check(&node);
+    }
+
+    #[test]
+    fn canonical_form_is_independent_of_input_order_and_defaults() {
+        // Keys out of order, optional fields omitted.
+        let a = r#"{"spec":{"capacity":{"memoryBytes":2,"cpuMillis":1}},
+                    "metadata":{"labels":{"z":"1","a":"2"},"name":"n1"}}"#;
+        let b = r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,
+                    "dependsOn":[]},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},
+                    "unschedulable":false},"status":{"ready":false}}"#;
+        let a: Node = from_json(a).unwrap();
+        let b: Node = from_json(b).unwrap();
+        assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
+        assert_eq!(
+            to_canonical_json(&a),
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"dependsOn":[]},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false}}"#
+        );
+    }
+
+    #[test]
+    fn unknown_fields_and_negative_unsigned_are_parse_errors() {
+        assert!(from_json::<Node>(
+            r#"{"metadata":{"name":"n"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}},"extra":1}"#
+        )
+        .is_err());
+        assert!(from_json::<Resources>(r#"{"cpuMillis":-1,"memoryBytes":1}"#).is_err());
+        let p: Probe = from_json(r#"{"tcp":{"port":5432}}"#).unwrap();
+        assert_eq!(p, Probe::Tcp { port: 5432 });
+    }
+
+    #[test]
+    fn valid_objects_pass() {
+        assert_eq!(deployment("api").validate(), Ok(()));
+        let mut d = deployment("api");
+        d.spec.replicas = 0;
+        assert_eq!(
+            d.validate(),
+            Ok(()),
+            "replicas = 0 is allowed (scale to zero)"
+        );
+    }
+
+    #[test]
+    fn dns_label_rules() {
+        for ok in ["a", "a-b", "a1", "0", &"x".repeat(63)] {
+            assert!(is_dns_label(ok), "{ok}");
+        }
+        for bad in ["", "-a", "a-", "A", "a_b", "a.b", "é", &"x".repeat(64)] {
+            assert!(!is_dns_label(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn deployment_errors_are_structured_and_all_reported() {
+        let mut d = deployment("Bad_Name");
+        d.spec.replicas = -1;
+        d.spec.selector = labels(&[("app", "other")]);
+        d.spec.template.spec.containers.push(container("main"));
+        d.spec.template.spec.containers[1].image.clear();
+        d.spec.template.spec.containers[0].readiness = Some(Probe::Http {
+            path: "healthz".into(),
+            port: 80,
+        });
+        d.spec.template.spec.containers[0].liveness = Some(Probe::Tcp { port: 0 });
+        d.metadata.depends_on = vec![dep(Kind::Deployment, "Bad_Name")];
+        let c = "spec.template.spec.containers";
+        assert_eq!(
+            reasons(d.validate()),
+            vec![
+                (
+                    "metadata.name".into(),
+                    Reason::InvalidName("Bad_Name".into())
+                ),
+                (
+                    "metadata.dependsOn[0].name".into(),
+                    Reason::InvalidName("Bad_Name".into())
+                ),
+                ("metadata.dependsOn[0]".into(), Reason::SelfDependency),
+                ("spec.replicas".into(), Reason::Negative(-1)),
+                (
+                    "spec.selector".into(),
+                    Reason::SelectorMismatch("app".into())
+                ),
+                (
+                    format!("{c}[0].readiness"),
+                    Reason::InvalidPath("healthz".into())
+                ),
+                (format!("{c}[0].liveness"), Reason::InvalidPort),
+                (format!("{c}[1].name"), Reason::Duplicate("main".into())),
+                (format!("{c}[1].image"), Reason::Empty),
+            ]
+        );
+        assert!(d.validate().unwrap_err()[0]
+            .to_string()
+            .starts_with("metadata.name: "));
+    }
+
+    #[test]
+    fn pod_and_node_errors() {
+        let pod = Pod {
+            metadata: ObjectMeta {
+                labels: labels(&[("Bad", "x")]),
+                ..meta("p")
+            },
+            spec: PodSpec {
+                containers: vec![],
+                node_name: Some("".into()),
+            },
+            status: Default::default(),
+        };
+        assert_eq!(
+            reasons(pod.validate()),
+            vec![
+                (
+                    "metadata.labels[Bad]".into(),
+                    Reason::InvalidName("Bad".into())
+                ),
+                ("spec.containers".into(), Reason::Empty),
+                ("spec.nodeName".into(), Reason::InvalidName("".into())),
+            ]
+        );
+        let node = Node {
+            metadata: meta("-n"),
+            ..Default::default()
+        };
+        assert_eq!(
+            reasons(node.validate()),
+            vec![("metadata.name".into(), Reason::InvalidName("-n".into()))]
+        );
+        let mut d = deployment("d");
+        d.spec.selector.clear();
+        assert_eq!(
+            reasons(d.validate()),
+            vec![("spec.selector".into(), Reason::Empty)]
+        );
+    }
+
+    fn with_deps(name: &str, deps: &[(Kind, &str)]) -> ObjectMeta {
+        ObjectMeta {
+            depends_on: deps.iter().map(|&(k, n)| dep(k, n)).collect(),
+            ..meta(name)
+        }
+    }
+
+    #[test]
+    fn dependencies_dag_passes_including_diamond() {
+        use Kind::*;
+        let a = with_deps("a", &[(Deployment, "b"), (Deployment, "c")]);
+        let b = with_deps("b", &[(Deployment, "d")]);
+        let c = with_deps("c", &[(Deployment, "d"), (Pod, "d")]);
+        let d = meta("d");
+        let pd = meta("d");
+        let objs = [
+            (Deployment, &a),
+            (Deployment, &b),
+            (Deployment, &c),
+            (Deployment, &d),
+            (Pod, &pd),
+        ];
+        assert_eq!(validate_dependencies(objs), Ok(()));
+    }
+
+    #[test]
+    fn dependencies_unknown_reference_includes_kind() {
+        use Kind::*;
+        let a = with_deps("a", &[(Pod, "b")]);
+        let b = meta("b"); // a Deployment named b, not a Pod
+        assert_eq!(
+            reasons(validate_dependencies([(Deployment, &a), (Deployment, &b)])),
+            vec![(
+                "Deployment/a.metadata.dependsOn[0]".into(),
+                Reason::UnknownReference {
+                    kind: Pod,
+                    name: "b".into()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn dependencies_cycles_are_detected_with_path() {
+        use Kind::*;
+        // a -> b -> c -> a, plus an independent 2-cycle x <-> y, plus self-loop s.
+        let a = with_deps("a", &[(Deployment, "b")]);
+        let b = with_deps("b", &[(Deployment, "c")]);
+        let c = with_deps("c", &[(Deployment, "a")]);
+        let x = with_deps("x", &[(Pod, "y")]);
+        let y = with_deps("y", &[(Deployment, "x")]);
+        let s = with_deps("s", &[(Deployment, "s")]);
+        let errs = reasons(validate_dependencies([
+            (Deployment, &c),
+            (Deployment, &b),
+            (Deployment, &a),
+            (Deployment, &x),
+            (Pod, &y),
+            (Deployment, &s),
+        ]));
+        let cyc = |v: &[&str]| Reason::Cycle(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            errs,
+            vec![
+                // Kind order (Pod < Deployment) makes the DFS start at Pod/y.
+                (
+                    "Deployment/x.metadata.dependsOn[0]".into(),
+                    cyc(&["Pod/y", "Deployment/x", "Pod/y"])
+                ),
+                (
+                    "Deployment/c.metadata.dependsOn[0]".into(),
+                    cyc(&[
+                        "Deployment/a",
+                        "Deployment/b",
+                        "Deployment/c",
+                        "Deployment/a"
+                    ])
+                ),
+            ],
+            "self-loops are left to validate()"
+        );
+    }
+
+    #[test]
+    fn dependencies_random_graphs_match_reachability_oracle() {
+        // Deterministic xorshift; no external RNG dependency.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..500 {
+            let n = 1 + rnd(7) as usize;
+            let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+            let mut adj = vec![vec![false; n]; n];
+            let metas: Vec<ObjectMeta> = (0..n)
+                .map(|i| {
+                    let mut m = meta(&names[i]);
+                    for j in 0..n {
+                        if i != j && rnd(4) == 0 {
+                            adj[i][j] = true;
+                            m.depends_on.push(dep(Kind::Deployment, &names[j]));
+                        }
+                    }
+                    m
+                })
+                .collect();
+            // Oracle: transitive closure (Floyd-Warshall); cyclic iff some i reaches itself.
+            let mut reach = adj.clone();
+            for k in 0..n {
+                for i in 0..n {
+                    for j in 0..n {
+                        reach[i][j] |= reach[i][k] && reach[k][j];
+                    }
+                }
+            }
+            let cyclic = (0..n).any(|i| reach[i][i]);
+            let r = validate_dependencies(metas.iter().map(|m| (Kind::Deployment, m)));
+            assert_eq!(r.is_err(), cyclic, "adj = {adj:?}");
+            for e in r.err().unwrap_or_default() {
+                let Reason::Cycle(path) = e.reason else {
+                    panic!("unexpected {e}")
+                };
+                // Every reported cycle is a real closed walk along edges.
+                assert_eq!(path.first(), path.last());
+                for w in path.windows(2) {
+                    let idx = |s: &str| {
+                        names
+                            .iter()
+                            .position(|n| s == format!("Deployment/{n}"))
+                            .unwrap()
+                    };
+                    assert!(adj[idx(&w[0])][idx(&w[1])], "{path:?}");
+                }
+            }
+        }
+    }
+}

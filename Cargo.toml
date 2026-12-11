@@ -4,3 +4,7 @@ version = "0.0.0"
 edition = "2021"
 description = "API server: revision-based watch, optimistic concurrency, follower-to-leader write forwarding, audit metadata."
 publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
