@@ -13,11 +13,20 @@
 //! - `POST /v1/audit` with an [`AuditFilter`] body returns `[AuditEntry]`.
 //!
 //! Errors carry a JSON [`ClientError`] body.
+//!
+//! Two modes. [`Server::new`] serves one local [`Api`]. [`Server::replicated`] serves a
+//! cluster [`Member`](crate::cluster::Member): writes go through `Member::submit` and the
+//! handler waits for the replicated outcome; reads of the latest state wait for a
+//! linearizable read point; reads at a revision or time, watches and audit use the local
+//! replica store. The host drives the member with [`Server::tick`] and
+//! [`Server::deliver`] and sends the envelopes that arrive on the outbox channel, so this
+//! module still opens no peer sockets.
 
-use crate::api::{Api, Audit, Error, Event, Resource, Watch};
-use crate::types::{Deployment, Kind, Node, Pod};
+use crate::api::{Api, Audit, Error, Event, Reader, Resource, Watch};
+use crate::cluster::{Envelope, Host, Out, ReqId, Write};
+use crate::types::{to_canonical_json, Deployment, Kind, Node, Pod};
 use bytes::Bytes;
-use fleetr_store::{AuditOp, AuditQuery, Revision};
+use fleetr_store::{AuditOp, AuditQuery, Revision, Store};
 use http_body::{Body, Frame};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -26,14 +35,15 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const REASON_HEADER: &str = "x-fleetr-reason";
@@ -49,6 +59,9 @@ pub enum ClientError {
     BadRequest(String),
     /// Connection, TLS or protocol failure (never sent by the server).
     Transport(String),
+    /// A replicated server could not complete the request in time, e.g. no leader or no
+    /// quorum. The request may still apply later; read before retrying a write.
+    Unavailable(String),
 }
 
 /// One line of a watch stream.
@@ -100,9 +113,54 @@ pub enum At {
     TimeMs(u64),
 }
 
-/// Shared server state: the Api plus a revision signal that wakes watch streams.
+/// How long a replicated write or linearizable read waits for the cluster.
+const CLUSTER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A replicated member plus the requests waiting on it.
+struct Replicated {
+    host: Box<dyn Host>,
+    outbox: mpsc::UnboundedSender<Envelope>,
+    writes: BTreeMap<ReqId, oneshot::Sender<Result<Revision, Error>>>,
+    reads: BTreeMap<ReqId, oneshot::Sender<Revision>>,
+}
+
+impl Replicated {
+    /// Forward a call's messages to the host's outbox and wake the requests it finished.
+    fn settle(&mut self, out: Out) {
+        for env in out.messages {
+            // A closed outbox means the host is shutting down; the requests time out.
+            let _ = self.outbox.send(env);
+        }
+        for (req, result) in out.writes {
+            if let Some(tx) = self.writes.remove(&req) {
+                let _ = tx.send(result);
+            }
+        }
+        for (req, rev) in out.reads {
+            if let Some(tx) = self.reads.remove(&req) {
+                let _ = tx.send(rev);
+            }
+        }
+    }
+}
+
+enum Core {
+    Local(Api),
+    Replicated(Replicated),
+}
+
+impl Core {
+    fn store(&self) -> &Store {
+        match self {
+            Core::Local(api) => api.store(),
+            Core::Replicated(r) => r.host.store(),
+        }
+    }
+}
+
+/// Shared server state: the Api or member plus a revision signal that wakes watch streams.
 pub struct Server {
-    api: Mutex<Api>,
+    core: Mutex<Core>,
     rev: watch::Sender<Revision>,
 }
 
@@ -136,6 +194,7 @@ fn status_of(e: &ClientError) -> StatusCode {
         },
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ClientError::Transport(_) => StatusCode::BAD_GATEWAY,
+        ClientError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -178,13 +237,13 @@ fn parse_kind(s: &str) -> Result<Kind, ClientError> {
         .map_err(|_| bad(format!("unknown kind: {s}")))
 }
 
-/// Runs `$f::<T>($args)` with `T` the resource type of `$kind`.
+/// Awaits `$f::<T>($args)` with `T` the resource type of `$kind`.
 macro_rules! by_kind {
     ($kind:expr, $f:ident($($arg:expr),*)) => {
         match $kind {
-            Kind::Node => $f::<Node>($($arg),*),
-            Kind::Pod => $f::<Pod>($($arg),*),
-            Kind::Deployment => $f::<Deployment>($($arg),*),
+            Kind::Node => $f::<Node>($($arg),*).await,
+            Kind::Pod => $f::<Pod>($($arg),*).await,
+            Kind::Deployment => $f::<Deployment>($($arg),*).await,
         }
     };
 }
@@ -202,7 +261,7 @@ fn js<T: Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).expect("wire types always serialize")
 }
 
-fn read_rev(api: &Api, query: &str) -> Result<Option<Revision>, ClientError> {
+fn read_rev(api: Reader, query: &str) -> Result<Option<Revision>, ClientError> {
     match (num_param(query, "rev")?, num_param(query, "time")?) {
         (Some(_), Some(_)) => Err(bad("give rev or time, not both")),
         (Some(r), None) => Ok(Some(r)),
@@ -217,32 +276,25 @@ fn parse_obj<T: Resource>(body: &[u8]) -> Result<T, ClientError> {
 }
 
 /// Runs an object route on `T`'s kind; returns the response status and JSON body.
-fn object_call<T: Resource>(
+async fn object_call<T: Resource>(
     server: &Server,
-    c: Call,
+    c: Call<'_>,
 ) -> Result<(StatusCode, serde_json::Value), ClientError> {
     let api_err = ClientError::Api;
     match (c.method.clone(), c.name) {
         (Method::GET, Some(name)) => {
-            let api = server.lock();
-            let at = read_rev(&api, c.query)?;
-            let obj: T = api.get(name, at).map_err(api_err)?;
+            let at = server.read_at(c.query).await?;
+            let obj: T = server.read(|r| r.get(name, at)).map_err(api_err)?;
             Ok((StatusCode::OK, js(&obj)))
         }
         (Method::GET, None) => {
-            let api = server.lock();
-            let at = read_rev(&api, c.query)?;
-            let (items, revision) = api.list::<T>(at).map_err(api_err)?;
+            let at = server.read_at(c.query).await?;
+            let (items, revision) = server.read(|r| r.list::<T>(at)).map_err(api_err)?;
             Ok((StatusCode::OK, js(&List { items, revision })))
         }
         (Method::POST, None) => {
             let obj: T = parse_obj(c.body)?;
-            let obj = server
-                .with_api(|a| {
-                    a.set_time(now_ms());
-                    a.create(obj, c.audit)
-                })
-                .map_err(api_err)?;
+            let obj = server.create(obj, c.audit).await?;
             Ok((StatusCode::CREATED, js(&obj)))
         }
         (Method::PUT, Some(name)) => {
@@ -250,26 +302,23 @@ fn object_call<T: Resource>(
             if obj.meta().name != name {
                 return Err(bad("metadata.name differs from the path"));
             }
-            let obj = server
-                .with_api(|a| {
-                    a.set_time(now_ms());
-                    a.update(obj, c.audit)
-                })
-                .map_err(api_err)?;
+            let obj = server.update(obj, c.audit).await?;
             Ok((StatusCode::OK, js(&obj)))
         }
         (Method::DELETE, Some(name)) => {
             let expected = num_param(c.query, "rv")?;
-            let revision = server
-                .with_api(|a| {
-                    a.set_time(now_ms());
-                    a.delete::<T>(name, expected, c.audit)
-                })
-                .map_err(api_err)?;
+            let revision = server.delete::<T>(name, expected, c.audit).await?;
             Ok((StatusCode::OK, js(&Deleted { revision })))
         }
         _ => Err(bad("unsupported method for this path")),
     }
+}
+
+/// `json` (canonical, any version) parsed back as `T` with `resourceVersion` = `rev`.
+fn at_rev<T: Resource>(json: &str, rev: Revision) -> Result<T, ClientError> {
+    let mut obj: T = crate::types::from_json(json).map_err(|e| bad(e.to_string()))?;
+    obj.meta_mut().resource_version = rev;
+    Ok(obj)
 }
 
 /// Body of a watch response: lines pushed by the watch task.
@@ -296,27 +345,226 @@ fn line(l: &WatchLine) -> Bytes {
 }
 
 impl Server {
+    /// A server over one local Api (single node, no replication).
     pub fn new(api: Api) -> Arc<Server> {
         let rev = api.current_revision();
         Arc::new(Server {
-            api: Mutex::new(api),
+            core: Mutex::new(Core::Local(api)),
             rev: watch::Sender::new(rev),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Api> {
-        // A panic while holding the lock leaves the Api consistent (writes are single store
-        // applies), so a poisoned lock is still usable.
-        self.api.lock().unwrap_or_else(|e| e.into_inner())
+    /// A server over a replicated cluster member. Envelopes the member wants sent go to
+    /// `outbox`; the host delivers each to its `to` member's [`Server::deliver`], calls
+    /// [`Server::tick`] at a fixed interval, and may drop or reorder messages.
+    pub fn replicated(
+        host: impl Host + 'static,
+        outbox: mpsc::UnboundedSender<Envelope>,
+    ) -> Arc<Server> {
+        let rev = host.store().current_revision();
+        Arc::new(Server {
+            core: Mutex::new(Core::Replicated(Replicated {
+                host: Box::new(host),
+                outbox,
+                writes: BTreeMap::new(),
+                reads: BTreeMap::new(),
+            })),
+            rev: watch::Sender::new(rev),
+        })
     }
 
-    /// Runs `f` on the Api and wakes watch streams. Hosts use it for their own writes
+    fn lock(&self) -> MutexGuard<'_, Core> {
+        // A panic while holding the lock leaves the state consistent (writes are single
+        // store applies), so a poisoned lock is still usable.
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `f` on the local Api and wakes watch streams. Hosts use it for their own writes
     /// (e.g. compaction) so that watchers see them.
+    ///
+    /// # Panics
+    /// If the server is replicated: a member's store changes only through Raft.
     pub fn with_api<R>(&self, f: impl FnOnce(&mut Api) -> R) -> R {
-        let mut api = self.lock();
-        let r = f(&mut api);
+        let mut core = self.lock();
+        let Core::Local(api) = &mut *core else {
+            panic!("with_api needs a single-node server");
+        };
+        let r = f(api);
         self.rev.send_replace(api.current_revision());
         r
+    }
+
+    fn is_replicated(&self) -> bool {
+        matches!(*self.lock(), Core::Replicated(_))
+    }
+
+    /// Read the local store, which on a replicated server may lag the leader.
+    fn read<R>(&self, f: impl FnOnce(Reader) -> R) -> R {
+        f(Reader::new(self.lock().store()))
+    }
+
+    /// Advance a replicated member by one tick. A no-op on a local server.
+    pub fn tick(&self) -> std::io::Result<()> {
+        self.drive(|r| r.host.tick())
+    }
+
+    /// Deliver an envelope from another member. A no-op on a local server.
+    pub fn deliver(&self, env: Envelope) -> std::io::Result<()> {
+        self.drive(|r| r.host.receive(env))
+    }
+
+    fn drive(
+        &self,
+        f: impl FnOnce(&mut Replicated) -> std::io::Result<Out>,
+    ) -> std::io::Result<()> {
+        let mut core = self.lock();
+        let Core::Replicated(r) = &mut *core else {
+            return Ok(());
+        };
+        // On an I/O error the member's partial output is lost; the waiting requests time
+        // out and the host decides what to do about its disk.
+        let out = f(r)?;
+        r.settle(out);
+        self.rev.send_replace(r.host.store().current_revision());
+        Ok(())
+    }
+
+    /// Submit `write` to the member and wait for its replicated outcome.
+    async fn replicated_write(&self, write: Write) -> Result<Revision, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut core = self.lock();
+            let Core::Replicated(r) = &mut *core else {
+                unreachable!("only replicated servers submit writes");
+            };
+            let (req, out) =
+                (r.host.submit(write)).map_err(|e| ClientError::Unavailable(e.to_string()))?;
+            r.writes.insert(req, tx);
+            r.settle(out);
+            self.rev.send_replace(r.host.store().current_revision());
+        }
+        match tokio::time::timeout(CLUSTER_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result.map_err(ClientError::Api),
+            _ => Err(ClientError::Unavailable(
+                "write not confirmed in time".into(),
+            )),
+        }
+    }
+
+    /// A linearizable read point: a revision that includes every write acknowledged before
+    /// now. `None` on a local server, which reads its own latest state.
+    async fn read_point(&self) -> Result<Option<Revision>, ClientError> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut core = self.lock();
+            let Core::Replicated(r) = &mut *core else {
+                return Ok(None);
+            };
+            let (req, out) =
+                (r.host.read()).map_err(|e| ClientError::Unavailable(e.to_string()))?;
+            r.reads.insert(req, tx);
+            r.settle(out);
+        }
+        match tokio::time::timeout(CLUSTER_TIMEOUT, rx).await {
+            Ok(Ok(rev)) => Ok(Some(rev)),
+            _ => Err(ClientError::Unavailable(
+                "read not confirmed in time".into(),
+            )),
+        }
+    }
+
+    /// The revision a read uses: the `rev` or `time` parameter, else a linearizable read
+    /// point (`None` = the local latest).
+    async fn read_at(&self, query: &str) -> Result<Option<Revision>, ClientError> {
+        match self.read(|r| read_rev(r, query))? {
+            Some(rev) => Ok(Some(rev)),
+            None => self.read_point().await,
+        }
+    }
+
+    /// The stored version of `name`, read at a linearizable point.
+    async fn version_of<T: Resource>(&self, name: &str) -> Result<Revision, ClientError> {
+        let at = self.read_point().await?;
+        let obj = (self.read(|r| r.get::<T>(name, at))).map_err(ClientError::Api)?;
+        Ok(obj.meta().resource_version)
+    }
+
+    async fn create<T: Resource>(&self, obj: T, audit: Audit) -> Result<T, ClientError> {
+        if !self.is_replicated() {
+            return self
+                .with_api(|a| {
+                    a.set_time(now_ms());
+                    a.create(obj, audit)
+                })
+                .map_err(ClientError::Api);
+        }
+        let json = to_canonical_json(&obj);
+        let mut write = Write::put(obj, audit, now_ms()).map_err(ClientError::Api)?;
+        // A create is a CAS on "absent", whatever version the client sent.
+        write.expected = 0;
+        let rev = self.replicated_write(write).await.map_err(|e| match e {
+            ClientError::Api(Error::Conflict { .. }) => ClientError::Api(Error::AlreadyExists),
+            e => e,
+        })?;
+        at_rev(&json, rev)
+    }
+
+    async fn update<T: Resource>(&self, obj: T, audit: Audit) -> Result<T, ClientError> {
+        if !self.is_replicated() {
+            return self
+                .with_api(|a| {
+                    a.set_time(now_ms());
+                    a.update(obj, audit)
+                })
+                .map_err(ClientError::Api);
+        }
+        if obj.meta().resource_version == 0 {
+            // 0 would mean "must not exist" to the store; an update needs an existing object.
+            return Err(match self.version_of::<T>(&obj.meta().name).await {
+                Ok(actual) => ClientError::Api(Error::Conflict { actual }),
+                Err(e) => e,
+            });
+        }
+        let json = to_canonical_json(&obj);
+        let write = Write::put(obj, audit, now_ms()).map_err(ClientError::Api)?;
+        let rev = self.replicated_write(write).await.map_err(|e| match e {
+            ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
+            e => e,
+        })?;
+        at_rev(&json, rev)
+    }
+
+    async fn delete<T: Resource>(
+        &self,
+        name: &str,
+        expected: Option<Revision>,
+        audit: Audit,
+    ) -> Result<Revision, ClientError> {
+        if !self.is_replicated() {
+            return self
+                .with_api(|a| {
+                    a.set_time(now_ms());
+                    a.delete::<T>(name, expected, audit)
+                })
+                .map_err(ClientError::Api);
+        }
+        let api = ClientError::Api;
+        let expected = match expected {
+            Some(e) if e != 0 => e,
+            // No precondition (or the impossible 0): delete what is stored now, or report it.
+            given => {
+                let actual = self.version_of::<T>(name).await?;
+                if given.is_some() {
+                    return Err(api(Error::Conflict { actual }));
+                }
+                actual
+            }
+        };
+        let write = Write::delete::<T>(name, expected, audit, now_ms()).map_err(api)?;
+        self.replicated_write(write).await.map_err(|e| match e {
+            ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
+            e => e,
+        })
     }
 
     /// Accepts mutual-TLS connections on `listener` forever. `tls` must require client
@@ -407,8 +655,11 @@ impl Server {
             revisions: f.from_rev.unwrap_or(0)..=f.to_rev.unwrap_or(Revision::MAX),
             ..AuditQuery::default()
         };
-        self.lock()
-            .audit(&q)
+        let records = match &*self.lock() {
+            Core::Local(api) => api.audit(&q),
+            Core::Replicated(r) => r.host.audit(&q),
+        };
+        records
             .into_iter()
             .map(|r| AuditEntry {
                 revision: r.revision,
@@ -424,14 +675,14 @@ impl Server {
     fn watch(self: Arc<Self>, query: &str) -> Result<Resp, ClientError> {
         let from = num_param(query, "from")?.unwrap_or(0);
         let kind = query_param(query, "kind").map(parse_kind).transpose()?;
-        let mut w: Watch = self.lock().watch(kind, from).map_err(ClientError::Api)?;
+        let mut w: Watch = (self.read(|r| r.watch(kind, from))).map_err(ClientError::Api)?;
         let (tx, rx) = mpsc::channel(64);
         let mut revs = self.rev.subscribe();
         tokio::spawn(async move {
             loop {
                 // Mark the signal seen before polling, so a write after the poll wakes us.
                 revs.borrow_and_update();
-                let polled = self.lock().poll(&mut w);
+                let polled = self.read(|r| r.poll(&mut w));
                 match polled {
                     Ok(events) => {
                         for e in events {

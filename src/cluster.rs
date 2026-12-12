@@ -113,7 +113,7 @@ impl Write {
 }
 
 /// A message between members. The host delivers it to `to`; it may drop or reorder it.
-// shortcut: no wire encoding yet; the transport (fleetr#7) adds one.
+/// [`Envelope::encode`] and [`Envelope::decode`] give it a wire form for the transport.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Envelope {
     pub from: NodeId,
@@ -144,6 +144,226 @@ pub enum Body {
         req: ReqId,
         index: Option<Index>,
     },
+}
+
+/// Why bytes are not an [`Envelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    Truncated,
+    BadTag(u8),
+    TrailingBytes,
+    /// A string field is not UTF-8.
+    BadUtf8,
+    /// The embedded Raft message is malformed.
+    Raft(fleetr_raft::DecodeError),
+    /// The embedded error value is malformed.
+    BadError(String),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::Truncated => write!(f, "truncated envelope"),
+            DecodeError::BadTag(t) => write!(f, "unknown tag {t} in envelope"),
+            DecodeError::TrailingBytes => write!(f, "trailing bytes after envelope"),
+            DecodeError::BadUtf8 => write!(f, "string in envelope is not UTF-8"),
+            DecodeError::Raft(e) => write!(f, "bad raft message in envelope: {e}"),
+            DecodeError::BadError(e) => write!(f, "bad error value in envelope: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+const T_RAFT: u8 = 0;
+const T_FORWARD: u8 = 1;
+const T_WRITTEN: u8 = 2;
+const T_READ_INDEX: u8 = 3;
+const T_READ_AT: u8 = 4;
+
+fn put_u64(b: &mut Vec<u8>, v: u64) {
+    b.extend_from_slice(&v.to_be_bytes());
+}
+
+fn put_bytes(b: &mut Vec<u8>, v: &[u8]) {
+    b.extend_from_slice(&(v.len() as u32).to_be_bytes());
+    b.extend_from_slice(v);
+}
+
+fn put_opt(b: &mut Vec<u8>, v: Option<&[u8]>) {
+    match v {
+        None => b.push(0),
+        Some(v) => {
+            b.push(1);
+            put_bytes(b, v);
+        }
+    }
+}
+
+fn put_req(b: &mut Vec<u8>, (inc, seq): ReqId) {
+    put_u64(b, inc);
+    put_u64(b, seq);
+}
+
+/// Big-endian reader over an envelope's bytes; every read is bounds-checked.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if self.0.len() < n {
+            return Err(DecodeError::Truncated);
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
+        let n = u32::from_be_bytes(self.take(4)?.try_into().expect("4 bytes")) as usize;
+        self.take(n)
+    }
+    fn string(&mut self) -> Result<String, DecodeError> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| DecodeError::BadUtf8)
+    }
+    fn opt(&mut self) -> Result<Option<&'a [u8]>, DecodeError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => self.bytes().map(Some),
+            t => Err(DecodeError::BadTag(t)),
+        }
+    }
+    fn opt_string(&mut self) -> Result<Option<String>, DecodeError> {
+        (self.opt()?)
+            .map(|b| String::from_utf8(b.to_vec()).map_err(|_| DecodeError::BadUtf8))
+            .transpose()
+    }
+    fn req(&mut self) -> Result<ReqId, DecodeError> {
+        Ok((self.u64()?, self.u64()?))
+    }
+}
+
+impl Write {
+    fn encode_into(&self, b: &mut Vec<u8>) {
+        put_bytes(b, &self.key);
+        put_u64(b, self.expected);
+        put_opt(b, self.value.as_deref());
+        put_bytes(b, self.audit.actor.as_bytes());
+        put_opt(b, self.audit.reason.as_deref().map(str::as_bytes));
+        put_u64(b, self.at_ms);
+        put_u64(b, self.floor);
+    }
+
+    fn decode_from(r: &mut Reader) -> Result<Write, DecodeError> {
+        Ok(Write {
+            key: r.bytes()?.to_vec(),
+            expected: r.u64()?,
+            value: r.opt()?.map(<[u8]>::to_vec),
+            audit: Audit {
+                actor: r.string()?,
+                reason: r.opt_string()?,
+            },
+            at_ms: r.u64()?,
+            floor: r.u64()?,
+        })
+    }
+}
+
+impl Envelope {
+    /// The wire form: big-endian fixed-width integers and length-prefixed byte strings.
+    /// The Raft message inside uses `fleetr_raft::Message::encode`; a write's error value
+    /// is its JSON (errors are rare and carry validation detail).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(match &self.body {
+            Body::Raft(_) => T_RAFT,
+            Body::Forward { .. } => T_FORWARD,
+            Body::Written { .. } => T_WRITTEN,
+            Body::ReadIndex { .. } => T_READ_INDEX,
+            Body::ReadAt { .. } => T_READ_AT,
+        });
+        put_u64(&mut b, self.from);
+        put_u64(&mut b, self.to);
+        match &self.body {
+            Body::Raft(m) => put_bytes(&mut b, &m.encode()),
+            Body::Forward { req, write } => {
+                put_req(&mut b, *req);
+                write.encode_into(&mut b);
+            }
+            Body::Written { req, result } => {
+                put_req(&mut b, *req);
+                match result {
+                    Ok(rev) => {
+                        b.push(0);
+                        put_u64(&mut b, *rev);
+                    }
+                    Err(e) => {
+                        b.push(1);
+                        let json = serde_json::to_vec(e).expect("errors always serialize");
+                        put_bytes(&mut b, &json);
+                    }
+                }
+            }
+            Body::ReadIndex { req } => put_req(&mut b, *req),
+            Body::ReadAt { req, index } => {
+                put_req(&mut b, *req);
+                match index {
+                    None => b.push(0),
+                    Some(i) => {
+                        b.push(1);
+                        put_u64(&mut b, *i);
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    /// Parse bytes from [`Envelope::encode`]. Never panics; any input that is not exactly
+    /// one envelope is an error.
+    pub fn decode(bytes: &[u8]) -> Result<Envelope, DecodeError> {
+        let mut r = Reader(bytes);
+        let tag = r.u8()?;
+        let (from, to) = (r.u64()?, r.u64()?);
+        let body = match tag {
+            T_RAFT => Body::Raft(Message::decode(r.bytes()?).map_err(DecodeError::Raft)?),
+            T_FORWARD => Body::Forward {
+                req: r.req()?,
+                write: Write::decode_from(&mut r)?,
+            },
+            T_WRITTEN => {
+                let req = r.req()?;
+                let result = match r.u8()? {
+                    0 => Ok(r.u64()?),
+                    1 => Err(serde_json::from_slice(r.bytes()?)
+                        .map_err(|e| DecodeError::BadError(e.to_string()))?),
+                    t => return Err(DecodeError::BadTag(t)),
+                };
+                Body::Written { req, result }
+            }
+            T_READ_INDEX => Body::ReadIndex { req: r.req()? },
+            T_READ_AT => {
+                let req = r.req()?;
+                let index = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u64()?),
+                    t => return Err(DecodeError::BadTag(t)),
+                };
+                Body::ReadAt { req, index }
+            }
+            t => return Err(DecodeError::BadTag(t)),
+        };
+        if !r.0.is_empty() {
+            return Err(DecodeError::TrailingBytes);
+        }
+        Ok(Envelope { from, to, body })
+    }
 }
 
 /// What one call produced for the host.
@@ -477,6 +697,39 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     }
 }
 
+/// What the HTTPS server needs from a [`Member`], without its WAL and audit types, so one
+/// `Server` type serves any member.
+pub trait Host: Send {
+    fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)>;
+    fn read(&mut self) -> io::Result<(ReqId, Out)>;
+    fn tick(&mut self) -> io::Result<Out>;
+    fn receive(&mut self, env: Envelope) -> io::Result<Out>;
+    fn store(&self) -> &Store;
+    /// Audit records matching `q`, including archived ones.
+    fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord>;
+}
+
+impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
+    fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)> {
+        Member::submit(self, write)
+    }
+    fn read(&mut self) -> io::Result<(ReqId, Out)> {
+        Member::read(self)
+    }
+    fn tick(&mut self) -> io::Result<Out> {
+        Member::tick(self)
+    }
+    fn receive(&mut self, env: Envelope) -> io::Result<Out> {
+        Member::receive(self, env)
+    }
+    fn store(&self) -> &Store {
+        Member::store(self)
+    }
+    fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord> {
+        self.replica.audit(q)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +780,123 @@ mod tests {
         let (_, out) = m.read().unwrap();
         assert_eq!(out.reads.len(), 1);
         assert_eq!(out.reads[0].1, 3);
+    }
+
+    fn raft_msg() -> Message {
+        Message {
+            from: 2,
+            to: 3,
+            term: 7,
+            body: fleetr_raft::Body::Vote {
+                last_index: 5,
+                last_term: 6,
+            },
+        }
+    }
+
+    #[test]
+    fn envelope_round_trips_and_rejects_truncation() {
+        let write = Write {
+            key: b"Pod/web".to_vec(),
+            expected: 4,
+            value: Some(b"{\"x\":1}".to_vec()),
+            audit: Audit::new("alice", Some("why")),
+            at_ms: 1_700_000_000_123,
+            floor: 9,
+        };
+        let delete = Write {
+            value: None,
+            audit: Audit::new("bob", None),
+            ..write.clone()
+        };
+        let bodies = vec![
+            Body::Raft(raft_msg()),
+            Body::Forward {
+                req: (11, 12),
+                write: write.clone(),
+            },
+            Body::Forward {
+                req: (1, 2),
+                write: delete,
+            },
+            Body::Written {
+                req: (3, 4),
+                result: Ok(42),
+            },
+            Body::Written {
+                req: (3, 5),
+                result: Err(Error::Conflict { actual: 8 }),
+            },
+            Body::Written {
+                req: (3, 6),
+                result: Err(Error::Invalid(vec![])),
+            },
+            Body::ReadIndex { req: (5, 6) },
+            Body::ReadAt {
+                req: (5, 7),
+                index: Some(99),
+            },
+            Body::ReadAt {
+                req: (5, 8),
+                index: None,
+            },
+        ];
+        for body in bodies {
+            let env = Envelope {
+                from: 1,
+                to: 2,
+                body,
+            };
+            let bytes = env.encode();
+            assert_eq!(Envelope::decode(&bytes), Ok(env.clone()), "{env:?}");
+            for cut in 0..bytes.len() {
+                assert!(
+                    Envelope::decode(&bytes[..cut]).is_err(),
+                    "a {cut}-byte prefix of {env:?} must not decode"
+                );
+            }
+            let mut long = bytes.clone();
+            long.push(0);
+            assert_eq!(Envelope::decode(&long), Err(DecodeError::TrailingBytes));
+        }
+    }
+
+    #[test]
+    fn envelope_decode_rejects_garbage_without_panicking() {
+        assert_eq!(Envelope::decode(&[]), Err(DecodeError::Truncated));
+        let mut b = vec![9u8];
+        b.extend_from_slice(&[0; 16]);
+        assert_eq!(Envelope::decode(&b), Err(DecodeError::BadTag(9)));
+        // A length prefix far beyond the input must not allocate or panic.
+        let mut b = vec![T_FORWARD];
+        b.extend_from_slice(&[0; 32]);
+        b.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(Envelope::decode(&b), Err(DecodeError::Truncated));
+        // Non-UTF-8 actor.
+        let env = Envelope {
+            from: 1,
+            to: 2,
+            body: Body::Forward {
+                req: (1, 1),
+                write: w(0, "x"),
+            },
+        };
+        let mut bytes = env.encode();
+        let at = bytes.windows(1).rposition(|c| c == b"a").unwrap();
+        bytes[at] = 0xff;
+        assert_eq!(Envelope::decode(&bytes), Err(DecodeError::BadUtf8));
+        // Pseudo-random bytes never panic.
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for len in 0..200 {
+            let junk: Vec<u8> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let _ = Envelope::decode(&junk);
+        }
     }
 }
