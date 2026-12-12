@@ -1,7 +1,10 @@
 //! In-process clients against the transport-independent `Api`.
 
 use fleetr_api::api::{Api, Audit, Error, EventType, Resource};
-use fleetr_api::types::{from_json, Container, Kind, Node, ObjectMeta, Pod, PodSpec, Reason};
+use fleetr_api::types::{
+    from_json, to_canonical_json, Container, Kind, Node, ObjectMeta, Pod, PodSpec, Reason,
+};
+use fleetr_store::{Command, Store};
 use std::collections::BTreeMap;
 
 fn who(actor: &str) -> Audit {
@@ -223,6 +226,108 @@ fn compaction_makes_old_watches_too_old() {
     let revs: Vec<_> = api.poll(&mut w).unwrap().iter().map(|e| e.rev).collect();
     assert_eq!(revs, [4, 5]);
     assert_eq!(api.compact(2), Err(Error::TooOld { compacted: 3 }));
+}
+
+/// Wrap a command the way `Api` does: audit around a stamp around the CAS.
+fn applied(
+    store: &mut Store,
+    key: &str,
+    expected: u64,
+    value: Option<&Pod>,
+    actor: &str,
+    why: &str,
+) {
+    let cmd = Command::Cas {
+        key: key.as_bytes().to_vec(),
+        expected_mod_rev: expected,
+        value: value.map(|p| to_canonical_json(p).into_bytes()),
+    };
+    store
+        .apply(Command::Audited {
+            actor: actor.to_string(),
+            reason: Some(why.to_string()),
+            cmd: Box::new(Command::Stamped {
+                at_ms: 1000,
+                cmd: Box::new(cmd),
+            }),
+        })
+        .unwrap();
+}
+
+/// A replica's store receives committed commands directly, never through `Api::write`.
+/// A watch over it must still see every write, in order, with actor, reason and the
+/// object at that revision, and must report TooOld after compaction.
+#[test]
+fn watch_sees_writes_applied_directly_to_store() {
+    let mut store = Store::new();
+    applied(
+        &mut store,
+        "Pod/a",
+        0,
+        Some(&pod("a", "v1")),
+        "alice",
+        "create a",
+    ); // rev 1
+    applied(
+        &mut store,
+        "Pod/b",
+        0,
+        Some(&pod("b", "v1")),
+        "bob",
+        "create b",
+    ); // rev 2
+    applied(
+        &mut store,
+        "Pod/a",
+        1,
+        Some(&pod("a", "v2")),
+        "carol",
+        "bump a",
+    ); // rev 3
+    applied(&mut store, "Pod/b", 2, None, "dave", "drop b"); // rev 4
+    let api = Api::from_store(store);
+
+    let mut w = api.watch(None, 0).unwrap();
+    let events = api.poll(&mut w).unwrap();
+    let got: Vec<_> = events
+        .iter()
+        .map(|e| (e.rev, e.name.as_str(), e.event_type, e.audit.actor.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (1, "a", EventType::Put, "alice"),
+            (2, "b", EventType::Put, "bob"),
+            (3, "a", EventType::Put, "carol"),
+            (4, "b", EventType::Delete, "dave"),
+        ]
+    );
+    assert_eq!(events[2].audit.reason.as_deref(), Some("bump a"));
+    // Each Put carries the object as of its own revision, not the latest one.
+    let first: Pod = from_json(events[0].object.as_deref().unwrap()).unwrap();
+    assert_eq!(first.metadata.resource_version, 1);
+    assert_eq!(first.spec.containers[0].image, "v1");
+    let third: Pod = from_json(events[2].object.as_deref().unwrap()).unwrap();
+    assert_eq!(third.metadata.resource_version, 3);
+    assert_eq!(third.spec.containers[0].image, "v2");
+    assert_eq!(events[3].object, None);
+    assert!(api.poll(&mut w).unwrap().is_empty());
+
+    // A kind filter and a mid-history start only deliver what they ask for.
+    let mut nodes = api.watch(Some(Kind::Node), 0).unwrap();
+    assert!(api.poll(&mut nodes).unwrap().is_empty());
+    let mut late = api.watch(Some(Kind::Pod), 2).unwrap();
+    let revs: Vec<_> = api.poll(&mut late).unwrap().iter().map(|e| e.rev).collect();
+    assert_eq!(revs, [3, 4]);
+
+    // Compaction applied straight to the store makes older cursors TooOld.
+    let mut store = api.store().clone();
+    store.apply(Command::Compact { rev: 3 }).unwrap();
+    let api = Api::from_store(store);
+    assert_eq!(api.watch(None, 1), Err(Error::TooOld { compacted: 3 }));
+    let mut w = api.watch(None, 3).unwrap();
+    let revs: Vec<_> = api.poll(&mut w).unwrap().iter().map(|e| e.rev).collect();
+    assert_eq!(revs, [4]);
 }
 
 /// Tiny deterministic PRNG (xorshift64*).
