@@ -286,13 +286,24 @@ fn validate_labels(e: &mut Errors, path: &str, labels: &BTreeMap<String, String>
 
 fn validate_probe(e: &mut Errors, path: String, p: &Probe) {
     match p {
-        Probe::Tcp { port } if *port == 0 => e.push(path, Reason::InvalidPort),
-        Probe::Http { port, .. } if *port == 0 => e.push(path, Reason::InvalidPort),
-        Probe::Http { path: p, .. } if !p.starts_with('/') => {
-            e.push(path, Reason::InvalidPath(p.clone()))
+        Probe::Tcp { port } => {
+            if *port == 0 {
+                e.push(path, Reason::InvalidPort);
+            }
         }
-        Probe::Exec { command } if command.is_empty() => e.push(path, Reason::Empty),
-        _ => {}
+        Probe::Http { port, path: p } => {
+            if *port == 0 {
+                e.push(path.clone(), Reason::InvalidPort);
+            }
+            if !p.starts_with('/') {
+                e.push(path, Reason::InvalidPath(p.clone()));
+            }
+        }
+        Probe::Exec { command } => {
+            if command.is_empty() {
+                e.push(path, Reason::Empty);
+            }
+        }
     }
 }
 
@@ -452,6 +463,49 @@ pub fn validate_dependencies<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_reports_all_problems() {
+        let mut e = Errors(Vec::new());
+        validate_probe(
+            &mut e,
+            "p".into(),
+            &Probe::Http {
+                path: "bad".into(),
+                port: 0,
+            },
+        );
+        assert_eq!(
+            e.0,
+            vec![
+                ValidationError {
+                    path: "p".into(),
+                    reason: Reason::InvalidPort
+                },
+                ValidationError {
+                    path: "p".into(),
+                    reason: Reason::InvalidPath("bad".into())
+                },
+            ]
+        );
+        let mut ok = Errors(Vec::new());
+        validate_probe(
+            &mut ok,
+            "p".into(),
+            &Probe::Http {
+                path: "/healthz".into(),
+                port: 80,
+            },
+        );
+        validate_probe(
+            &mut ok,
+            "p".into(),
+            &Probe::Exec {
+                command: vec!["true".into()],
+            },
+        );
+        assert!(ok.0.is_empty());
+    }
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
