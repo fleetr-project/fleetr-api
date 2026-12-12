@@ -5,18 +5,21 @@
 //! An object's `resourceVersion` is the store revision of its last write, and every
 //! write is a store CAS on that revision (optimistic concurrency).
 //!
-//! Every write appends one [`Event`] carrying the audit metadata, so the event log
-//! revisions equal the store write revisions one to one. A watch is a cursor into
-//! that log: it replays history after its start revision, then follows new writes
-//! on each [`Api::poll`]. Compaction trims the log with the store; a cursor that
-//! falls behind the compacted revision gets [`Error::TooOld`] and must re-list.
+//! Events are derived from the store's own history, not from a log kept here: each
+//! write revision has an audit record (key, operation, actor, reason) and the value at
+//! that revision. So a watch is correct on any node that applies the same store
+//! commands, whether or not its `Api` made the writes (see [`Api::from_store`]). A watch
+//! is a cursor: it replays history after its start revision, then follows new writes on
+//! each [`Api::poll`]. A cursor that falls behind the compacted revision gets
+//! [`Error::TooOld`] and must re-list.
 
 use crate::types::{
     from_json, to_canonical_json, Deployment, Kind, Node, ObjectMeta, Pod, ValidationError,
 };
-use fleetr_store::{AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store};
+use fleetr_store::{
+    AuditOp, AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::VecDeque;
 
 /// A stored resource type.
 pub trait Resource: Serialize + DeserializeOwned {
@@ -123,15 +126,31 @@ pub struct Watch {
 #[derive(Debug, Default, Clone)]
 pub struct Api {
     store: Store,
-    // shortcut: event log duplicates the store's history in memory; replace with a
-    // store-level "changes since rev" read if memory matters.
-    events: VecDeque<Event>,
     /// Wall-clock ms stamped on the next writes (see [`Api::set_time`]).
     now_ms: u64,
 }
 
 pub(crate) fn key(kind: Kind, name: &str) -> Vec<u8> {
     format!("{kind:?}/{name}").into_bytes()
+}
+
+/// Split `Kind/name` back into its parts; `None` for any other key shape.
+fn split_key(k: &[u8]) -> Option<(Kind, String)> {
+    let s = std::str::from_utf8(k).ok()?;
+    let (kind, name) = s.split_once('/')?;
+    let kind = [Kind::Node, Kind::Pod, Kind::Deployment]
+        .into_iter()
+        .find(|k| format!("{k:?}") == kind)?;
+    Some((kind, name.to_string()))
+}
+
+/// Canonical JSON of the stored `value` with `resourceVersion` set to `rev`.
+fn canonical_at(kind: Kind, value: &[u8], rev: Revision) -> Result<String, Error> {
+    Ok(match kind {
+        Kind::Node => to_canonical_json(&decode::<Node>(value, rev)?),
+        Kind::Pod => to_canonical_json(&decode::<Pod>(value, rev)?),
+        Kind::Deployment => to_canonical_json(&decode::<Deployment>(value, rev)?),
+    })
 }
 
 fn decode<T: Resource>(value: &[u8], rev: Revision) -> Result<T, Error> {
@@ -144,6 +163,17 @@ fn decode<T: Resource>(value: &[u8], rev: Revision) -> Result<T, Error> {
 impl Api {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An Api over an existing store, for example a replica's store that applies
+    /// committed commands directly. Watches and audit read the store's history.
+    pub fn from_store(store: Store) -> Self {
+        Self { store, now_ms: 0 }
+    }
+
+    /// The underlying store.
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     pub fn current_revision(&self) -> Revision {
@@ -166,8 +196,8 @@ impl Api {
     }
 
     /// Audit records of the writes matching `q`, in revision order.
-    // shortcut: no audit segment, so records of compacted revisions are lost; fleetr-api#9
-    // moves the Api onto the store's replicated history.
+    // shortcut: no audit segment is passed to the store, so records of compacted revisions
+    // are not returned; revisit when the host owns an `AuditSegment` (fleetr-store audit).
     pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
         self.store.audit(&[], q)
     }
@@ -215,7 +245,6 @@ impl Api {
             },
             &audit,
         )?;
-        self.record(T::KIND, name, EventType::Delete, None, audit);
         Ok(rev)
     }
 
@@ -248,10 +277,6 @@ impl Api {
     /// Drop history before `rev`: reads and watches from older revisions get `TooOld`.
     pub fn compact(&mut self, rev: Revision) -> Result<(), Error> {
         self.store.apply(Command::Compact { rev })?;
-        // A watch from `rev` needs only events after it.
-        while self.events.front().is_some_and(|e| e.rev <= rev) {
-            self.events.pop_front();
-        }
         Ok(())
     }
 
@@ -267,13 +292,46 @@ impl Api {
     /// Deliver events after the cursor and advance it to the current revision.
     pub fn poll(&self, w: &mut Watch) -> Result<Vec<Event>, Error> {
         self.check_watch_rev(w.last)?;
-        let start = self.events.partition_point(|e| e.rev <= w.last);
-        let out = self
-            .events
-            .range(start..)
-            .filter(|e| w.kind.is_none_or(|k| k == e.kind))
-            .cloned()
-            .collect();
+        let prefix = w.kind.map_or_else(Vec::new, |k| key(k, ""));
+        let query = AuditQuery {
+            key_prefix: prefix,
+            // `w.last >= compacted`, so every record after it is still live.
+            revisions: w.last.saturating_add(1)..=self.current_revision(),
+            ..AuditQuery::default()
+        };
+        let mut out = Vec::new();
+        for rec in self.store.audit(&[], &query) {
+            // Keys not written through this layer (no `Kind/name` shape) are not resources.
+            let Some((kind, name)) = split_key(&rec.key) else {
+                continue;
+            };
+            let (event_type, object) = match rec.op {
+                AuditOp::Delete => (EventType::Delete, None),
+                AuditOp::Put => {
+                    let kv = self
+                        .store
+                        .get(&rec.key, Some(rec.revision))?
+                        .ok_or_else(|| {
+                            Error::Corrupt(format!("no value at rev {}", rec.revision))
+                        })?;
+                    (
+                        EventType::Put,
+                        Some(canonical_at(kind, &kv.value, rec.revision)?),
+                    )
+                }
+            };
+            out.push(Event {
+                rev: rec.revision,
+                kind,
+                name,
+                event_type,
+                object,
+                audit: Audit {
+                    actor: rec.actor,
+                    reason: rec.reason,
+                },
+            });
+        }
         w.last = self.current_revision();
         Ok(out)
     }
@@ -321,8 +379,6 @@ impl Api {
             &audit,
         )?;
         obj.meta_mut().resource_version = rev;
-        let json = to_canonical_json(&obj);
-        self.record(T::KIND, &name, EventType::Put, Some(json), audit);
         Ok(obj)
     }
 
@@ -336,24 +392,6 @@ impl Api {
                 cmd: Box::new(cmd),
             }),
         })?)
-    }
-
-    fn record(
-        &mut self,
-        kind: Kind,
-        name: &str,
-        event_type: EventType,
-        object: Option<String>,
-        audit: Audit,
-    ) {
-        self.events.push_back(Event {
-            rev: self.current_revision(),
-            kind,
-            name: name.to_string(),
-            event_type,
-            object,
-            audit,
-        });
     }
 }
 
