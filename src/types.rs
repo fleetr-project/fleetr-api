@@ -115,6 +115,10 @@ pub struct PodSpec {
     /// Set by the scheduler's bind; `None` means unscheduled.
     #[serde(default)]
     pub node_name: Option<String>,
+    /// A Pod fits a Node only if every pair is present in the Node's labels.
+    /// The filter itself lives in fleetr-sched.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_selector: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +335,7 @@ fn validate_pod_spec(e: &mut Errors, path: &str, s: &PodSpec) {
     if let Some(n) = &s.node_name {
         e.name(format!("{path}.nodeName"), n);
     }
+    validate_labels(e, &format!("{path}.nodeSelector"), &s.node_selector);
 }
 
 impl Node {
@@ -574,6 +579,7 @@ mod tests {
                             ..container("main")
                         }],
                         node_name: None,
+                        node_selector: labels(&[("disk", "ssd")]),
                     },
                 },
             },
@@ -604,6 +610,7 @@ mod tests {
                     ..container("c")
                 }],
                 node_name: Some("n1".into()),
+                ..Default::default()
             },
             status: PodStatus {
                 phase: PodPhase::Running,
@@ -773,6 +780,55 @@ mod tests {
     }
 
     #[test]
+    fn node_selector_json_round_trip() {
+        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"}}"#;
+        let spec: PodSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            spec.node_selector,
+            labels(&[("disk", "ssd"), ("zone", "a")])
+        );
+        assert_eq!(serde_json::to_string(&spec).unwrap(), json);
+        // Absent means empty, and an empty selector is not serialized.
+        let bare: PodSpec = serde_json::from_str(r#"{"containers":[]}"#).unwrap();
+        assert!(bare.node_selector.is_empty());
+        assert!(!serde_json::to_string(&bare)
+            .unwrap()
+            .contains("nodeSelector"));
+    }
+
+    #[test]
+    fn node_selector_rejects_bad_key() {
+        let mut pod = Pod {
+            metadata: meta("p"),
+            spec: PodSpec {
+                containers: vec![container("c")],
+                node_selector: labels(&[("Bad", "x"), ("ok", "y")]),
+                ..Default::default()
+            },
+            status: Default::default(),
+        };
+        assert_eq!(
+            reasons(pod.validate()),
+            vec![(
+                "spec.nodeSelector[Bad]".into(),
+                Reason::InvalidName("Bad".into())
+            )]
+        );
+        pod.spec.node_selector = labels(&[("ok", "y")]);
+        assert!(pod.validate().is_ok());
+        // The Deployment template path is validated too.
+        let mut d = deployment("d");
+        d.spec.template.spec.node_selector = labels(&[("Bad", "x")]);
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "spec.template.spec.nodeSelector[Bad]".into(),
+                Reason::InvalidName("Bad".into())
+            )]
+        );
+    }
+
+    #[test]
     fn pod_and_node_errors() {
         let pod = Pod {
             metadata: ObjectMeta {
@@ -782,6 +838,7 @@ mod tests {
             spec: PodSpec {
                 containers: vec![],
                 node_name: Some("".into()),
+                ..Default::default()
             },
             status: Default::default(),
         };

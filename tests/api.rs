@@ -33,7 +33,7 @@ fn pod(name: &str, image: &str) -> Pod {
                 image: image.into(),
                 ..Default::default()
             }],
-            node_name: None,
+            ..Default::default()
         },
         ..Default::default()
     }
