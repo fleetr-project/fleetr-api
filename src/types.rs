@@ -182,7 +182,7 @@ pub struct Deployment {
 }
 
 /// Why a field is invalid.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     /// Not a DNS label: 1-63 chars of `[a-z0-9-]`, alphanumeric at both ends.
     InvalidName(String),
@@ -203,7 +203,7 @@ pub enum Reason {
     Cycle(Vec<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationError {
     /// JSON-style location, e.g. `spec.template.spec.containers[0].name`.
     pub path: String,

@@ -1,0 +1,257 @@
+//! The Api over HTTPS with mutual TLS, on real sockets.
+
+use fleetr_api::api::{Api, Error, Event, EventType};
+use fleetr_api::http::{At, AuditFilter, Client, ClientError, Server, WatchStream};
+use fleetr_api::types::{Container, Kind, Node, ObjectMeta, Pod, PodSpec};
+use fleetr_pki::{client_config, server_config, Ca, Leaf};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::net::TcpListener;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn pod(name: &str, image: &str) -> Pod {
+    Pod {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        spec: PodSpec {
+            containers: vec![Container {
+                name: "main".into(),
+                image: image.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn node(name: &str) -> Node {
+    Node {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+struct Cluster {
+    ca: Ca,
+    addr: SocketAddr,
+    server: Arc<Server>,
+}
+
+// Handshakes check expiry against the real clock, so certs are issued at the real now.
+async fn start() -> Cluster {
+    let now = SystemTime::now();
+    let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let leaf = ca.issue("api-1", now, HOUR).unwrap();
+    let tls = Arc::new(server_config(ca.cert(), &leaf).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new(Api::new());
+    tokio::spawn(server.clone().serve(listener, tls));
+    Cluster { ca, addr, server }
+}
+
+impl Cluster {
+    fn leaf(&self, who: &str) -> Leaf {
+        self.ca.issue(who, SystemTime::now(), HOUR).unwrap()
+    }
+
+    fn client(&self, who: &str) -> Client {
+        let cfg = client_config(self.ca.cert(), &self.leaf(who)).unwrap();
+        Client::new(self.addr, "api-1", Arc::new(cfg)).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn crud_with_cert_subject_as_audit_actor() {
+    let c = start().await;
+    let alice = c.client("alice");
+    let bob = c.client("bob");
+
+    let v1 = alice
+        .create(&pod("web", "a"), Some("deploy"))
+        .await
+        .unwrap();
+    assert_eq!(v1.metadata.resource_version, 1);
+    assert_eq!(
+        bob.create(&pod("web", "b"), None).await,
+        Err(ClientError::Api(Error::AlreadyExists))
+    );
+    let got: Pod = bob.get("web", At::Latest).await.unwrap();
+    assert_eq!(got, v1);
+
+    let mut v2 = v1.clone();
+    v2.spec.containers[0].image = "b".into();
+    let v2 = bob.update(&v2, Some("bump")).await.unwrap();
+    assert_eq!(v2.metadata.resource_version, 2);
+    // A client still holding v1 loses the compare-and-swap.
+    assert_eq!(
+        alice.update(&v1, None).await,
+        Err(ClientError::Api(Error::Conflict { actual: 2 }))
+    );
+
+    // Time travel by revision.
+    let old: Pod = alice.get("web", At::Revision(1)).await.unwrap();
+    assert_eq!(old.spec.containers[0].image, "a");
+
+    alice.create(&node("n1"), None).await.unwrap();
+    let (pods, rev) = alice.list::<Pod>(At::Latest).await.unwrap();
+    assert_eq!((pods.len(), rev), (1, 3));
+
+    assert_eq!(
+        alice.delete::<Pod>("web", Some(1), None).await,
+        Err(ClientError::Api(Error::Conflict { actual: 2 }))
+    );
+    assert_eq!(
+        alice.delete::<Pod>("web", Some(2), Some("gone")).await,
+        Ok(4)
+    );
+    assert_eq!(
+        alice.get::<Pod>("web", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    );
+
+    // Invalid objects come back as validation errors, not transport failures.
+    assert!(matches!(
+        alice.create(&pod("Bad_Name", "a"), None).await,
+        Err(ClientError::Api(Error::Invalid(_)))
+    ));
+
+    let audit = alice
+        .audit(&AuditFilter {
+            prefix: "Pod/".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let who: Vec<_> = audit
+        .iter()
+        .map(|a| (a.revision, a.actor.as_str(), a.reason.as_deref(), a.delete))
+        .collect();
+    assert_eq!(
+        who,
+        vec![
+            (1, "alice", Some("deploy"), false),
+            (2, "bob", Some("bump"), false),
+            (4, "alice", Some("gone"), true),
+        ]
+    );
+    let by_bob = alice
+        .audit(&AuditFilter {
+            actor: Some("bob".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_bob.len(), 1);
+}
+
+#[tokio::test]
+async fn get_at_time() {
+    let c = start().await;
+    let alice = c.client("alice");
+    let before = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 1;
+    alice.create(&pod("web", "a"), None).await.unwrap();
+    // Before the first write the object did not exist.
+    assert_eq!(
+        alice.get::<Pod>("web", At::TimeMs(before)).await,
+        Err(ClientError::Api(Error::NotFound))
+    );
+    let later = before + 3_600_000;
+    let got: Pod = alice.get("web", At::TimeMs(later)).await.unwrap();
+    assert_eq!(got.metadata.resource_version, 1);
+}
+
+#[tokio::test]
+async fn missing_or_foreign_client_cert_is_rejected() {
+    let c = start().await;
+
+    // Certificate from another CA (the client still trusts the real server).
+    let now = SystemTime::now();
+    let other = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let foreign = other.issue("mallory", now, HOUR).unwrap();
+    let cfg = client_config(c.ca.cert(), &foreign).unwrap();
+    let mallory = Client::new(c.addr, "api-1", Arc::new(cfg)).unwrap();
+    assert!(matches!(
+        mallory.create(&pod("web", "a"), None).await,
+        Err(ClientError::Transport(_))
+    ));
+
+    // No client certificate at all.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(c.ca.cert().clone()).unwrap();
+    let anon = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let anon = Client::new(c.addr, "api-1", Arc::new(anon)).unwrap();
+    assert!(matches!(
+        anon.get::<Pod>("web", At::Latest).await,
+        Err(ClientError::Transport(_))
+    ));
+
+    // Neither wrote anything.
+    let (pods, _) = c.client("alice").list::<Pod>(At::Latest).await.unwrap();
+    assert!(pods.is_empty());
+}
+
+async fn next(w: &mut WatchStream) -> Event {
+    tokio::time::timeout(Duration::from_secs(5), w.next())
+        .await
+        .expect("event within 5s")
+        .expect("stream open")
+        .expect("no error")
+}
+
+#[tokio::test]
+async fn watch_streams_and_reconnects_from_a_revision() {
+    let c = start().await;
+    let alice = c.client("alice");
+
+    alice.create(&pod("a", "x"), None).await.unwrap();
+    let mut w = alice.watch(Some(Kind::Pod), 0).await.unwrap();
+    // History before the watch started is replayed.
+    let e = next(&mut w).await;
+    assert_eq!((e.rev, e.name.as_str()), (1, "a"));
+    assert_eq!(e.audit.actor, "alice");
+
+    // Live writes are pushed; other kinds are filtered out.
+    alice.create(&node("n1"), None).await.unwrap();
+    alice.create(&pod("b", "x"), None).await.unwrap();
+    let e = next(&mut w).await;
+    assert_eq!((e.rev, e.name.as_str()), (3, "b"));
+    assert_eq!(w.last, 3);
+
+    // Disconnect, write while away, reconnect from the last seen revision: nothing lost,
+    // nothing repeated.
+    let last = w.last;
+    drop(w);
+    alice.delete::<Pod>("a", None, None).await.unwrap();
+    alice.create(&pod("c", "x"), None).await.unwrap();
+    let mut w = alice.watch(Some(Kind::Pod), last).await.unwrap();
+    let e = next(&mut w).await;
+    assert_eq!((e.rev, e.event_type), (4, EventType::Delete));
+    let e = next(&mut w).await;
+    assert_eq!((e.rev, e.name.as_str()), (5, "c"));
+
+    // After compaction an old start revision is refused: the client must re-list.
+    c.server.with_api(|a| a.compact(5)).unwrap();
+    assert!(matches!(
+        alice.watch(None, 2).await,
+        Err(ClientError::Api(Error::TooOld { compacted: 5 }))
+    ));
+}

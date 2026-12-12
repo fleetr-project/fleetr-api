@@ -14,8 +14,8 @@
 use crate::types::{
     from_json, to_canonical_json, Deployment, Kind, Node, ObjectMeta, Pod, ValidationError,
 };
-use fleetr_store::{Command, Error as StoreError, Revision, Store};
-use serde::{de::DeserializeOwned, Serialize};
+use fleetr_store::{AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// A stored resource type.
@@ -47,7 +47,7 @@ resource!(Pod, Kind::Pod);
 resource!(Deployment, Kind::Deployment);
 
 /// Who made a write and why. Stored with the write's event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Audit {
     pub actor: String,
     pub reason: Option<String>,
@@ -62,14 +62,14 @@ impl Audit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventType {
     Put,
     Delete,
 }
 
 /// One write, as seen by watchers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub rev: Revision,
     pub kind: Kind,
@@ -80,7 +80,7 @@ pub struct Event {
     pub audit: Audit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Error {
     NotFound,
     AlreadyExists,
@@ -126,6 +126,8 @@ pub struct Api {
     // shortcut: event log duplicates the store's history in memory; replace with a
     // store-level "changes since rev" read if memory matters.
     events: VecDeque<Event>,
+    /// Wall-clock ms stamped on the next writes (see [`Api::set_time`]).
+    now_ms: u64,
 }
 
 fn key(kind: Kind, name: &str) -> Vec<u8> {
@@ -150,6 +152,24 @@ impl Api {
 
     pub fn compacted_revision(&self) -> Revision {
         self.store.compacted_revision()
+    }
+
+    /// Set the wall-clock time (ms since the Unix epoch) stamped on following writes; the
+    /// host reads its clock, so the Api stays sans-IO. Enables [`Api::revision_at_time`].
+    pub fn set_time(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// The revision that was current at wall-clock time `at_ms` (0 before the first write).
+    pub fn revision_at_time(&self, at_ms: u64) -> Result<Revision, Error> {
+        Ok(self.store.revision_at_time(at_ms)?)
+    }
+
+    /// Audit records of the writes matching `q`, in revision order.
+    // shortcut: no audit segment, so records of compacted revisions are lost; fleetr-api#9
+    // moves the Api onto the store's replicated history.
+    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
+        self.store.audit(&[], q)
     }
 
     /// Create a new object; fails with `AlreadyExists` if the name is taken.
@@ -187,11 +207,14 @@ impl Api {
         if expected != actual {
             return Err(Error::Conflict { actual });
         }
-        let rev = self.store.apply(Command::Cas {
-            key: key(T::KIND, name),
-            expected_mod_rev: expected,
-            value: None,
-        })?;
+        let rev = self.apply_write(
+            Command::Cas {
+                key: key(T::KIND, name),
+                expected_mod_rev: expected,
+                value: None,
+            },
+            &audit,
+        )?;
         self.record(T::KIND, name, EventType::Delete, None, audit);
         Ok(rev)
     }
@@ -289,15 +312,30 @@ impl Api {
         // Stored with version 0 so the bytes do not depend on the revision they land at.
         obj.meta_mut().resource_version = 0;
         let name = obj.meta().name.clone();
-        let rev = self.store.apply(Command::Cas {
-            key: key(T::KIND, &name),
-            expected_mod_rev: expected,
-            value: Some(to_canonical_json(&obj).into_bytes()),
-        })?;
+        let rev = self.apply_write(
+            Command::Cas {
+                key: key(T::KIND, &name),
+                expected_mod_rev: expected,
+                value: Some(to_canonical_json(&obj).into_bytes()),
+            },
+            &audit,
+        )?;
         obj.meta_mut().resource_version = rev;
         let json = to_canonical_json(&obj);
         self.record(T::KIND, &name, EventType::Put, Some(json), audit);
         Ok(obj)
+    }
+
+    /// Apply a write stamped with the host time and the audit metadata.
+    fn apply_write(&mut self, cmd: Command, audit: &Audit) -> Result<Revision, Error> {
+        Ok(self.store.apply(Command::Audited {
+            actor: audit.actor.clone(),
+            reason: audit.reason.clone(),
+            cmd: Box::new(Command::Stamped {
+                at_ms: self.now_ms,
+                cmd: Box::new(cmd),
+            }),
+        })?)
     }
 
     fn record(
