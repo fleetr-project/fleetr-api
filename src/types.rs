@@ -382,14 +382,28 @@ impl Deployment {
 ///
 /// Errors are reported per object as `<Kind>/<name>.metadata.dependsOn[i]`;
 /// each cycle is reported once, at the object where it was first closed.
+///
+/// An identity (kind and name) must appear only once: every extra occurrence
+/// is reported as `<Kind>/<name>` with [`Reason::Duplicate`], and the rest of
+/// the graph is checked using the first occurrence only.
 pub fn validate_dependencies<'a>(
     objects: impl IntoIterator<Item = (Kind, &'a ObjectMeta)>,
 ) -> Result<(), Vec<ValidationError>> {
-    let graph: BTreeMap<(Kind, &str), &ObjectMeta> = objects
-        .into_iter()
-        .map(|(k, m)| ((k, m.name.as_str()), m))
-        .collect();
     let mut e = Errors(Vec::new());
+    let mut graph: BTreeMap<(Kind, &str), &ObjectMeta> = BTreeMap::new();
+    for (k, m) in objects {
+        match graph.entry((k, m.name.as_str())) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(m);
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {
+                e.push(
+                    format!("{k:?}/{}", m.name),
+                    Reason::Duplicate(m.name.clone()),
+                );
+            }
+        }
+    }
 
     for (&(kind, name), m) in &graph {
         for (i, d) in m.depends_on.iter().enumerate() {
@@ -783,6 +797,36 @@ mod tests {
             (Pod, &pd),
         ];
         assert_eq!(validate_dependencies(objs), Ok(()));
+    }
+
+    #[test]
+    fn dependencies_duplicate_identity_is_reported() {
+        use Kind::*;
+        let first = with_deps("a", &[(Pod, "zz")]);
+        let second = meta("a");
+        let errs = reasons(validate_dependencies([(Pod, &first), (Pod, &second)]));
+        assert_eq!(
+            errs,
+            vec![
+                ("Pod/a".into(), Reason::Duplicate("a".into())),
+                (
+                    "Pod/a.metadata.dependsOn[0]".into(),
+                    Reason::UnknownReference {
+                        kind: Pod,
+                        name: "zz".into()
+                    }
+                ),
+            ]
+        );
+        // Same name under a different kind is not a duplicate.
+        let other = meta("a");
+        assert_eq!(
+            validate_dependencies([(Pod, &second), (Deployment, &other)]),
+            Ok(())
+        );
+        // Order decides which copy wins: the dropped one is the later one.
+        let errs = reasons(validate_dependencies([(Pod, &second), (Pod, &first)]));
+        assert_eq!(errs, vec![("Pod/a".into(), Reason::Duplicate("a".into()))]);
     }
 
     #[test]
