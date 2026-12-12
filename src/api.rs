@@ -190,11 +190,6 @@ impl Api {
         self.now_ms = now_ms;
     }
 
-    /// The revision that was current at wall-clock time `at_ms` (0 before the first write).
-    pub fn revision_at_time(&self, at_ms: u64) -> Result<Revision, Error> {
-        Ok(self.store.revision_at_time(at_ms)?)
-    }
-
     /// Audit records of the writes matching `q`, in revision order.
     // shortcut: no audit segment is passed to the store, so records of compacted revisions
     // are not returned; revisit when the host owns an `AuditSegment` (fleetr-store audit).
@@ -248,105 +243,38 @@ impl Api {
         Ok(rev)
     }
 
-    /// Read one object at `at` (latest when `None`).
-    pub fn get<T: Resource>(&self, name: &str, at: Option<Revision>) -> Result<T, Error> {
-        let kv = self
-            .store
-            .get(&key(T::KIND, name), at)?
-            .ok_or(Error::NotFound)?;
-        decode(&kv.value, kv.mod_rev)
+    pub fn reader(&self) -> Reader<'_> {
+        Reader::new(&self.store)
     }
 
-    /// All objects of `T`'s kind at `at` (latest when `None`), in name order, plus the
-    /// revision they were read at (start a watch from it to follow changes).
+    /// The revision that was current at wall-clock time `at_ms` (0 before the first write).
+    pub fn revision_at_time(&self, at_ms: u64) -> Result<Revision, Error> {
+        self.reader().revision_at_time(at_ms)
+    }
+
+    /// Read one object at `at` (latest when `None`).
+    pub fn get<T: Resource>(&self, name: &str, at: Option<Revision>) -> Result<T, Error> {
+        self.reader().get(name, at)
+    }
+
+    /// See [`Reader::list`].
     pub fn list<T: Resource>(&self, at: Option<Revision>) -> Result<(Vec<T>, Revision), Error> {
-        let rev = at.unwrap_or(self.current_revision());
-        let start = key(T::KIND, "");
-        let mut end = start.clone();
-        // `Kind/` -> `Kind0`: the first key after every `Kind/...` key.
-        *end.last_mut().expect("prefix is non-empty") += 1;
-        let objs = self
-            .store
-            .range(&start, &end, Some(rev))?
-            .iter()
-            .map(|kv| decode(&kv.value, kv.mod_rev))
-            .collect::<Result<_, _>>()?;
-        Ok((objs, rev))
+        self.reader().list(at)
+    }
+
+    /// Start a watch that delivers every write after `from_rev` (of `kind`, or all kinds).
+    pub fn watch(&self, kind: Option<Kind>, from_rev: Revision) -> Result<Watch, Error> {
+        self.reader().watch(kind, from_rev)
+    }
+
+    /// Deliver events after the cursor and advance it to the current revision.
+    pub fn poll(&self, w: &mut Watch) -> Result<Vec<Event>, Error> {
+        self.reader().poll(w)
     }
 
     /// Drop history before `rev`: reads and watches from older revisions get `TooOld`.
     pub fn compact(&mut self, rev: Revision) -> Result<(), Error> {
         self.store.apply(Command::Compact { rev })?;
-        Ok(())
-    }
-
-    /// Start a watch that delivers every write after `from_rev` (of `kind`, or all kinds).
-    pub fn watch(&self, kind: Option<Kind>, from_rev: Revision) -> Result<Watch, Error> {
-        self.check_watch_rev(from_rev)?;
-        Ok(Watch {
-            kind,
-            last: from_rev,
-        })
-    }
-
-    /// Deliver events after the cursor and advance it to the current revision.
-    pub fn poll(&self, w: &mut Watch) -> Result<Vec<Event>, Error> {
-        self.check_watch_rev(w.last)?;
-        let prefix = w.kind.map_or_else(Vec::new, |k| key(k, ""));
-        let query = AuditQuery {
-            key_prefix: prefix,
-            // `w.last >= compacted`, so every record after it is still live.
-            revisions: w.last.saturating_add(1)..=self.current_revision(),
-            ..AuditQuery::default()
-        };
-        let mut out = Vec::new();
-        for rec in self.store.audit(&[], &query) {
-            // Keys not written through this layer (no `Kind/name` shape) are not resources.
-            let Some((kind, name)) = split_key(&rec.key) else {
-                continue;
-            };
-            let (event_type, object) = match rec.op {
-                AuditOp::Delete => (EventType::Delete, None),
-                AuditOp::Put => {
-                    let kv = self
-                        .store
-                        .get(&rec.key, Some(rec.revision))?
-                        .ok_or_else(|| {
-                            Error::Corrupt(format!("no value at rev {}", rec.revision))
-                        })?;
-                    (
-                        EventType::Put,
-                        Some(canonical_at(kind, &kv.value, rec.revision)?),
-                    )
-                }
-            };
-            out.push(Event {
-                rev: rec.revision,
-                kind,
-                name,
-                event_type,
-                object,
-                audit: Audit {
-                    actor: rec.actor,
-                    reason: rec.reason,
-                },
-            });
-        }
-        w.last = self.current_revision();
-        Ok(out)
-    }
-
-    fn check_watch_rev(&self, rev: Revision) -> Result<(), Error> {
-        if rev < self.compacted_revision() {
-            return Err(Error::TooOld {
-                compacted: self.compacted_revision(),
-            });
-        }
-        if rev > self.current_revision() {
-            return Err(Error::FutureRevision {
-                current: self.current_revision(),
-            });
-        }
         Ok(())
     }
 
@@ -392,6 +320,120 @@ impl Api {
                 cmd: Box::new(cmd),
             }),
         })?)
+    }
+}
+
+/// Read-only access to a store: point reads, lists, time travel and watches. [`Api`] wraps
+/// its own store in one; a replicated member's store is read through [`Reader::new`].
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    store: &'a Store,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(store: &'a Store) -> Self {
+        Reader { store }
+    }
+
+    /// The revision that was current at wall-clock time `at_ms` (0 before the first write).
+    pub fn revision_at_time(&self, at_ms: u64) -> Result<Revision, Error> {
+        Ok(self.store.revision_at_time(at_ms)?)
+    }
+
+    /// Read one object at `at` (latest when `None`).
+    pub fn get<T: Resource>(&self, name: &str, at: Option<Revision>) -> Result<T, Error> {
+        let kv = self
+            .store
+            .get(&key(T::KIND, name), at)?
+            .ok_or(Error::NotFound)?;
+        decode(&kv.value, kv.mod_rev)
+    }
+
+    /// All objects of `T`'s kind at `at` (latest when `None`), in name order, plus the
+    /// revision they were read at (start a watch from it to follow changes).
+    pub fn list<T: Resource>(&self, at: Option<Revision>) -> Result<(Vec<T>, Revision), Error> {
+        let rev = at.unwrap_or(self.store.current_revision());
+        let start = key(T::KIND, "");
+        let mut end = start.clone();
+        // `Kind/` -> `Kind0`: the first key after every `Kind/...` key.
+        *end.last_mut().expect("prefix is non-empty") += 1;
+        let objs = self
+            .store
+            .range(&start, &end, Some(rev))?
+            .iter()
+            .map(|kv| decode(&kv.value, kv.mod_rev))
+            .collect::<Result<_, _>>()?;
+        Ok((objs, rev))
+    }
+
+    /// Start a watch that delivers every write after `from_rev` (of `kind`, or all kinds).
+    pub fn watch(&self, kind: Option<Kind>, from_rev: Revision) -> Result<Watch, Error> {
+        self.check_watch_rev(from_rev)?;
+        Ok(Watch {
+            kind,
+            last: from_rev,
+        })
+    }
+
+    /// Deliver events after the cursor and advance it to the current revision.
+    pub fn poll(&self, w: &mut Watch) -> Result<Vec<Event>, Error> {
+        self.check_watch_rev(w.last)?;
+        let prefix = w.kind.map_or_else(Vec::new, |k| key(k, ""));
+        let query = AuditQuery {
+            key_prefix: prefix,
+            // `w.last >= compacted`, so every record after it is still live.
+            revisions: w.last.saturating_add(1)..=self.store.current_revision(),
+            ..AuditQuery::default()
+        };
+        let mut out = Vec::new();
+        for rec in self.store.audit(&[], &query) {
+            // Keys not written through this layer (no `Kind/name` shape) are not resources.
+            let Some((kind, name)) = split_key(&rec.key) else {
+                continue;
+            };
+            let (event_type, object) = match rec.op {
+                AuditOp::Delete => (EventType::Delete, None),
+                AuditOp::Put => {
+                    let kv = self
+                        .store
+                        .get(&rec.key, Some(rec.revision))?
+                        .ok_or_else(|| {
+                            Error::Corrupt(format!("no value at rev {}", rec.revision))
+                        })?;
+                    (
+                        EventType::Put,
+                        Some(canonical_at(kind, &kv.value, rec.revision)?),
+                    )
+                }
+            };
+            out.push(Event {
+                rev: rec.revision,
+                kind,
+                name,
+                event_type,
+                object,
+                audit: Audit {
+                    actor: rec.actor,
+                    reason: rec.reason,
+                },
+            });
+        }
+        w.last = self.store.current_revision();
+        Ok(out)
+    }
+
+    fn check_watch_rev(&self, rev: Revision) -> Result<(), Error> {
+        if rev < self.store.compacted_revision() {
+            return Err(Error::TooOld {
+                compacted: self.store.compacted_revision(),
+            });
+        }
+        if rev > self.store.current_revision() {
+            return Err(Error::FutureRevision {
+                current: self.store.current_revision(),
+            });
+        }
+        Ok(())
     }
 }
 
