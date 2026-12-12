@@ -117,7 +117,7 @@ pub struct PodSpec {
     pub node_name: Option<String>,
     /// A Pod fits a Node only if every pair is present in the Node's labels.
     /// The filter itself lives in fleetr-sched.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default)]
     pub node_selector: BTreeMap<String, String>,
 }
 
@@ -788,12 +788,13 @@ mod tests {
             labels(&[("disk", "ssd"), ("zone", "a")])
         );
         assert_eq!(serde_json::to_string(&spec).unwrap(), json);
-        // Absent means empty, and an empty selector is not serialized.
+        // serde `default`: an absent field parses as empty. An empty selector is
+        // serialized (fleetr-schema probes `Default` JSON to decide what is omittable).
         let bare: PodSpec = serde_json::from_str(r#"{"containers":[]}"#).unwrap();
         assert!(bare.node_selector.is_empty());
-        assert!(!serde_json::to_string(&bare)
+        assert!(serde_json::to_string(&bare)
             .unwrap()
-            .contains("nodeSelector"));
+            .contains(r#""nodeSelector":{}"#));
     }
 
     #[test]
