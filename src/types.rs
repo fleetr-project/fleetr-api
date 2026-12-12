@@ -668,6 +668,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_unknown_fields_are_parse_errors() {
+        let mut d = deployment("a");
+        d.metadata.depends_on = vec![dep(Kind::Pod, "b")];
+        let base: serde_json::Value = serde_json::from_str(&to_canonical_json(&d)).unwrap();
+        // The untouched document parses, so each failure below is caused by
+        // the one injected field.
+        assert_eq!(from_json::<Deployment>(&base.to_string()).unwrap(), d);
+        for ptr in [
+            "/metadata",
+            "/spec/template/spec/containers/0",
+            "/metadata/dependsOn/0",
+        ] {
+            let mut v = base.clone();
+            v.pointer_mut(ptr)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("bogus".into(), 1.into());
+            assert!(
+                from_json::<Deployment>(&v.to_string()).is_err(),
+                "unknown field under {ptr} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn self_dependency_requires_the_same_kind() {
+        let mut d = deployment("a");
+        d.metadata.depends_on = vec![dep(Kind::Pod, "a")];
+        assert_eq!(d.validate(), Ok(()), "Pod/a is not Deployment/a");
+        d.metadata.depends_on = vec![dep(Kind::Deployment, "a")];
+        assert_eq!(
+            reasons(d.validate()),
+            vec![("metadata.dependsOn[0]".into(), Reason::SelfDependency)]
+        );
+    }
+
+    #[test]
     fn valid_objects_pass() {
         assert_eq!(deployment("api").validate(), Ok(()));
         let mut d = deployment("api");
