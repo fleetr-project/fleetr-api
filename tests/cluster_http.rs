@@ -217,6 +217,27 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
     rv.metadata.resource_version = 7;
     a.create(&rv, None).await.unwrap();
 
+    // Delete with precondition 0 of an existing object: Conflict, and the object stays.
+    assert_eq!(
+        b.delete::<Pod>("p", Some(0), None).await.unwrap_err(),
+        ClientError::Api(Error::Conflict {
+            actual: v2.metadata.resource_version
+        })
+    );
+    assert_eq!(
+        a.get::<Pod>("p", At::Latest)
+            .await
+            .unwrap()
+            .metadata
+            .resource_version,
+        v2.metadata.resource_version
+    );
+    // Delete with a non-zero precondition of a missing object: NotFound.
+    assert_eq!(
+        a.delete::<Pod>("none", Some(5), None).await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+
     // Delete honours its precondition, then removes the object everywhere.
     assert_eq!(
         b.delete::<Pod>("p", Some(v1.metadata.resource_version), None)
