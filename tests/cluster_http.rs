@@ -193,6 +193,30 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
         ClientError::Api(Error::NotFound)
     );
 
+    // Update at version 0 of a missing object: NotFound, and nothing is created.
+    let mut z = pod("zero", "x");
+    z.metadata.resource_version = 0;
+    assert_eq!(
+        a.update(&z, None).await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+    assert_eq!(
+        a.get::<Pod>("zero", At::Latest).await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+    // Delete with precondition 0 of a missing object: NotFound, no revision written.
+    let (_, before) = a.list::<Pod>(At::Latest).await.unwrap();
+    assert_eq!(
+        a.delete::<Pod>("none", Some(0), None).await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+    let (_, after) = a.list::<Pod>(At::Latest).await.unwrap();
+    assert_eq!(before, after);
+    // Create ignores a client-sent resourceVersion.
+    let mut rv = pod("rv", "x");
+    rv.metadata.resource_version = 7;
+    a.create(&rv, None).await.unwrap();
+
     // Delete honours its precondition, then removes the object everywhere.
     assert_eq!(
         b.delete::<Pod>("p", Some(v1.metadata.resource_version), None)
