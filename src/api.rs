@@ -130,7 +130,7 @@ pub struct Api {
     now_ms: u64,
 }
 
-fn key(kind: Kind, name: &str) -> Vec<u8> {
+pub(crate) fn key(kind: Kind, name: &str) -> Vec<u8> {
     format!("{kind:?}/{name}").into_bytes()
 }
 
@@ -357,7 +357,7 @@ impl Api {
     }
 }
 
-fn check_audit(a: &Audit) -> Result<(), Error> {
+pub(crate) fn check_audit(a: &Audit) -> Result<(), Error> {
     if a.actor.trim().is_empty() {
         return Err(Error::MissingActor);
     }
