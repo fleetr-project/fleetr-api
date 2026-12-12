@@ -548,6 +548,9 @@ impl Server {
                 })
                 .map_err(ClientError::Api);
         }
+        // shortcut: a delete without a precondition reads the version, then CAS-deletes at
+        // it, so a write landing in between yields Conflict where the single-node Api never
+        // does; revisit if clients need a blind delete (needs a store-level delete).
         let api = ClientError::Api;
         let expected = match expected {
             Some(e) if e != 0 => e,
