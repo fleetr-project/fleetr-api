@@ -484,6 +484,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_exec_probe_is_rejected() {
+        let mut e = Errors(Vec::new());
+        validate_probe(&mut e, "p".into(), &Probe::Exec { command: vec![] });
+        assert_eq!(
+            e.0,
+            vec![ValidationError {
+                path: "p".into(),
+                reason: Reason::Empty,
+            }]
+        );
+    }
+
+    #[test]
     fn probe_reports_all_problems() {
         let mut e = Errors(Vec::new());
         validate_probe(
