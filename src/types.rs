@@ -758,6 +758,120 @@ mod tests {
         }
     }
 
+    /// Assert that `doc` parses back to `expected`, and that inserting an unknown
+    /// field into the object at each pointer makes parsing fail.
+    fn assert_unknown_fields_rejected<T>(expected: &T, ptrs: &[&str])
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + fmt::Debug,
+    {
+        let base: serde_json::Value = serde_json::from_str(&to_canonical_json(expected)).unwrap();
+        // The untouched document parses, so each failure below is caused by
+        // the one injected field.
+        assert_eq!(&from_json::<T>(&base.to_string()).unwrap(), expected);
+        for ptr in ptrs {
+            let mut v = base.clone();
+            v.pointer_mut(ptr)
+                .unwrap_or_else(|| panic!("pointer {ptr} does not exist in {base}"))
+                .as_object_mut()
+                .unwrap_or_else(|| panic!("{ptr} is not an object"))
+                .insert("bogus".into(), 1.into());
+            assert!(
+                from_json::<T>(&v.to_string()).is_err(),
+                "unknown field under {ptr:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn every_resource_type_rejects_unknown_fields() {
+        // Pod: spec, status, resources, and all three Probe variants (externally tagged,
+        // so each variant body is its own object).
+        let mut pod = Pod {
+            metadata: meta("p"),
+            spec: PodSpec {
+                containers: vec![
+                    Container {
+                        resources: Resources {
+                            cpu_millis: 100,
+                            memory_bytes: 1 << 20,
+                        },
+                        readiness: Some(Probe::Http {
+                            path: "/healthz".into(),
+                            port: 80,
+                        }),
+                        liveness: Some(Probe::Tcp { port: 81 }),
+                        ..container("a")
+                    },
+                    Container {
+                        liveness: Some(Probe::Exec {
+                            command: vec!["true".into()],
+                        }),
+                        ..container("b")
+                    },
+                ],
+                node_name: Some("n".into()),
+                node_selector: labels(&[("disk", "ssd")]),
+            },
+            status: PodStatus {
+                phase: PodPhase::Running,
+                ready: true,
+            },
+        };
+        pod.metadata.depends_on = vec![dep(Kind::Node, "n")];
+        assert_unknown_fields_rejected(
+            &pod,
+            &[
+                "",
+                "/metadata",
+                "/metadata/dependsOn/0",
+                "/spec",
+                "/status",
+                "/spec/containers/0",
+                "/spec/containers/0/resources",
+                "/spec/containers/0/readiness/http",
+                "/spec/containers/0/liveness/tcp",
+                "/spec/containers/1/liveness/exec",
+            ],
+        );
+
+        let node = Node {
+            metadata: meta("n"),
+            spec: NodeSpec {
+                capacity: Resources {
+                    cpu_millis: 4000,
+                    memory_bytes: 1 << 30,
+                },
+                unschedulable: true,
+            },
+            status: NodeStatus { ready: true },
+        };
+        assert_unknown_fields_rejected(
+            &node,
+            &["", "/metadata", "/spec", "/spec/capacity", "/status"],
+        );
+
+        let mut dep_obj = deployment("d");
+        dep_obj.status = DeploymentStatus {
+            replicas: 2,
+            ready_replicas: 1,
+        };
+        assert_unknown_fields_rejected(
+            &dep_obj,
+            &[
+                "",
+                "/metadata",
+                "/spec",
+                "/spec/template",
+                "/spec/template/spec",
+                "/spec/template/spec/containers/0",
+                "/spec/template/spec/containers/0/readiness/http",
+                "/status",
+            ],
+        );
+
+        assert_unknown_fields_rejected(&lease_obj("n"), &["", "/metadata", "/spec"]);
+    }
+
     #[test]
     fn self_dependency_requires_the_same_kind() {
         let mut d = deployment("a");
