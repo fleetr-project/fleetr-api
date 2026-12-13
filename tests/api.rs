@@ -546,3 +546,128 @@ fn lease_validation_and_unknown_fields() {
         r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"dependsOn":[]},"spec":{"renewTimeMs":7}}"#
     );
 }
+
+#[test]
+fn bind_second_bind_from_same_snapshot_is_a_conflict() {
+    let mut api = Api::new();
+    let n = api.create(node("n1"), who("t")).unwrap();
+    let p1 = api.create(pod("p1", "img"), who("t")).unwrap();
+    let p2 = api.create(pod("p2", "img"), who("t")).unwrap();
+    let bound = api
+        .bind(
+            "p1",
+            p1.metadata.resource_version,
+            "n1",
+            n.metadata.resource_version,
+            who("sched"),
+        )
+        .unwrap();
+    assert_eq!(bound.spec.node_name.as_deref(), Some("n1"));
+    let stored: Pod = api.get("p1", None).unwrap();
+    assert_eq!(stored, bound);
+    // The Node's version moved in the same revision as the Pod's.
+    let n_after: Node = api.get("n1", None).unwrap();
+    assert_eq!(
+        n_after.metadata.resource_version,
+        bound.metadata.resource_version
+    );
+    // p2 was bound from the same snapshot: the stale Node version is rejected.
+    let err = api
+        .bind(
+            "p2",
+            p2.metadata.resource_version,
+            "n1",
+            n.metadata.resource_version,
+            who("sched"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Error::Conflict {
+            actual: n_after.metadata.resource_version
+        }
+    );
+    // A fresh snapshot succeeds.
+    api.bind(
+        "p2",
+        p2.metadata.resource_version,
+        "n1",
+        n_after.metadata.resource_version,
+        who("sched"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn bind_failure_writes_nothing() {
+    let mut api = Api::new();
+    let n = api.create(node("n1"), who("t")).unwrap();
+    let p = api.create(pod("p1", "img"), who("t")).unwrap();
+    let rev = api.current_revision();
+    let (pv, nv) = (p.metadata.resource_version, n.metadata.resource_version);
+    for (pod_rv, node_rv) in [(pv + 100, nv), (pv, nv + 100)] {
+        assert!(matches!(
+            api.bind("p1", pod_rv, "n1", node_rv, who("s")),
+            Err(Error::Conflict { .. })
+        ));
+    }
+    assert_eq!(
+        api.bind("p1", pv, "missing", nv, who("s")),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        api.bind("nope", pv, "n1", nv, who("s")),
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        api.bind("p1", pv, "n1", nv, Audit::new(" ", None)),
+        Err(Error::MissingActor)
+    );
+    assert_eq!(
+        api.current_revision(),
+        rev,
+        "no failed bind wrote a revision"
+    );
+    assert_eq!(api.get::<Pod>("p1", None).unwrap(), p);
+    assert_eq!(api.get::<Node>("n1", None).unwrap(), n);
+}
+
+#[test]
+fn bind_rejects_an_already_bound_pod_and_emits_both_events_at_one_revision() {
+    let mut api = Api::new();
+    let n = api.create(node("n1"), who("t")).unwrap();
+    let p = api.create(pod("p1", "img"), who("t")).unwrap();
+    let mut w = api.watch(None, api.current_revision()).unwrap();
+    let bound = api
+        .bind(
+            "p1",
+            p.metadata.resource_version,
+            "n1",
+            n.metadata.resource_version,
+            who("sched"),
+        )
+        .unwrap();
+    let events = api.poll(&mut w).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events
+        .iter()
+        .all(|e| e.rev == bound.metadata.resource_version
+            && e.audit.actor == "sched"
+            && e.event_type == EventType::Put));
+    let n2: Node = api.get("n1", None).unwrap();
+    let err = api
+        .bind(
+            "p1",
+            bound.metadata.resource_version,
+            "n1",
+            n2.metadata.resource_version,
+            who("s"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        Error::Conflict {
+            actual: bound.metadata.resource_version
+        }
+    );
+}

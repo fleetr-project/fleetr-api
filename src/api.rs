@@ -17,7 +17,7 @@ use crate::types::{
     from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, ValidationError,
 };
 use fleetr_store::{
-    AuditOp, AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store,
+    AuditOp, AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store, TxnOp,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -246,6 +246,70 @@ impl Api {
             &audit,
         )?;
         Ok(rev)
+    }
+
+    /// Bind Pod `pod_name` to Node `node_name` atomically.
+    ///
+    /// The caller passes the versions it saw in its snapshot. One store `Txn` checks both
+    /// the Pod's and the Node's version, sets `spec.nodeName` on the Pod and rewrites the
+    /// Node unchanged so its version moves. A second bind from the same snapshot therefore
+    /// fails with [`Error::Conflict`] on the Node, even for a different Pod, and a failed
+    /// bind writes nothing. Both objects land in one revision, so a watcher sees the Pod
+    /// and the Node events together.
+    ///
+    /// Design choice (hypothesis: simpler than a generic multi-object CAS API): a
+    /// dedicated operation needs no new public write type, and the store's `Txn` already
+    /// carries the atomicity. Verify by reading `bind_*` tests in `tests/api.rs`.
+    ///
+    /// `Conflict.actual` is the version of the object that mismatched (Pod checked first).
+    /// A Pod that already has a `nodeName` is a `Conflict` on the Pod's current version.
+    pub fn bind(
+        &mut self,
+        pod_name: &str,
+        expected_pod: Revision,
+        node_name: &str,
+        expected_node: Revision,
+        audit: Audit,
+    ) -> Result<Pod, Error> {
+        check_audit(&audit)?;
+        let pod_key = key(Kind::Pod, pod_name);
+        let node_key = key(Kind::Node, node_name);
+        let pod_kv = self.store.get(&pod_key, None)?.ok_or(Error::NotFound)?;
+        let node_kv = self.store.get(&node_key, None)?.ok_or(Error::NotFound)?;
+        let mut pod: Pod = decode(&pod_kv.value, pod_kv.mod_rev)?;
+        if pod_kv.mod_rev != expected_pod || pod.spec.node_name.is_some() {
+            return Err(Error::Conflict {
+                actual: pod_kv.mod_rev,
+            });
+        }
+        if node_kv.mod_rev != expected_node {
+            return Err(Error::Conflict {
+                actual: node_kv.mod_rev,
+            });
+        }
+        pod.spec.node_name = Some(node_name.to_string());
+        pod.check().map_err(Error::Invalid)?;
+        pod.metadata.resource_version = 0;
+        let rev = self.apply_write(
+            Command::Txn {
+                ops: vec![
+                    TxnOp {
+                        key: pod_key,
+                        expected_mod_rev: expected_pod,
+                        value: Some(to_canonical_json(&pod).into_bytes()),
+                    },
+                    TxnOp {
+                        key: node_key,
+                        expected_mod_rev: expected_node,
+                        // Same bytes: the write only moves the Node's version.
+                        value: Some(node_kv.value.clone()),
+                    },
+                ],
+            },
+            &audit,
+        )?;
+        pod.metadata.resource_version = rev;
+        Ok(pod)
     }
 
     pub fn reader(&self) -> Reader<'_> {
