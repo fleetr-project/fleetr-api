@@ -866,6 +866,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scan_continues_past_a_compacted_candidate() {
+        let cfg = Config {
+            id: 1,
+            voters: vec![1],
+            election_ticks: 3,
+            heartbeat_ticks: 1,
+            seed: 1,
+        };
+        let mut m = Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 0);
+        while m.replica().node().role() != Role::Leader {
+            m.tick().unwrap();
+        }
+        let submit = |m: &mut Member<MemWal, _>, write| {
+            let (_, out) = m.submit(write).unwrap();
+            out.writes[0].1.clone()
+        };
+        // Same key, actor and reason throughout: rev 1 creates "a", rev 2 deletes it,
+        // rev 3 re-creates the key as "x" (the write that is retried below).
+        let mut del = w(1, "");
+        del.value = None;
+        assert_eq!(submit(&mut m, w(0, "a")), Ok(1));
+        assert_eq!(submit(&mut m, del), Ok(2));
+        assert_eq!(submit(&mut m, w(0, "x")), Ok(3));
+        m.replica.propose(&Command::Compact { rev: 2 }).unwrap();
+        // Candidates 1 and 2 have unreadable history, but candidate 3 is readable and
+        // matches: the scan must not give up at the first compacted one.
+        assert_eq!(m.applied_as(&w(0, "x")), Applied::At(3));
+        let mut out = Out::default();
+        m.writes.insert(
+            (1, 7),
+            PendingWrite {
+                write: w(0, "x"),
+                sent: None,
+            },
+        );
+        m.propose(1, (1, 7), w(0, "x"), &mut out).unwrap();
+        assert_eq!(out.writes, vec![((1, 7), Ok(3))]);
+    }
+
     fn raft_msg() -> Message {
         Message {
             from: 2,
