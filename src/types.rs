@@ -1,4 +1,5 @@
-//! Resource types shared by every fleetr crate: Node, Pod, Deployment, Lease.
+//! Resource types shared by every fleetr crate: Node, Pod, Deployment, Lease,
+//! Volume, VolumeClaim.
 //!
 //! The JSON produced by [`to_canonical_json`] is the canonical form: field
 //! order is fixed by the struct definitions, maps are sorted (`BTreeMap`),
@@ -19,6 +20,8 @@ pub enum Kind {
     Pod,
     Deployment,
     Lease,
+    Volume,
+    VolumeClaim,
 }
 
 /// The condition a dependency must reach. Only `Ready` exists in Phase 1.
@@ -120,6 +123,9 @@ pub struct PodSpec {
     /// The filter itself lives in fleetr-sched.
     #[serde(default)]
     pub node_selector: BTreeMap<String, String>,
+    /// Names of VolumeClaims in the same namespace that this Pod mounts (no duplicates).
+    #[serde(default)]
+    pub volume_claims: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +212,56 @@ pub struct Lease {
     pub spec: LeaseSpec,
 }
 
+/// How many Pods may use a volume at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessMode {
+    ReadWriteOnce,
+    ReadWriteMany,
+}
+
+fn default_volume_replicas() -> u64 {
+    3
+}
+
+/// A replicated volume. Counts are `u64` so that out-of-range input is a validation error
+/// with a field path, not a parse error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumeSpec {
+    pub size_bytes: u64,
+    /// Number of replicas, 1..=5; defaults to 3.
+    #[serde(default = "default_volume_replicas")]
+    pub replicas: u64,
+    pub access_mode: AccessMode,
+    /// The replica chain: ordered node names. When set, its length must equal `replicas`.
+    #[serde(default)]
+    pub nodes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Volume {
+    pub metadata: ObjectMeta,
+    pub spec: VolumeSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumeClaimSpec {
+    pub size_bytes: u64,
+    pub access_mode: AccessMode,
+    /// The Volume this claim is bound to; binding itself is not done by this crate.
+    #[serde(default)]
+    pub volume_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumeClaim {
+    pub metadata: ObjectMeta,
+    pub spec: VolumeClaimSpec,
+}
+
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
@@ -228,6 +284,17 @@ pub enum Reason {
     },
     /// A dependency cycle, as `Kind/name` steps; the first step is repeated at the end.
     Cycle(Vec<String>),
+    /// A number outside its allowed inclusive range.
+    OutOfRange {
+        min: u64,
+        max: u64,
+        actual: u64,
+    },
+    /// A list whose length must match another field.
+    LengthMismatch {
+        expected: u64,
+        actual: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +429,16 @@ fn validate_pod_spec(e: &mut Errors, path: &str, s: &PodSpec) {
         e.name(format!("{path}.nodeName"), n);
     }
     validate_labels(e, &format!("{path}.nodeSelector"), &s.node_selector);
+    let mut claims = BTreeSet::new();
+    for (i, c) in s.volume_claims.iter().enumerate() {
+        e.name(format!("{path}.volumeClaims[{i}]"), c);
+        if !claims.insert(c) {
+            e.push(
+                format!("{path}.volumeClaims[{i}]"),
+                Reason::Duplicate(c.clone()),
+            );
+        }
+    }
 }
 
 impl Node {
@@ -387,6 +464,62 @@ impl Lease {
                     Reason::UnsupportedDependency,
                 );
             }
+        }
+        e.finish()
+    }
+}
+
+impl Volume {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Volume, &self.metadata);
+        let s = &self.spec;
+        if s.size_bytes == 0 {
+            e.push("spec.sizeBytes", Reason::Empty);
+        }
+        if !(1..=5).contains(&s.replicas) {
+            e.push(
+                "spec.replicas",
+                Reason::OutOfRange {
+                    min: 1,
+                    max: 5,
+                    actual: s.replicas,
+                },
+            );
+        }
+        if let Some(nodes) = &s.nodes {
+            if nodes.len() as u64 != s.replicas {
+                e.push(
+                    "spec.nodes",
+                    Reason::LengthMismatch {
+                        expected: s.replicas,
+                        actual: nodes.len() as u64,
+                    },
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for (i, n) in nodes.iter().enumerate() {
+                e.name(format!("spec.nodes[{i}]"), n);
+                if !seen.insert(n) {
+                    e.push(format!("spec.nodes[{i}]"), Reason::Duplicate(n.clone()));
+                }
+            }
+        }
+        e.finish()
+    }
+}
+
+impl VolumeClaim {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::VolumeClaim, &self.metadata);
+        if self.spec.size_bytes == 0 {
+            e.push("spec.sizeBytes", Reason::Empty);
+        }
+        if let Some(n) = &self.spec.volume_name {
+            e.name("spec.volumeName", n);
         }
         e.finish()
     }
@@ -638,10 +771,179 @@ mod tests {
                         }],
                         node_name: None,
                         node_selector: labels(&[("disk", "ssd")]),
+                        volume_claims: vec!["data".into()],
                     },
                 },
             },
             status: Default::default(),
+        }
+    }
+
+    fn volume(name: &str) -> Volume {
+        Volume {
+            metadata: meta(name),
+            spec: VolumeSpec {
+                size_bytes: 1 << 30,
+                replicas: 3,
+                access_mode: AccessMode::ReadWriteOnce,
+                nodes: Some(vec!["n1".into(), "n2".into(), "n3".into()]),
+            },
+        }
+    }
+
+    fn claim(name: &str) -> VolumeClaim {
+        VolumeClaim {
+            metadata: meta(name),
+            spec: VolumeClaimSpec {
+                size_bytes: 1 << 20,
+                access_mode: AccessMode::ReadWriteMany,
+                volume_name: Some("v1".into()),
+            },
+        }
+    }
+
+    #[test]
+    fn volume_validation_reports_each_field() {
+        assert_eq!(volume("v1").validate(), Ok(()));
+        let mut v = volume("v1");
+        v.spec.nodes = None;
+        assert_eq!(v.validate(), Ok(()));
+
+        let mut v = volume("v1");
+        v.spec.size_bytes = 0;
+        assert_eq!(
+            reasons(v.validate()),
+            vec![("spec.sizeBytes".into(), Reason::Empty)]
+        );
+        for bad in [0u64, 6] {
+            let mut v = volume("v1");
+            v.spec.replicas = bad;
+            v.spec.nodes = None;
+            assert_eq!(
+                reasons(v.validate()),
+                vec![(
+                    "spec.replicas".into(),
+                    Reason::OutOfRange {
+                        min: 1,
+                        max: 5,
+                        actual: bad
+                    }
+                )]
+            );
+        }
+        for ok in [1u64, 5] {
+            let mut v = volume("v1");
+            v.spec.replicas = ok;
+            v.spec.nodes = None;
+            assert_eq!(v.validate(), Ok(()));
+        }
+        let mut v = volume("v1");
+        v.spec.nodes = Some(vec!["n1".into(), "n2".into()]);
+        assert_eq!(
+            reasons(v.validate()),
+            vec![(
+                "spec.nodes".into(),
+                Reason::LengthMismatch {
+                    expected: 3,
+                    actual: 2
+                }
+            )]
+        );
+        let mut v = volume("v1");
+        v.spec.nodes = Some(vec!["n1".into(), "n2".into(), "n1".into()]);
+        assert_eq!(
+            reasons(v.validate()),
+            vec![("spec.nodes[2]".into(), Reason::Duplicate("n1".into()))]
+        );
+        let mut v = volume("v1");
+        v.spec.nodes = Some(vec!["n1".into(), "Bad_Node".into(), "n3".into()]);
+        assert_eq!(
+            reasons(v.validate()),
+            vec![(
+                "spec.nodes[1]".into(),
+                Reason::InvalidName("Bad_Node".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn volume_replicas_default_to_three_and_json_round_trips() {
+        let v: Volume = from_json(
+            r#"{"metadata":{"name":"v1"},"spec":{"sizeBytes":10,"accessMode":"ReadWriteMany"}}"#,
+        )
+        .unwrap();
+        assert_eq!(v.spec.replicas, 3);
+        assert_eq!(v.spec.nodes, None);
+        // Every field is always emitted (no skip_serializing_if).
+        let json = to_canonical_json(&v);
+        assert!(json.contains(r#""nodes":null"#), "{json}");
+        assert_eq!(from_json::<Volume>(&json).unwrap(), v);
+        assert!(from_json::<Volume>(
+            r#"{"metadata":{"name":"v1"},"spec":{"sizeBytes":10,"accessMode":"Other"}}"#
+        )
+        .is_err());
+        assert_unknown_fields_rejected(&volume("v1"), &["", "/metadata", "/spec"]);
+        assert_unknown_fields_rejected(&claim("c1"), &["", "/metadata", "/spec"]);
+    }
+
+    #[test]
+    fn volume_claim_validation_reports_each_field() {
+        assert_eq!(claim("c1").validate(), Ok(()));
+        let mut c = claim("c1");
+        c.spec.volume_name = None;
+        assert_eq!(c.validate(), Ok(()));
+        c.spec.size_bytes = 0;
+        c.spec.volume_name = Some("Bad_Name".into());
+        assert_eq!(
+            reasons(c.validate()),
+            vec![
+                ("spec.sizeBytes".into(), Reason::Empty),
+                (
+                    "spec.volumeName".into(),
+                    Reason::InvalidName("Bad_Name".into())
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn pod_volume_claims_reject_duplicates_and_bad_names() {
+        let mut p = pod_with_claims(&["a", "b"]);
+        assert_eq!(p.validate(), Ok(()));
+        p = pod_with_claims(&["a", "b", "a"]);
+        assert_eq!(
+            reasons(p.validate()),
+            vec![("spec.volumeClaims[2]".into(), Reason::Duplicate("a".into()))]
+        );
+        p = pod_with_claims(&["Bad_Name"]);
+        assert_eq!(
+            reasons(p.validate()),
+            vec![(
+                "spec.volumeClaims[0]".into(),
+                Reason::InvalidName("Bad_Name".into())
+            )]
+        );
+        // A Deployment's template is checked the same way.
+        let mut d = deployment("web");
+        d.spec.template.spec.volume_claims = vec!["a".into(), "a".into()];
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "spec.template.spec.volumeClaims[1]".into(),
+                Reason::Duplicate("a".into())
+            )]
+        );
+    }
+
+    fn pod_with_claims(names: &[&str]) -> Pod {
+        Pod {
+            metadata: meta("p"),
+            spec: PodSpec {
+                containers: vec![container("main")],
+                volume_claims: names.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -811,6 +1113,7 @@ mod tests {
                 ],
                 node_name: Some("n".into()),
                 node_selector: labels(&[("disk", "ssd")]),
+                volume_claims: vec!["data".into()],
             },
             status: PodStatus {
                 phase: PodPhase::Running,
@@ -953,7 +1256,7 @@ mod tests {
 
     #[test]
     fn node_selector_json_round_trip() {
-        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"}}"#;
+        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"},"volumeClaims":[]}"#;
         let spec: PodSpec = serde_json::from_str(json).unwrap();
         assert_eq!(
             spec.node_selector,

@@ -2,8 +2,8 @@
 
 use fleetr_api::api::{Api, Audit, Error, EventType, Resource};
 use fleetr_api::types::{
-    from_json, to_canonical_json, Container, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod,
-    PodSpec, Reason,
+    from_json, to_canonical_json, AccessMode, Container, Kind, Lease, LeaseSpec, Node, ObjectMeta,
+    Pod, PodSpec, Reason, Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
 };
 use fleetr_store::{Command, Store};
 use std::collections::BTreeMap;
@@ -670,4 +670,101 @@ fn bind_rejects_an_already_bound_pod_and_emits_both_events_at_one_revision() {
             actual: bound.metadata.resource_version
         }
     );
+}
+
+fn volume(name: &str) -> Volume {
+    Volume {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        spec: VolumeSpec {
+            size_bytes: 1 << 30,
+            replicas: 3,
+            access_mode: AccessMode::ReadWriteOnce,
+            nodes: Some(vec!["n1".into(), "n2".into(), "n3".into()]),
+        },
+    }
+}
+
+fn volume_claim(name: &str) -> VolumeClaim {
+    VolumeClaim {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        spec: VolumeClaimSpec {
+            size_bytes: 1 << 20,
+            access_mode: AccessMode::ReadWriteMany,
+            volume_name: None,
+        },
+    }
+}
+
+#[test]
+fn volume_and_claim_round_trip_through_create_get_and_watch() {
+    let mut api = Api::new();
+    let v = api.create(volume("data"), who("admin")).unwrap();
+    // Same name, different kind: separate objects.
+    let c = api.create(volume_claim("data"), who("admin")).unwrap();
+    assert_eq!(v.metadata.resource_version, 1);
+    assert_eq!(c.metadata.resource_version, 2);
+    assert_eq!(api.get::<Volume>("data", None).unwrap(), v);
+    assert_eq!(api.get::<VolumeClaim>("data", None).unwrap(), c);
+
+    let mut w = api.watch(Some(Kind::Volume), 0).unwrap();
+    let seen = api.poll(&mut w).unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].kind, Kind::Volume);
+    let mut w = api.watch(None, 0).unwrap();
+    let kinds: Vec<Kind> = api.poll(&mut w).unwrap().iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, vec![Kind::Volume, Kind::VolumeClaim]);
+
+    // Update, then time travel to the old spec.
+    let mut bigger = v.clone();
+    bigger.spec.size_bytes = 2 << 30;
+    let v2 = api.update(bigger, who("admin")).unwrap();
+    let old: Volume = api.get("data", Some(v.metadata.resource_version)).unwrap();
+    assert_eq!(old.spec.size_bytes, 1 << 30);
+    assert_eq!(v2.spec.size_bytes, 2 << 30);
+}
+
+#[test]
+fn volume_cas_with_stale_resource_version_conflicts() {
+    let mut api = Api::new();
+    let v1 = api.create(volume("data"), who("a")).unwrap();
+    let mut changed = v1.clone();
+    changed.spec.access_mode = AccessMode::ReadWriteMany;
+    let v2 = api.update(changed, who("a")).unwrap();
+    let mut stale = v1.clone();
+    stale.spec.size_bytes = 5;
+    assert_eq!(
+        api.update(stale, who("b")),
+        Err(Error::Conflict {
+            actual: v2.metadata.resource_version
+        })
+    );
+    assert_eq!(api.get::<Volume>("data", None).unwrap(), v2);
+}
+
+#[test]
+fn invalid_volume_objects_and_pods_are_rejected_on_create() {
+    let mut api = Api::new();
+    let mut v = volume("data");
+    v.spec.replicas = 9;
+    assert!(matches!(api.create(v, who("a")), Err(Error::Invalid(_))));
+    let mut c = volume_claim("c");
+    c.spec.size_bytes = 0;
+    assert!(matches!(api.create(c, who("a")), Err(Error::Invalid(_))));
+
+    let mut p = pod("p", "img");
+    p.spec.volume_claims = vec!["c".into(), "c".into()];
+    match api.create(p, who("a")) {
+        Err(Error::Invalid(errs)) => assert!(errs
+            .iter()
+            .any(|e| e.path == "spec.volumeClaims[1]" && matches!(e.reason, Reason::Duplicate(_)))),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    // Nothing was stored by the rejected writes.
+    assert_eq!(api.current_revision(), 0);
 }
