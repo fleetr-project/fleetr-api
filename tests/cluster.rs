@@ -1,13 +1,13 @@
 //! Three API members over a lossy, reordering network with leader crashes and partitions.
 //!
-//! shortcut: drives the members with its own small network loop (reusing the raft
-//! simulator's seeded `Rng`), like fleetr-store's tests/replicated.rs, because fleetr-sim
+//! shortcut: drives the members with its own small network loop (using fleetr-sim's
+//! seeded `Rng`), like fleetr-store's tests/replicated.rs, because fleetr-sim
 //! cannot host a state machine yet; move once it can (fleetr-project/fleetr-sim#1).
 
 use fleetr_api::api::{Audit, Error};
 use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
-use fleetr_raft::sim::Rng;
 use fleetr_raft::{Config, NodeId, Role};
+use fleetr_sim::Rng;
 use fleetr_store::replica::{MemWal, Replica};
 use fleetr_store::{AuditQuery, Revision};
 use std::collections::{BTreeMap, BTreeSet};
