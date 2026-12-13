@@ -255,3 +255,41 @@ async fn watch_streams_and_reconnects_from_a_revision() {
         Err(ClientError::Api(Error::TooOld { compacted: 5 }))
     ));
 }
+
+#[tokio::test]
+async fn reads_and_watch_across_compaction() {
+    let c = start().await;
+    let alice = c.client("alice");
+
+    let v1 = alice.create(&pod("web", "a"), None).await.unwrap();
+    // `from` is the last revision seen, so the stream starts after rev 1.
+    let mut w = alice.watch(None, 1).await.unwrap();
+
+    let mut v2 = v1.clone();
+    v2.spec.containers[0].image = "b".into();
+    alice.update(&v2, None).await.unwrap();
+    let e = next(&mut w).await;
+    assert_eq!(
+        (e.rev, e.event_type, e.name.as_str()),
+        (2, EventType::Put, "web")
+    );
+
+    // Compacted and future revisions round-trip through the HTTP status mapping.
+    c.server.with_api(|a| a.compact(2)).unwrap();
+    assert!(matches!(
+        alice.get::<Pod>("web", At::Revision(1)).await,
+        Err(ClientError::Api(Error::TooOld { .. }))
+    ));
+    assert!(matches!(
+        alice.get::<Pod>("web", At::Revision(99)).await,
+        Err(ClientError::Api(Error::FutureRevision { .. }))
+    ));
+
+    // The watch opened before compaction survives it and sees the next write.
+    alice.delete::<Pod>("web", None, None).await.unwrap();
+    let e = next(&mut w).await;
+    assert_eq!(
+        (e.rev, e.event_type, e.name.as_str()),
+        (3, EventType::Delete, "web")
+    );
+}
