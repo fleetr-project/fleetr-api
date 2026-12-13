@@ -600,8 +600,18 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             let ours = p.term == self.replica.node().term();
             let result = match res {
                 Ok(rev) if ours => Some(Ok(rev)),
-                Err(e) if ours => Some(self.applied_as(&p.write).ok_or(e.into())),
-                _ => self.applied_as(&p.write).map(Ok),
+                Err(e) if ours => Some(match self.applied_as(&p.write) {
+                    Applied::At(rev) => Ok(rev),
+                    Applied::No => Err(e.into()),
+                    Applied::Unknown => Err(Error::OutcomeUnknown),
+                }),
+                _ => match self.applied_as(&p.write) {
+                    Applied::At(rev) => Some(Ok(rev)),
+                    // shortcut: a lost-leadership proposal whose history is compacted is
+                    // retried by the origin; the retry then gets `OutcomeUnknown` if it
+                    // still cannot be decided. Revisit with value-carrying audit records.
+                    Applied::No | Applied::Unknown => None,
+                },
             };
             // `None`: the entry at `index` was another leader's; the origin retries.
             if let Some(result) = result {
@@ -672,29 +682,49 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         }
     }
 
-    /// The revision `w` landed at, if the store history shows it applied: the write that
-    /// replaced version `w.expected` of `w.key` after `w.floor` has `w`'s value, actor and
-    /// reason. `None` if not, or if that history was compacted away.
-    fn applied_as(&self, w: &Write) -> Option<Revision> {
+    /// Whether the store history shows `w` applied: the write that replaced version
+    /// `w.expected` of `w.key` after `w.floor` has `w`'s value, actor and reason.
+    /// `Unknown` if a candidate's history was MVCC-compacted away, so it cannot be told
+    /// apart from a conflicting write (audit records carry no values).
+    fn applied_as(&self, w: &Write) -> Applied {
         let store = self.store();
         let q = AuditQuery {
             key_prefix: w.key.clone(),
             revisions: w.floor.max(w.expected) + 1..=Revision::MAX,
             ..AuditQuery::default()
         };
-        let value_at =
-            |rev| (store.get(&w.key, Some(rev)).ok()).map(|kv| kv.map(|kv| (kv.mod_rev, kv.value)));
-        self.replica
-            .audit(&q)
-            .into_iter()
+        // `Err(())`: compacted away.
+        let value_at = |rev| {
+            (store.get(&w.key, Some(rev)).ok())
+                .map(|kv| kv.map(|kv| (kv.mod_rev, kv.value)))
+                .ok_or(())
+        };
+        let mut unknown = false;
+        for r in (self.replica.audit(&q).into_iter())
             .filter(|r| r.key == w.key && r.actor == w.audit.actor && r.reason == w.audit.reason)
-            .find(|r| {
-                let before = value_at(r.revision - 1).map(|kv| kv.map_or(0, |(rev, _)| rev));
-                before == Some(w.expected)
-                    && value_at(r.revision).map(|kv| kv.map(|(_, v)| v)) == Some(w.value.clone())
-            })
-            .map(|r| r.revision)
+        {
+            let (Ok(before), Ok(after)) = (value_at(r.revision - 1), value_at(r.revision)) else {
+                unknown = true;
+                continue;
+            };
+            if before.map_or(0, |(rev, _)| rev) == w.expected && after.map(|(_, v)| v) == w.value {
+                return Applied::At(r.revision);
+            }
+        }
+        if unknown {
+            Applied::Unknown
+        } else {
+            Applied::No
+        }
     }
+}
+
+/// Outcome of [`Member::applied_as`].
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+    At(Revision),
+    No,
+    Unknown,
 }
 
 /// What the HTTPS server needs from a [`Member`], without its WAL and audit types, so one
@@ -774,12 +804,66 @@ mod tests {
         // Same value and actor, but it replaced version 2, not 1: a genuine conflict.
         assert_eq!(submit(w(1, "x")), Err(Error::Conflict { actual: 3 }));
         // Ignoring the floor, only the write that replaced the expected version matches.
-        assert_eq!(m.applied_as(&w(1, "x")), None);
-        assert_eq!(m.applied_as(&w(0, "x")), Some(1));
-        assert_eq!(m.applied_as(&w(2, "x")), Some(3));
+        assert_eq!(m.applied_as(&w(1, "x")), Applied::No);
+        assert_eq!(m.applied_as(&w(0, "x")), Applied::At(1));
+        assert_eq!(m.applied_as(&w(2, "x")), Applied::At(3));
         let (_, out) = m.read().unwrap();
         assert_eq!(out.reads.len(), 1);
         assert_eq!(out.reads[0].1, 3);
+    }
+
+    #[test]
+    fn retry_after_compaction_is_not_a_conflict() {
+        let cfg = Config {
+            id: 1,
+            voters: vec![1],
+            election_ticks: 3,
+            heartbeat_ticks: 1,
+            seed: 1,
+        };
+        let mut m = Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 0);
+        while m.replica().node().role() != Role::Leader {
+            m.tick().unwrap();
+        }
+        let submit = |m: &mut Member<MemWal, _>, write| {
+            let (_, out) = m.submit(write).unwrap();
+            out.writes[0].1.clone()
+        };
+        assert_eq!(submit(&mut m, w(0, "x")), Ok(1));
+        assert_eq!(submit(&mut m, w(1, "y")), Ok(2));
+        // Before compaction the retried first write is recognised.
+        assert_eq!(m.applied_as(&w(0, "x")), Applied::At(1));
+        m.replica.propose(&Command::Compact { rev: 2 }).unwrap();
+        assert_eq!(m.store().compacted_revision(), 2);
+        // The history is gone: the retry's outcome is unknown, never a Conflict.
+        assert_eq!(m.applied_as(&w(0, "x")), Applied::Unknown);
+        // A forwarded retry re-proposes the original write (floor 0) under a new request.
+        let mut out = Out::default();
+        m.writes.insert(
+            (1, 99),
+            PendingWrite {
+                write: w(0, "x"),
+                sent: None,
+            },
+        );
+        m.propose(1, (1, 99), w(0, "x"), &mut out).unwrap();
+        assert_eq!(out.writes, vec![((1, 99), Err(Error::OutcomeUnknown))]);
+        // A retry whose floor already covers every record is a plain conflict.
+        let mut late = w(0, "x");
+        late.floor = 2;
+        let mut out = Out::default();
+        m.writes.insert(
+            (1, 100),
+            PendingWrite {
+                write: late.clone(),
+                sent: None,
+            },
+        );
+        m.propose(1, (1, 100), late, &mut out).unwrap();
+        assert_eq!(
+            out.writes,
+            vec![((1, 100), Err(Error::Conflict { actual: 2 }))]
+        );
     }
 
     fn raft_msg() -> Message {

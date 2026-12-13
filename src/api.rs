@@ -101,6 +101,9 @@ pub enum Error {
     FutureRevision {
         current: Revision,
     },
+    /// A write was retried and the history that would show whether the first copy applied
+    /// was MVCC-compacted away. It may or may not have applied: re-read the object.
+    OutcomeUnknown,
     /// A stored value failed to parse (a bug, never expected).
     Corrupt(String),
 }
