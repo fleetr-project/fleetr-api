@@ -190,6 +190,7 @@ fn status_of(e: &ClientError) -> StatusCode {
             Error::MissingActor => StatusCode::UNAUTHORIZED,
             Error::TooOld { .. } => StatusCode::GONE,
             Error::FutureRevision { .. } => StatusCode::BAD_REQUEST,
+            Error::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
             Error::Corrupt(_) => StatusCode::INTERNAL_SERVER_ERROR,
         },
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
