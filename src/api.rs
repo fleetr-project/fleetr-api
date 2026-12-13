@@ -14,7 +14,7 @@
 //! [`Error::TooOld`] and must re-list.
 
 use crate::types::{
-    from_json, to_canonical_json, Deployment, Kind, Node, ObjectMeta, Pod, ValidationError,
+    from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, ValidationError,
 };
 use fleetr_store::{
     AuditOp, AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store,
@@ -48,6 +48,7 @@ macro_rules! resource {
 resource!(Node, Kind::Node);
 resource!(Pod, Kind::Pod);
 resource!(Deployment, Kind::Deployment);
+resource!(Lease, Kind::Lease);
 
 /// Who made a write and why. Stored with the write's event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +142,7 @@ pub(crate) fn key(kind: Kind, name: &str) -> Vec<u8> {
 fn split_key(k: &[u8]) -> Option<(Kind, String)> {
     let s = std::str::from_utf8(k).ok()?;
     let (kind, name) = s.split_once('/')?;
-    let kind = [Kind::Node, Kind::Pod, Kind::Deployment]
+    let kind = [Kind::Node, Kind::Pod, Kind::Deployment, Kind::Lease]
         .into_iter()
         .find(|k| format!("{k:?}") == kind)?;
     Some((kind, name.to_string()))
@@ -153,6 +154,7 @@ fn canonical_at(kind: Kind, value: &[u8], rev: Revision) -> Result<String, Error
         Kind::Node => to_canonical_json(&decode::<Node>(value, rev)?),
         Kind::Pod => to_canonical_json(&decode::<Pod>(value, rev)?),
         Kind::Deployment => to_canonical_json(&decode::<Deployment>(value, rev)?),
+        Kind::Lease => to_canonical_json(&decode::<Lease>(value, rev)?),
     })
 }
 

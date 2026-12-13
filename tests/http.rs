@@ -2,7 +2,7 @@
 
 use fleetr_api::api::{Api, Error, Event, EventType};
 use fleetr_api::http::{At, AuditFilter, Client, ClientError, Server, WatchStream};
-use fleetr_api::types::{Container, Kind, Node, ObjectMeta, Pod, PodSpec};
+use fleetr_api::types::{Container, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec};
 use fleetr_pki::{client_config, server_config, Ca, Leaf};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -292,4 +292,34 @@ async fn reads_and_watch_across_compaction() {
         (e.rev, e.event_type, e.name.as_str()),
         (3, EventType::Delete, "web")
     );
+}
+
+#[tokio::test]
+async fn lease_routes_work_over_mtls() {
+    let c = start().await;
+    let agent = c.client("agent-n1");
+    let l = Lease {
+        metadata: ObjectMeta {
+            name: "n1".into(),
+            ..Default::default()
+        },
+        spec: LeaseSpec { renew_time_ms: 5 },
+    };
+    let mut l = agent.create(&l, Some("register")).await.unwrap();
+    l.spec.renew_time_ms = 6;
+    agent.update(&l, Some("renew")).await.unwrap();
+    let (items, _) = agent.list::<Lease>(At::Latest).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].spec.renew_time_ms, 6);
+    let audit = agent
+        .audit(&AuditFilter {
+            prefix: "Lease/".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 2);
+    assert!(audit.iter().all(|a| a.actor == "agent-n1"));
+    let mut w = agent.watch(Some(Kind::Lease), 0).await.unwrap();
+    assert_eq!(next(&mut w).await.kind, Kind::Lease);
 }

@@ -2,7 +2,8 @@
 
 use fleetr_api::api::{Api, Audit, Error, EventType, Resource};
 use fleetr_api::types::{
-    from_json, to_canonical_json, Container, Kind, Node, ObjectMeta, Pod, PodSpec, Reason,
+    from_json, to_canonical_json, Container, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod,
+    PodSpec, Reason,
 };
 use fleetr_store::{Command, Store};
 use std::collections::BTreeMap;
@@ -466,4 +467,82 @@ fn randomized_watch_never_loses_events() {
         );
     }
     assert!(relists > 50, "too few re-lists exercised: {relists}");
+}
+
+fn lease(name: &str, renew_time_ms: u64) -> Lease {
+    Lease {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        spec: LeaseSpec { renew_time_ms },
+    }
+}
+
+#[test]
+fn lease_is_its_own_kind_and_renewal_is_a_cas_write_with_an_audit_actor() {
+    let mut api = Api::new();
+    api.create(node("n1"), who("admin")).unwrap();
+    let l1 = api.create(lease("n1", 1000), who("agent-n1")).unwrap();
+    // Same name as the Node, separate object.
+    assert_eq!(l1.metadata.resource_version, 2);
+    assert_eq!(
+        api.get::<Node>("n1", None)
+            .unwrap()
+            .metadata
+            .resource_version,
+        1
+    );
+
+    let mut renewed = l1.clone();
+    renewed.spec.renew_time_ms = 2000;
+    let l2 = api.update(renewed, who("agent-n1")).unwrap();
+    assert_eq!(
+        api.get::<Lease>("n1", None).unwrap().spec.renew_time_ms,
+        2000
+    );
+    // A stale writer loses the CAS.
+    assert_eq!(
+        api.update(l1.clone(), who("agent-n1")),
+        Err(Error::Conflict {
+            actual: l2.metadata.resource_version
+        })
+    );
+    // Time travel sees the old renewal.
+    let old: Lease = api.get("n1", Some(l1.metadata.resource_version)).unwrap();
+    assert_eq!(old.spec.renew_time_ms, 1000);
+
+    // The Node was not touched by renewals, and a Lease watch sees only Lease events.
+    let mut w = api.watch(Some(Kind::Lease), 0).unwrap();
+    let seen = api.poll(&mut w).unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen
+        .iter()
+        .all(|e| e.kind == Kind::Lease && e.audit.actor == "agent-n1"));
+    assert_eq!(
+        api.get::<Node>("n1", None)
+            .unwrap()
+            .metadata
+            .resource_version,
+        1
+    );
+}
+
+#[test]
+fn lease_validation_and_unknown_fields() {
+    let mut api = Api::new();
+    assert!(matches!(
+        api.create(lease("Bad_Name", 1), who("a")),
+        Err(Error::Invalid(_))
+    ));
+    assert!(
+        from_json::<Lease>(r#"{"metadata":{"name":"n1"},"spec":{"renewTimeMs":1,"extra":1}}"#)
+            .is_err()
+    );
+    assert!(from_json::<Lease>(r#"{"metadata":{"name":"n1"},"spec":{"renewTimeMs":-1}}"#).is_err());
+    let l: Lease = from_json(r#"{"spec":{"renewTimeMs":7},"metadata":{"name":"n1"}}"#).unwrap();
+    assert_eq!(
+        to_canonical_json(&l),
+        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"dependsOn":[]},"spec":{"renewTimeMs":7}}"#
+    );
 }

@@ -1,4 +1,4 @@
-//! Resource types shared by every fleetr crate: Node, Pod, Deployment.
+//! Resource types shared by every fleetr crate: Node, Pod, Deployment, Lease.
 //!
 //! The JSON produced by [`to_canonical_json`] is the canonical form: field
 //! order is fixed by the struct definitions, maps are sorted (`BTreeMap`),
@@ -18,6 +18,7 @@ pub enum Kind {
     Node,
     Pod,
     Deployment,
+    Lease,
 }
 
 /// The condition a dependency must reach. Only `Ready` exists in Phase 1.
@@ -185,6 +186,22 @@ pub struct Deployment {
     pub status: DeploymentStatus,
 }
 
+/// Liveness of the Node with the same name. The Node's agent renews it by writing a new
+/// `renew_time_ms`; the writer chooses the value (wall-clock ms since the Unix epoch), and the
+/// write's audit entry records who renewed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaseSpec {
+    pub renew_time_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Lease {
+    pub metadata: ObjectMeta,
+    pub spec: LeaseSpec,
+}
+
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
@@ -343,6 +360,15 @@ impl Node {
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         let mut e = Errors(Vec::new());
         validate_meta(&mut e, Kind::Node, &self.metadata);
+        e.finish()
+    }
+}
+
+impl Lease {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Lease, &self.metadata);
         e.finish()
     }
 }

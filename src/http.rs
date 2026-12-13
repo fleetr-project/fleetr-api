@@ -4,7 +4,7 @@
 //! issued by the fleetr built-in CA (see `fleetr_pki::server_config`); the certificate's
 //! subject common name becomes the audit actor of the client's writes.
 //!
-//! Routes (JSON bodies; `Kind` is `Node`, `Pod` or `Deployment`):
+//! Routes (JSON bodies; `Kind` is `Node`, `Pod`, `Deployment` or `Lease`):
 //! - `POST /v1/{Kind}` create, `PUT /v1/{Kind}/{name}` update,
 //!   `DELETE /v1/{Kind}/{name}[?rv=N]` delete. Header `x-fleetr-reason` is the audit reason.
 //! - `GET /v1/{Kind}/{name}` get, `GET /v1/{Kind}` list as `{"items":[..],"revision":N}`;
@@ -24,7 +24,7 @@
 
 use crate::api::{Api, Audit, Error, Event, Reader, Resource, Watch};
 use crate::cluster::{Envelope, Host, Out, ReqId, Write};
-use crate::types::{to_canonical_json, Deployment, Kind, Node, Pod};
+use crate::types::{to_canonical_json, Deployment, Kind, Lease, Node, Pod};
 use bytes::Bytes;
 use fleetr_store::{AuditOp, AuditQuery, Revision, Store};
 use http_body::{Body, Frame};
@@ -245,6 +245,7 @@ macro_rules! by_kind {
             Kind::Node => $f::<Node>($($arg),*).await,
             Kind::Pod => $f::<Pod>($($arg),*).await,
             Kind::Deployment => $f::<Deployment>($($arg),*).await,
+            Kind::Lease => $f::<Lease>($($arg),*).await,
         }
     };
 }
