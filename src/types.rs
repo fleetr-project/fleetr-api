@@ -191,6 +191,10 @@ pub struct Deployment {
 /// write's audit entry records who renewed it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+///
+/// Expiry hint (for the controller that consumes this): agent clocks can be skewed, so judge
+/// expiry on the observer's clock, i.e. when the Lease's `resourceVersion` last changed,
+/// rather than by comparing `renew_time_ms` with the controller's own clock.
 pub struct LeaseSpec {
     pub renew_time_ms: u64,
 }
@@ -216,6 +220,8 @@ pub enum Reason {
     /// Selector label missing from (or different in) the Pod template.
     SelectorMismatch(String),
     SelfDependency,
+    /// `dependsOn` cannot reference a Lease (it has no readiness), and a Lease cannot carry `dependsOn`.
+    UnsupportedDependency,
     UnknownReference {
         kind: Kind,
         name: String,
@@ -294,7 +300,10 @@ fn validate_meta(e: &mut Errors, kind: Kind, m: &ObjectMeta) {
         let path = format!("metadata.dependsOn[{i}]");
         e.name(format!("{path}.name"), &d.name);
         if d.kind == kind && d.name == m.name {
-            e.push(path, Reason::SelfDependency);
+            e.push(path.clone(), Reason::SelfDependency);
+        }
+        if d.kind == Kind::Lease {
+            e.push(path, Reason::UnsupportedDependency);
         }
     }
 }
@@ -369,6 +378,16 @@ impl Lease {
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         let mut e = Errors(Vec::new());
         validate_meta(&mut e, Kind::Lease, &self.metadata);
+        // Leases have no readiness to wait for and nothing to wait on; Lease targets were
+        // already reported by `validate_meta`.
+        for (i, d) in self.metadata.depends_on.iter().enumerate() {
+            if d.kind != Kind::Lease {
+                e.push(
+                    format!("metadata.dependsOn[{i}]"),
+                    Reason::UnsupportedDependency,
+                );
+            }
+        }
         e.finish()
     }
 }
@@ -1077,5 +1096,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn lease_obj(name: &str) -> Lease {
+        Lease {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: LeaseSpec { renew_time_ms: 1 },
+        }
+    }
+
+    #[test]
+    fn nothing_may_depend_on_a_lease_and_a_lease_depends_on_nothing() {
+        let mut d = Deployment::default();
+        d.metadata.name = "web".into();
+        d.spec.selector.insert("a".into(), "b".into());
+        d.spec.template.labels.insert("a".into(), "b".into());
+        d.spec.template.spec.containers = vec![container("c")];
+        d.metadata.depends_on = vec![dep(Kind::Lease, "n1")];
+        assert_eq!(
+            d.validate().unwrap_err(),
+            vec![ValidationError {
+                path: "metadata.dependsOn[0]".into(),
+                reason: Reason::UnsupportedDependency
+            }]
+        );
+        let mut p = Pod::default();
+        p.metadata.name = "p".into();
+        p.metadata.depends_on = vec![dep(Kind::Lease, "n1")];
+        assert!(p
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|v| v.reason == Reason::UnsupportedDependency));
+
+        let mut l = lease_obj("n1");
+        assert_eq!(l.validate(), Ok(()));
+        l.metadata.depends_on = vec![dep(Kind::Node, "n1")];
+        assert_eq!(
+            l.validate().unwrap_err(),
+            vec![ValidationError {
+                path: "metadata.dependsOn[0]".into(),
+                reason: Reason::UnsupportedDependency
+            }]
+        );
+        // Self dependency is still reported with the Lease's own kind.
+        l.metadata.depends_on = vec![dep(Kind::Lease, "n1")];
+        let errs = l.validate().unwrap_err();
+        assert!(errs.iter().any(|v| v.reason == Reason::SelfDependency));
+        assert!(errs
+            .iter()
+            .any(|v| v.reason == Reason::UnsupportedDependency));
     }
 }
