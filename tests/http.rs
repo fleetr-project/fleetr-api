@@ -326,6 +326,13 @@ async fn lease_routes_work_over_mtls() {
 
 const SHORT: Duration = Duration::from_millis(300);
 
+/// Fails the test instead of hanging it when the client's own timeout regresses.
+async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), f)
+        .await
+        .expect("client call outlived its own request timeout")
+}
+
 fn assert_timed_out(e: ClientError) {
     match e {
         ClientError::Transport(m) => assert!(m.contains("timed out"), "{m}"),
@@ -350,7 +357,9 @@ async fn silent_tcp_server_times_out_during_handshake() {
         .unwrap()
         .with_timeout(SHORT);
     let started = std::time::Instant::now();
-    let err = client.get::<Pod>("web", At::Latest).await.unwrap_err();
+    let err = within(client.get::<Pod>("web", At::Latest))
+        .await
+        .unwrap_err();
     assert_timed_out(err);
     assert!(started.elapsed() < Duration::from_secs(5));
 }
@@ -375,8 +384,8 @@ async fn server_that_never_answers_after_tls_times_out() {
     let client = Client::new(addr, "api-1", Arc::new(cfg))
         .unwrap()
         .with_timeout(SHORT);
-    assert_timed_out(client.list::<Pod>(At::Latest).await.unwrap_err());
-    assert_timed_out(client.watch(None, 0).await.err().unwrap());
+    assert_timed_out(within(client.list::<Pod>(At::Latest)).await.unwrap_err());
+    assert_timed_out(within(client.watch(None, 0)).await.err().unwrap());
 }
 
 #[tokio::test]
@@ -394,4 +403,32 @@ async fn request_timeout_does_not_kill_an_idle_watch() {
     tokio::time::sleep(SHORT * 2).await;
     agent.create(&pod("web", "img"), Some("t")).await.unwrap();
     assert_eq!(next(&mut w).await.kind, Kind::Pod);
+}
+
+#[tokio::test]
+async fn stalled_response_body_times_out() {
+    use tokio::io::AsyncWriteExt;
+    let c = start().await;
+    let leaf = c.ca.issue("api-1", SystemTime::now(), HOUR).unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(c.ca.cert(), &leaf).unwrap()));
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = stalled.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = stalled.accept().await {
+            if let Ok(mut t) = tls.accept(s).await {
+                // A success head promising 100 body bytes, one byte sent, then silence.
+                let _ = t
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{")
+                    .await;
+                let _ = t.flush().await;
+                held.push(t);
+            }
+        }
+    });
+    let cfg = client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap();
+    let client = Client::new(addr, "api-1", Arc::new(cfg))
+        .unwrap()
+        .with_timeout(SHORT);
+    assert_timed_out(within(client.list::<Pod>(At::Latest)).await.unwrap_err());
 }
