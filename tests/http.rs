@@ -432,3 +432,29 @@ async fn stalled_response_body_times_out() {
         .with_timeout(SHORT);
     assert_timed_out(within(client.list::<Pod>(At::Latest)).await.unwrap_err());
 }
+
+#[tokio::test]
+async fn healthz_reports_liveness_and_revision() {
+    let c = start().await;
+    let alice = c.client("alice");
+    let h0 = alice.health().await.unwrap();
+    assert_eq!((h0.status.as_str(), h0.revision), ("ok", 0));
+    alice.create(&node("n1"), None).await.unwrap();
+    let h1 = alice.health().await.unwrap();
+    assert_eq!(h1.revision, 1);
+    alice.create(&node("n2"), None).await.unwrap();
+    assert_eq!(alice.health().await.unwrap().revision, 2);
+    // Health is a read: it consumes no revision and writes no audit row.
+    let audit = alice.audit(&AuditFilter::default()).await.unwrap();
+    assert_eq!(audit.len(), 2);
+}
+
+#[tokio::test]
+async fn healthz_requires_a_client_certificate() {
+    let c = start().await;
+    let other = Ca::generate("other-ca", SystemTime::now(), HOUR).unwrap();
+    let leaf = other.issue("mallory", SystemTime::now(), HOUR).unwrap();
+    let cfg = client_config(c.ca.cert(), &leaf).unwrap();
+    let bad = Client::new(c.addr, "api-1", Arc::new(cfg)).unwrap();
+    assert!(bad.health().await.is_err());
+}
