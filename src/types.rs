@@ -262,6 +262,31 @@ pub struct VolumeClaim {
     pub spec: VolumeClaimSpec,
 }
 
+// Upper bounds on input magnitudes. They are generous on purpose: the goal is that one apply
+// cannot ask for an unbounded amount of work or memory, not to model real capacity limits.
+// Every cap is checked in `validate()`, which every write path calls.
+
+/// Deployment replicas: far above any single-cluster need, small enough that the reconciler
+/// creating that many Pods is a bounded burst rather than an OOM.
+pub const MAX_REPLICAS: u64 = 10_000;
+/// Containers per Pod: a Pod is a small co-scheduled group, not a fleet.
+pub const MAX_CONTAINERS: usize = 64;
+/// Entries in any label, selector, nodeSelector or env map.
+pub const MAX_MAP_ENTRIES: usize = 64;
+/// `dependsOn` references on one object: dependency graphs are walked on every reconcile.
+pub const MAX_DEPENDS_ON: usize = 64;
+/// VolumeClaims one Pod can mount.
+pub const MAX_VOLUME_CLAIMS: usize = 64;
+/// Arguments in a container command or an exec probe.
+pub const MAX_COMMAND_ARGS: usize = 256;
+/// Bytes in any free-form string (image, command argument, env or label value, probe path):
+/// the same order as a long file path, and well under the API's request body limit.
+pub const MAX_STRING_LEN: usize = 4096;
+/// CPU in millicores: 1000 cores, above any single node.
+pub const MAX_CPU_MILLIS: u64 = 1_000_000;
+/// Memory, volume and claim sizes in bytes: 1 PiB, above any single node or volume here.
+pub const MAX_BYTES: u64 = 1 << 50;
+
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
@@ -333,6 +358,44 @@ impl Errors {
         });
     }
 
+    /// A collection may hold at most `max` entries.
+    fn cap_len(&mut self, path: impl Into<String>, len: usize, max: usize) {
+        if len > max {
+            self.push(
+                path,
+                Reason::OutOfRange {
+                    min: 0,
+                    max: max as u64,
+                    actual: len as u64,
+                },
+            );
+        }
+    }
+
+    /// A free-form string may hold at most [`MAX_STRING_LEN`] bytes.
+    fn cap_str(&mut self, path: impl Into<String>, s: &str) {
+        self.cap_len(path, s.len(), MAX_STRING_LEN);
+    }
+
+    /// A number may be at most `max`.
+    fn cap_num(&mut self, path: impl Into<String>, actual: u64, max: u64) {
+        if actual > max {
+            self.push(
+                path,
+                Reason::OutOfRange {
+                    min: 0,
+                    max,
+                    actual,
+                },
+            );
+        }
+    }
+
+    fn resources(&mut self, path: &str, r: &Resources) {
+        self.cap_num(format!("{path}.cpuMillis"), r.cpu_millis, MAX_CPU_MILLIS);
+        self.cap_num(format!("{path}.memoryBytes"), r.memory_bytes, MAX_BYTES);
+    }
+
     fn name(&mut self, path: impl Into<String>, name: &str) {
         if !is_dns_label(name) {
             self.push(path, Reason::InvalidName(name.to_string()));
@@ -360,9 +423,8 @@ pub fn is_dns_label(s: &str) -> bool {
 
 fn validate_meta(e: &mut Errors, kind: Kind, m: &ObjectMeta) {
     e.name("metadata.name", &m.name);
-    for k in m.labels.keys() {
-        e.name(format!("metadata.labels[{k}]"), k);
-    }
+    validate_labels(e, "metadata.labels", &m.labels);
+    e.cap_len("metadata.dependsOn", m.depends_on.len(), MAX_DEPENDS_ON);
     for (i, d) in m.depends_on.iter().enumerate() {
         let path = format!("metadata.dependsOn[{i}]");
         e.name(format!("{path}.name"), &d.name);
@@ -376,8 +438,17 @@ fn validate_meta(e: &mut Errors, kind: Kind, m: &ObjectMeta) {
 }
 
 fn validate_labels(e: &mut Errors, path: &str, labels: &BTreeMap<String, String>) {
-    for k in labels.keys() {
+    e.cap_len(path, labels.len(), MAX_MAP_ENTRIES);
+    for (k, v) in labels {
         e.name(format!("{path}[{k}]"), k);
+        e.cap_str(format!("{path}[{k}]"), v);
+    }
+}
+
+fn validate_args(e: &mut Errors, path: &str, args: &[String]) {
+    e.cap_len(path, args.len(), MAX_COMMAND_ARGS);
+    for (i, a) in args.iter().enumerate() {
+        e.cap_str(format!("{path}[{i}]"), a);
     }
 }
 
@@ -393,13 +464,15 @@ fn validate_probe(e: &mut Errors, path: String, p: &Probe) {
                 e.push(path.clone(), Reason::InvalidPort);
             }
             if !p.starts_with('/') {
-                e.push(path, Reason::InvalidPath(p.clone()));
+                e.push(path.clone(), Reason::InvalidPath(p.clone()));
             }
+            e.cap_str(path, p);
         }
         Probe::Exec { command } => {
             if command.is_empty() {
-                e.push(path, Reason::Empty);
+                e.push(path.clone(), Reason::Empty);
             }
+            validate_args(e, &path, command);
         }
     }
 }
@@ -408,6 +481,11 @@ fn validate_pod_spec(e: &mut Errors, path: &str, s: &PodSpec) {
     if s.containers.is_empty() {
         e.push(format!("{path}.containers"), Reason::Empty);
     }
+    e.cap_len(
+        format!("{path}.containers"),
+        s.containers.len(),
+        MAX_CONTAINERS,
+    );
     let mut seen = BTreeSet::new();
     for (i, c) in s.containers.iter().enumerate() {
         let cp = format!("{path}.containers[{i}]");
@@ -418,6 +496,14 @@ fn validate_pod_spec(e: &mut Errors, path: &str, s: &PodSpec) {
         if c.image.is_empty() {
             e.push(format!("{cp}.image"), Reason::Empty);
         }
+        e.cap_str(format!("{cp}.image"), &c.image);
+        validate_args(e, &format!("{cp}.command"), &c.command);
+        e.cap_len(format!("{cp}.env"), c.env.len(), MAX_MAP_ENTRIES);
+        for (k, v) in &c.env {
+            e.cap_str(format!("{cp}.env[{k}]"), k);
+            e.cap_str(format!("{cp}.env[{k}]"), v);
+        }
+        e.resources(&format!("{cp}.resources"), &c.resources);
         if let Some(p) = &c.readiness {
             validate_probe(e, format!("{cp}.readiness"), p);
         }
@@ -429,6 +515,11 @@ fn validate_pod_spec(e: &mut Errors, path: &str, s: &PodSpec) {
         e.name(format!("{path}.nodeName"), n);
     }
     validate_labels(e, &format!("{path}.nodeSelector"), &s.node_selector);
+    e.cap_len(
+        format!("{path}.volumeClaims"),
+        s.volume_claims.len(),
+        MAX_VOLUME_CLAIMS,
+    );
     let mut claims = BTreeSet::new();
     for (i, c) in s.volume_claims.iter().enumerate() {
         e.name(format!("{path}.volumeClaims[{i}]"), c);
@@ -446,6 +537,7 @@ impl Node {
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         let mut e = Errors(Vec::new());
         validate_meta(&mut e, Kind::Node, &self.metadata);
+        e.resources("spec.capacity", &self.spec.capacity);
         e.finish()
     }
 }
@@ -478,6 +570,7 @@ impl Volume {
         if s.size_bytes == 0 {
             e.push("spec.sizeBytes", Reason::Empty);
         }
+        e.cap_num("spec.sizeBytes", s.size_bytes, MAX_BYTES);
         if !(1..=5).contains(&s.replicas) {
             e.push(
                 "spec.replicas",
@@ -518,6 +611,7 @@ impl VolumeClaim {
         if self.spec.size_bytes == 0 {
             e.push("spec.sizeBytes", Reason::Empty);
         }
+        e.cap_num("spec.sizeBytes", self.spec.size_bytes, MAX_BYTES);
         if let Some(n) = &self.spec.volume_name {
             e.name("spec.volumeName", n);
         }
@@ -543,6 +637,8 @@ impl Deployment {
         let s = &self.spec;
         if s.replicas < 0 {
             e.push("spec.replicas", Reason::Negative(s.replicas));
+        } else {
+            e.cap_num("spec.replicas", s.replicas as u64, MAX_REPLICAS);
         }
         if s.selector.is_empty() {
             e.push("spec.selector", Reason::Empty);
@@ -1566,5 +1662,197 @@ mod tests {
         assert!(errs
             .iter()
             .any(|v| v.reason == Reason::UnsupportedDependency));
+    }
+
+    fn out_of_range(max: u64, actual: u64) -> Reason {
+        Reason::OutOfRange {
+            min: 0,
+            max,
+            actual,
+        }
+    }
+
+    /// Each case builds a Deployment with one field at its cap (must validate) and one past it
+    /// (must fail at exactly that path with the cap in the reason).
+    #[test]
+    fn deployment_caps_accept_the_cap_and_reject_one_past() {
+        type Set = fn(&mut Deployment, usize);
+        let cases: Vec<(&str, usize, Set)> = vec![
+            ("spec.replicas", MAX_REPLICAS as usize, |d, n| {
+                d.spec.replicas = n as i64
+            }),
+            ("spec.template.spec.containers", MAX_CONTAINERS, |d, n| {
+                d.spec.template.spec.containers =
+                    (0..n).map(|i| container(&format!("c{i}"))).collect()
+            }),
+            ("metadata.labels", MAX_MAP_ENTRIES, |d, n| {
+                d.metadata.labels = (0..n).map(|i| (format!("k{i}"), "v".into())).collect()
+            }),
+            (
+                "spec.template.spec.nodeSelector",
+                MAX_MAP_ENTRIES,
+                |d, n| {
+                    d.spec.template.spec.node_selector =
+                        (0..n).map(|i| (format!("k{i}"), "v".into())).collect()
+                },
+            ),
+            ("metadata.dependsOn", MAX_DEPENDS_ON, |d, n| {
+                d.metadata.depends_on = (0..n).map(|i| dep(Kind::Pod, &format!("p{i}"))).collect()
+            }),
+            (
+                "spec.template.spec.volumeClaims",
+                MAX_VOLUME_CLAIMS,
+                |d, n| {
+                    d.spec.template.spec.volume_claims = (0..n).map(|i| format!("c{i}")).collect()
+                },
+            ),
+            (
+                "spec.template.spec.containers[0].image",
+                MAX_STRING_LEN,
+                |d, n| d.spec.template.spec.containers[0].image = "x".repeat(n),
+            ),
+            (
+                "spec.template.spec.containers[0].command",
+                MAX_COMMAND_ARGS,
+                |d, n| d.spec.template.spec.containers[0].command = vec!["a".into(); n],
+            ),
+            (
+                "spec.template.spec.containers[0].command[0]",
+                MAX_STRING_LEN,
+                |d, n| d.spec.template.spec.containers[0].command = vec!["x".repeat(n)],
+            ),
+            (
+                "spec.template.spec.containers[0].env",
+                MAX_MAP_ENTRIES,
+                |d, n| {
+                    d.spec.template.spec.containers[0].env =
+                        (0..n).map(|i| (format!("K{i}"), "v".into())).collect()
+                },
+            ),
+            (
+                "spec.template.spec.containers[0].env[K]",
+                MAX_STRING_LEN,
+                |d, n| {
+                    d.spec.template.spec.containers[0].env =
+                        BTreeMap::from([("K".to_string(), "x".repeat(n))])
+                },
+            ),
+            (
+                "spec.template.spec.containers[0].readiness",
+                MAX_COMMAND_ARGS,
+                |d, n| {
+                    d.spec.template.spec.containers[0].readiness = Some(Probe::Exec {
+                        command: vec!["a".into(); n],
+                    })
+                },
+            ),
+            (
+                "spec.template.spec.containers[0].liveness",
+                MAX_STRING_LEN,
+                |d, n| {
+                    d.spec.template.spec.containers[0].liveness = Some(Probe::Http {
+                        path: format!("/{}", "x".repeat(n - 1)),
+                        port: 80,
+                    })
+                },
+            ),
+            (
+                "spec.template.spec.containers[0].resources.cpuMillis",
+                MAX_CPU_MILLIS as usize,
+                |d, n| d.spec.template.spec.containers[0].resources.cpu_millis = n as u64,
+            ),
+            (
+                "spec.template.spec.containers[0].resources.memoryBytes",
+                MAX_BYTES as usize,
+                |d, n| d.spec.template.spec.containers[0].resources.memory_bytes = n as u64,
+            ),
+            ("spec.selector[app]", MAX_STRING_LEN, |d, n| {
+                d.spec.selector = BTreeMap::from([("app".to_string(), "x".repeat(n))]);
+                d.spec.template.labels = d.spec.selector.clone();
+            }),
+        ];
+        for (path, cap, set) in cases {
+            let mut ok = deployment("api");
+            set(&mut ok, cap);
+            let got = reasons(ok.validate());
+            assert!(
+                !got.iter()
+                    .any(|(p, r)| p == path && matches!(r, Reason::OutOfRange { .. })),
+                "{path}: the cap itself must be accepted, got {got:?}"
+            );
+            let mut over = deployment("api");
+            set(&mut over, cap + 1);
+            let got = reasons(over.validate());
+            assert!(
+                got.contains(&(path.to_string(), out_of_range(cap as u64, cap as u64 + 1))),
+                "{path}: cap+1 must be rejected with the cap, got {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn replicas_a_trillion_is_rejected_and_a_normal_deployment_still_validates() {
+        let mut d = deployment("api");
+        d.spec.replicas = 1_000_000_000_000;
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "spec.replicas".into(),
+                out_of_range(MAX_REPLICAS, 1_000_000_000_000)
+            )]
+        );
+        assert_eq!(deployment("api").validate(), Ok(()));
+        let mut d = deployment("api");
+        d.spec.replicas = MAX_REPLICAS as i64;
+        assert_eq!(d.validate(), Ok(()));
+    }
+
+    #[test]
+    fn node_volume_and_claim_size_caps() {
+        let mut n = Node {
+            metadata: meta("n1"),
+            ..Default::default()
+        };
+        n.spec.capacity = Resources {
+            cpu_millis: MAX_CPU_MILLIS,
+            memory_bytes: MAX_BYTES,
+        };
+        assert_eq!(n.validate(), Ok(()));
+        n.spec.capacity.cpu_millis += 1;
+        n.spec.capacity.memory_bytes += 1;
+        assert_eq!(
+            reasons(n.validate()),
+            vec![
+                (
+                    "spec.capacity.cpuMillis".into(),
+                    out_of_range(MAX_CPU_MILLIS, MAX_CPU_MILLIS + 1)
+                ),
+                (
+                    "spec.capacity.memoryBytes".into(),
+                    out_of_range(MAX_BYTES, MAX_BYTES + 1)
+                ),
+            ]
+        );
+
+        let mut v = volume("v1");
+        v.spec.size_bytes = MAX_BYTES;
+        assert_eq!(v.validate(), Ok(()));
+        v.spec.size_bytes = MAX_BYTES + 1;
+        assert_eq!(
+            reasons(v.validate()),
+            vec![(
+                "spec.sizeBytes".into(),
+                out_of_range(MAX_BYTES, MAX_BYTES + 1)
+            )]
+        );
+
+        let mut c = claim("c1");
+        c.spec.size_bytes = MAX_BYTES;
+        assert_eq!(c.validate(), Ok(()));
+        c.spec.size_bytes = u64::MAX;
+        assert_eq!(
+            reasons(c.validate()),
+            vec![("spec.sizeBytes".into(), out_of_range(MAX_BYTES, u64::MAX))]
+        );
     }
 }

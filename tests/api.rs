@@ -768,3 +768,39 @@ fn invalid_volume_objects_and_pods_are_rejected_on_create() {
     // Nothing was stored by the rejected writes.
     assert_eq!(api.current_revision(), 0);
 }
+
+#[test]
+fn absurd_replicas_are_rejected_on_create_and_update_without_a_write() {
+    use fleetr_api::types::{Deployment, DeploymentSpec, PodTemplate, MAX_REPLICAS};
+    let labels = BTreeMap::from([("app".to_string(), "web".to_string())]);
+    let mut d = Deployment {
+        metadata: ObjectMeta {
+            name: "web".into(),
+            ..Default::default()
+        },
+        spec: DeploymentSpec {
+            replicas: 1_000_000_000_000,
+            selector: labels.clone(),
+            template: PodTemplate {
+                labels,
+                spec: pod("p", "img").spec,
+            },
+        },
+        ..Default::default()
+    };
+    let mut api = Api::new();
+    match api.create(d.clone(), who("a")) {
+        Err(Error::Invalid(errs)) => assert!(errs.iter().any(|e| e.path == "spec.replicas"
+            && matches!(e.reason, Reason::OutOfRange { max, .. } if max == MAX_REPLICAS))),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(api.current_revision(), 0, "a rejected write stores nothing");
+
+    d.spec.replicas = 3;
+    let mut stored = api.create(d, who("a")).unwrap();
+    stored.spec.replicas = 1_000_000_000_000;
+    assert!(matches!(
+        api.update(stored, who("a")),
+        Err(Error::Invalid(_))
+    ));
+}
