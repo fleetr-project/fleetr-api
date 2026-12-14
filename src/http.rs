@@ -11,6 +11,13 @@
 //!   both take `?rev=N` or `?time=MS` (ms since the Unix epoch) for time travel.
 //! - `GET /v1/watch?from=N[&kind=Kind]` streams one JSON [`WatchLine`] per line.
 //! - `POST /v1/audit` with an [`AuditFilter`] body returns `[AuditEntry]`.
+//! - `POST /v1/plan` with a [`PlanRequest`] body returns a [`PlanResponse`]: what the
+//!   controllers would do if the proposed objects were applied. Strictly read-only: it
+//!   writes nothing and adds no audit entry. The plan is computed by the [`Planner`] the
+//!   host installs with [`Server::set_planner`] (this crate cannot depend on `fleetr-ctrl`,
+//!   which owns the planning logic); without one the route answers `Unavailable` (503).
+//!   The snapshot is read at a single revision (a linearizable read point on a replicated
+//!   server), returned as `revision`.
 //! - `GET /healthz` returns 200 with `{"status":"ok","revision":N}`, where `N` is the local
 //!   store revision. This is liveness only: it means the process accepts and answers
 //!   requests. It does not report readiness (leader known, applied index caught up), so a
@@ -174,6 +181,7 @@ impl Core {
 pub struct Server {
     core: Mutex<Core>,
     rev: watch::Sender<Revision>,
+    planner: Mutex<Option<Arc<dyn Planner>>>,
 }
 
 type Resp = Response<BoxBody<Bytes, Infallible>>;
@@ -367,6 +375,7 @@ impl Server {
         Arc::new(Server {
             core: Mutex::new(Core::Local(api)),
             rev: watch::Sender::new(rev),
+            planner: Mutex::new(None),
         })
     }
 
@@ -386,6 +395,42 @@ impl Server {
                 reads: BTreeMap::new(),
             })),
             rev: watch::Sender::new(rev),
+            planner: Mutex::new(None),
+        })
+    }
+
+    /// Install the dry-run planner behind `POST /v1/plan`, replacing any earlier one.
+    pub fn set_planner(&self, planner: Arc<dyn Planner>) {
+        *self.planner.lock().unwrap_or_else(|e| e.into_inner()) = Some(planner);
+    }
+
+    /// Dry run: validate `req`, read one consistent snapshot and hand both to the planner.
+    /// Never writes: it takes no `Audit`, calls no `submit` and leaves the store untouched.
+    async fn plan(&self, req: &PlanRequest) -> Result<PlanResponse, ClientError> {
+        let planner = self
+            .planner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| ClientError::Unavailable("no planner installed".into()))?;
+        req.validate()?;
+        let at = self.read_point().await?;
+        let snapshot = self
+            .read(|r| -> Result<Snapshot, Error> {
+                // Pin one revision so the three lists describe the same moment.
+                let (nodes, revision) = r.list::<Node>(at)?;
+                Ok(Snapshot {
+                    revision,
+                    nodes,
+                    pods: r.list::<Pod>(Some(revision))?.0,
+                    deployments: r.list::<Deployment>(Some(revision))?.0,
+                })
+            })
+            .map_err(ClientError::Api)?;
+        let plan = planner.plan(&snapshot, req);
+        Ok(PlanResponse {
+            revision: snapshot.revision,
+            plan,
         })
     }
 
@@ -653,6 +698,11 @@ impl Server {
                     },
                 ))
             }
+            (&Method::POST, ["v1", "plan"]) => {
+                let req: PlanRequest =
+                    serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+                Ok(json_resp(StatusCode::OK, &self.plan(&req).await?))
+            }
             (&Method::GET, ["v1", "watch"]) => self.watch(&query),
             (&Method::POST, ["v1", "audit"]) => {
                 let f: AuditFilter =
@@ -736,6 +786,103 @@ impl Server {
             .body(ChannelBody(rx).boxed())
             .expect("static response parts are valid"))
     }
+}
+
+/// Objects a dry run would apply, matched by name within a kind (mirrors
+/// `fleetr_ctrl::plan::Proposed`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlanRequest {
+    #[serde(default)]
+    pub deployments: Vec<Deployment>,
+    #[serde(default)]
+    pub pods: Vec<Pod>,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+}
+
+impl PlanRequest {
+    /// Check every proposed object on its own; the first invalid one is reported.
+    fn validate(&self) -> Result<(), ClientError> {
+        fn check(r: Result<(), Vec<crate::types::ValidationError>>) -> Result<(), ClientError> {
+            r.map_err(|e| ClientError::Api(Error::Invalid(e)))
+        }
+        for d in &self.deployments {
+            check(d.validate())?;
+        }
+        for p in &self.pods {
+            check(p.validate())?;
+        }
+        for n in &self.nodes {
+            check(n.validate())?;
+        }
+        Ok(())
+    }
+}
+
+/// The cluster state a plan is computed against, all read at `revision`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub revision: Revision,
+    pub nodes: Vec<Node>,
+    pub pods: Vec<Pod>,
+    pub deployments: Vec<Deployment>,
+}
+
+/// A Pod of a Deployment replaced on a different Node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlanMove {
+    pub deleted: String,
+    pub from: String,
+    pub created: String,
+    /// `None` when the replacement fits on no Node.
+    pub to: Option<String>,
+}
+
+/// A new Pod and the Node it would be bound to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlannedPod {
+    pub pod: String,
+    /// `None`: unschedulable.
+    pub node: Option<String>,
+}
+
+/// An existing Pod that would be bound to a Node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlannedBind {
+    pub pod: String,
+    pub node: String,
+}
+
+/// What the controllers would do (mirrors `fleetr_ctrl::plan::Plan`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Plan {
+    pub created: Vec<PlannedPod>,
+    pub deleted: Vec<String>,
+    pub bound: Vec<PlannedBind>,
+    pub rescheduled: Vec<PlanMove>,
+    pub nodes_not_ready: Vec<String>,
+    /// False when the planner did not settle within its pass limit.
+    pub converged: bool,
+}
+
+/// Body of a `POST /v1/plan` answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlanResponse {
+    /// The store revision the plan was computed against.
+    pub revision: Revision,
+    pub plan: Plan,
+}
+
+/// The dry-run planner the host installs with [`Server::set_planner`]. It gets the proposal
+/// and a snapshot by shared reference and has no store handle, so it cannot write.
+pub trait Planner: Send + Sync {
+    fn plan(&self, snapshot: &Snapshot, proposed: &PlanRequest) -> Plan;
 }
 
 /// Body of `GET /healthz`.
@@ -933,6 +1080,13 @@ impl Client {
     /// Liveness probe: the server's local store revision (see `GET /healthz`).
     pub async fn health(&self) -> Result<Health, ClientError> {
         self.call(Method::GET, "/healthz", None, Vec::new()).await
+    }
+
+    /// Ask what applying `req` would do, without writing anything (see `POST /v1/plan`).
+    /// `Unavailable` when the server has no planner installed.
+    pub async fn plan(&self, req: &PlanRequest) -> Result<PlanResponse, ClientError> {
+        let body = serde_json::to_vec(req).map_err(|e| bad(e.to_string()))?;
+        self.call(Method::POST, "/v1/plan", None, body).await
     }
 
     pub async fn audit(&self, f: &AuditFilter) -> Result<Vec<AuditEntry>, ClientError> {

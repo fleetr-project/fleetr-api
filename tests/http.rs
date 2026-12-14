@@ -1,10 +1,14 @@
 //! The Api over HTTPS with mutual TLS, on real sockets.
 
 use fleetr_api::api::{Api, Error, Event, EventType};
-use fleetr_api::http::{At, AuditFilter, Client, ClientError, Server, WatchStream};
+use fleetr_api::http::{
+    At, AuditFilter, Client, ClientError, Plan, PlanRequest, PlannedPod, Planner, Server, Snapshot,
+    WatchStream,
+};
 use fleetr_api::types::{Container, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec};
 use fleetr_pki::{client_config, server_config, Ca, Leaf};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
@@ -457,4 +461,105 @@ async fn healthz_requires_a_client_certificate() {
     let cfg = client_config(c.ca.cert(), &leaf).unwrap();
     let bad = Client::new(c.addr, "api-1", Arc::new(cfg)).unwrap();
     assert!(bad.health().await.is_err());
+}
+
+/// Echoes what it was given, so tests can see exactly which snapshot and proposal arrived.
+#[derive(Default)]
+struct Stub {
+    calls: AtomicUsize,
+}
+
+impl Planner for Stub {
+    fn plan(&self, snapshot: &Snapshot, proposed: &PlanRequest) -> Plan {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let first_node = snapshot.nodes.first().map(|n| n.metadata.name.clone());
+        Plan {
+            created: (proposed.pods.iter())
+                .map(|p| PlannedPod {
+                    pod: p.metadata.name.clone(),
+                    node: first_node.clone(),
+                })
+                .collect(),
+            deleted: (snapshot.pods.iter())
+                .map(|p| p.metadata.name.clone())
+                .collect(),
+            nodes_not_ready: (snapshot.nodes.iter())
+                .map(|n| n.metadata.name.clone())
+                .collect(),
+            converged: true,
+            ..Plan::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_returns_the_plan_and_snapshot_revision_without_writing() {
+    let c = start().await;
+    let stub = Arc::new(Stub::default());
+    c.server.set_planner(stub.clone());
+    let alice = c.client("alice");
+    alice.create(&node("n1"), None).await.unwrap();
+    alice.create(&pod("p1", "img"), None).await.unwrap();
+    let before = alice.health().await.unwrap().revision;
+    let objects_before = alice.list::<Pod>(At::Latest).await.unwrap();
+    let audit_before = alice.audit(&AuditFilter::default()).await.unwrap();
+
+    let req = PlanRequest {
+        pods: vec![pod("p2", "img")],
+        ..PlanRequest::default()
+    };
+    let got = alice.plan(&req).await.unwrap();
+
+    assert_eq!(got.revision, before);
+    assert_eq!(got.plan.deleted, ["p1"]);
+    assert_eq!(got.plan.nodes_not_ready, ["n1"]);
+    assert_eq!(
+        got.plan.created,
+        [PlannedPod {
+            pod: "p2".into(),
+            node: Some("n1".into())
+        }]
+    );
+    assert!(got.plan.converged);
+    assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
+    // Read-only: no revision consumed, no object changed, no audit row, proposal not stored.
+    assert_eq!(alice.health().await.unwrap().revision, before);
+    assert_eq!(alice.list::<Pod>(At::Latest).await.unwrap(), objects_before);
+    assert_eq!(
+        alice.audit(&AuditFilter::default()).await.unwrap(),
+        audit_before
+    );
+    assert!(matches!(
+        alice.get::<Pod>("p2", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    ));
+}
+
+#[tokio::test]
+async fn plan_rejects_an_invalid_proposed_object_before_calling_the_planner() {
+    let c = start().await;
+    let stub = Arc::new(Stub::default());
+    c.server.set_planner(stub.clone());
+    let alice = c.client("alice");
+    let req = PlanRequest {
+        pods: vec![pod("", "img")],
+        ..PlanRequest::default()
+    };
+    assert!(matches!(
+        alice.plan(&req).await,
+        Err(ClientError::Api(Error::Invalid(_)))
+    ));
+    assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn plan_without_a_planner_is_unavailable() {
+    let c = start().await;
+    let alice = c.client("alice");
+    assert!(matches!(
+        alice.plan(&PlanRequest::default()).await,
+        Err(ClientError::Unavailable(_))
+    ));
+    // Other routes are unaffected.
+    assert_eq!(alice.health().await.unwrap().status, "ok");
 }
