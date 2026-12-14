@@ -15,7 +15,8 @@
 //!   controllers would do if the proposed objects were applied. Strictly read-only: it
 //!   writes nothing and adds no audit entry. The plan is computed by the [`Planner`] the
 //!   host installs with [`Server::set_planner`] (this crate cannot depend on `fleetr-ctrl`,
-//!   which owns the planning logic); without one the route answers `Unavailable` (503).
+//!   which owns the planning logic); without one the route answers `Unavailable` (503),
+//!   and that check comes before body validation.
 //!   The snapshot is read at a single revision (a linearizable read point on a replicated
 //!   server), returned as `revision`.
 //! - `GET /healthz` returns 200 with `{"status":"ok","revision":N}`, where `N` is the local
