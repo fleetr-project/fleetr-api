@@ -22,4 +22,5 @@ tokio-rustls = "0.26.6"
 x509-parser = "0.18.1"
 
 [dev-dependencies]
+tokio = { version = "1.54.2", features = ["io-util"] }
 fleetr-sim = { git = "https://github.com/fleetr-project/fleetr-sim", branch = "main" }
