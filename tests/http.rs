@@ -323,3 +323,75 @@ async fn lease_routes_work_over_mtls() {
     let mut w = agent.watch(Some(Kind::Lease), 0).await.unwrap();
     assert_eq!(next(&mut w).await.kind, Kind::Lease);
 }
+
+const SHORT: Duration = Duration::from_millis(300);
+
+fn assert_timed_out(e: ClientError) {
+    match e {
+        ClientError::Transport(m) => assert!(m.contains("timed out"), "{m}"),
+        e => panic!("expected a timeout, got {e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn silent_tcp_server_times_out_during_handshake() {
+    let c = start().await;
+    // Accepts the TCP connection and never speaks TLS.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            held.push(s);
+        }
+    });
+    let cfg = client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap();
+    let client = Client::new(addr, "api-1", Arc::new(cfg))
+        .unwrap()
+        .with_timeout(SHORT);
+    let started = std::time::Instant::now();
+    let err = client.get::<Pod>("web", At::Latest).await.unwrap_err();
+    assert_timed_out(err);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn server_that_never_answers_after_tls_times_out() {
+    let c = start().await;
+    let leaf = c.ca.issue("api-1", SystemTime::now(), HOUR).unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(c.ca.cert(), &leaf).unwrap()));
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = silent.accept().await {
+            // Complete the handshake, then read nothing and answer nothing.
+            if let Ok(t) = tls.accept(s).await {
+                held.push(t);
+            }
+        }
+    });
+    let cfg = client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap();
+    let client = Client::new(addr, "api-1", Arc::new(cfg))
+        .unwrap()
+        .with_timeout(SHORT);
+    assert_timed_out(client.list::<Pod>(At::Latest).await.unwrap_err());
+    assert_timed_out(client.watch(None, 0).await.err().unwrap());
+}
+
+#[tokio::test]
+async fn request_timeout_does_not_kill_an_idle_watch() {
+    let c = start().await;
+    let agent = Client::new(
+        c.addr,
+        "api-1",
+        Arc::new(client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap()),
+    )
+    .unwrap()
+    .with_timeout(SHORT);
+    let mut w = agent.watch(Some(Kind::Pod), 0).await.unwrap();
+    // Stay idle for twice the request timeout, then write: the stream must still deliver.
+    tokio::time::sleep(SHORT * 2).await;
+    agent.create(&pod("web", "img"), Some("t")).await.unwrap();
+    assert_eq!(next(&mut w).await.kind, Kind::Pod);
+}

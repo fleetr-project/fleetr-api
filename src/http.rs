@@ -115,6 +115,11 @@ pub enum At {
 
 /// How long a replicated write or linearizable read waits for the cluster.
 const CLUSTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default per-request client timeout. It must exceed [`CLUSTER_TIMEOUT`]: the server answers a
+/// write that cannot reach quorum with `Unavailable` after 10s, and a shorter client timeout
+/// would report failure for a write that the cluster may still apply. 30s leaves room for
+/// connect and TLS handshake on top of that.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A replicated member plus the requests waiting on it.
 struct Replicated {
@@ -724,6 +729,7 @@ pub struct Client {
     addr: SocketAddr,
     server_name: ServerName<'static>,
     tls: TlsConnector,
+    timeout: Duration,
 }
 
 fn transport(e: impl std::fmt::Display) -> ClientError {
@@ -753,10 +759,49 @@ impl Client {
             addr,
             server_name: ServerName::try_from(server_name.to_string()).map_err(transport)?,
             tls: TlsConnector::from(tls),
+            timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
+    /// Sets the per-request timeout (default [`DEFAULT_REQUEST_TIMEOUT`]). It covers connect,
+    /// TLS and HTTP handshakes, sending the request and reading the whole response. Expiry is
+    /// reported as `ClientError::Transport("request timed out ...")`, so callers that fail over
+    /// on `Transport` keep working. The request may still have been applied: read before
+    /// retrying a write. For [`Client::watch`] the timeout covers only connection setup and the
+    /// response head, never `WatchStream::next`.
+    // shortcut: timeouts are `Transport` errors, not a typed variant, so downstream exhaustive
+    // matches on `ClientError` keep compiling; add a variant when callers need to tell them apart.
+    pub fn with_timeout(mut self, timeout: Duration) -> Client {
+        self.timeout = timeout;
+        self
+    }
+
+    async fn bounded<T>(
+        &self,
+        f: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        match tokio::time::timeout(self.timeout, f).await {
+            Ok(r) => r,
+            Err(_) => Err(ClientError::Transport(format!(
+                "request timed out after {:?}",
+                self.timeout
+            ))),
+        }
+    }
+
+    /// Sends a request and returns the response head; the body of a success is left unread.
     async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        reason: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<Response<Incoming>, ClientError> {
+        self.bounded(self.send_unbounded(method, path, reason, body))
+            .await
+    }
+
+    async fn send_unbounded(
         &self,
         method: Method,
         path: &str,
@@ -803,14 +848,17 @@ impl Client {
         reason: Option<&str>,
         body: Vec<u8>,
     ) -> Result<R, ClientError> {
-        let resp = self.send(method, path, reason, body).await?;
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(transport)?
-            .to_bytes();
-        serde_json::from_slice(&bytes).map_err(transport)
+        self.bounded(async {
+            let resp = self.send_unbounded(method, path, reason, body).await?;
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(transport)?
+                .to_bytes();
+            serde_json::from_slice(&bytes).map_err(transport)
+        })
+        .await
     }
 
     pub async fn create<T: Resource>(
