@@ -11,6 +11,13 @@
 //!   both take `?rev=N` or `?time=MS` (ms since the Unix epoch) for time travel.
 //! - `GET /v1/watch?from=N[&kind=Kind]` streams one JSON [`WatchLine`] per line.
 //! - `POST /v1/audit` with an [`AuditFilter`] body returns `[AuditEntry]`.
+//! - `GET /healthz` returns 200 with `{"status":"ok","revision":N}`, where `N` is the local
+//!   store revision. This is liveness only: it means the process accepts and answers
+//!   requests. It does not report readiness (leader known, applied index caught up), so a
+//!   follower without a leader still returns 200. It reads only the local store and never
+//!   starts a Raft ReadIndex round, so `N` may lag the leader on a replicated server.
+//!   Probes pass through the same mutual TLS as every other route and need a client
+//!   certificate; there is no unauthenticated listener.
 //!
 //! Errors carry a JSON [`ClientError`] body.
 //!
@@ -636,6 +643,16 @@ impl Server {
             .to_bytes();
         let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (&parts.method, segs.as_slice()) {
+            (&Method::GET, ["healthz"]) => {
+                let revision = self.lock().store().current_revision();
+                Ok(json_resp(
+                    StatusCode::OK,
+                    &Health {
+                        status: "ok".into(),
+                        revision,
+                    },
+                ))
+            }
             (&Method::GET, ["v1", "watch"]) => self.watch(&query),
             (&Method::POST, ["v1", "audit"]) => {
                 let f: AuditFilter =
@@ -719,6 +736,13 @@ impl Server {
             .body(ChannelBody(rx).boxed())
             .expect("static response parts are valid"))
     }
+}
+
+/// Body of `GET /healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Health {
+    pub status: String,
+    pub revision: Revision,
 }
 
 /// Mutual-TLS client for a [`Server`].
@@ -904,6 +928,11 @@ impl Client {
         let path = format!("/v1/{}{}", kind_name(T::KIND), at_query(at));
         let l: List<T> = self.call(Method::GET, &path, None, Vec::new()).await?;
         Ok((l.items, l.revision))
+    }
+
+    /// Liveness probe: the server's local store revision (see `GET /healthz`).
+    pub async fn health(&self) -> Result<Health, ClientError> {
+        self.call(Method::GET, "/healthz", None, Vec::new()).await
     }
 
     pub async fn audit(&self, f: &AuditFilter) -> Result<Vec<AuditEntry>, ClientError> {
