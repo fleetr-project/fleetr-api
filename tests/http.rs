@@ -2,10 +2,13 @@
 
 use fleetr_api::api::{Api, Error, Event, EventType};
 use fleetr_api::http::{
-    At, AuditFilter, Client, ClientError, Plan, PlanRequest, PlannedPod, Planner, Server, Snapshot,
-    WatchStream,
+    At, AuditFilter, Client, ClientError, Plan, PlanRequest, PlannedBind, PlannedPod, Planner,
+    Server, Snapshot, WatchStream,
 };
-use fleetr_api::types::{Container, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec};
+use fleetr_api::types::{
+    Container, Deployment, DeploymentSpec, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec,
+    PodTemplate,
+};
 use fleetr_pki::{client_config, server_config, Ca, Leaf};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,6 +41,32 @@ fn node(name: &str) -> Node {
         metadata: ObjectMeta {
             name: name.into(),
             ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn deployment(name: &str, replicas: i64) -> Deployment {
+    let labels = std::collections::BTreeMap::from([("app".to_string(), name.to_string())]);
+    Deployment {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        spec: DeploymentSpec {
+            replicas,
+            selector: labels.clone(),
+            template: PodTemplate {
+                labels,
+                spec: PodSpec {
+                    containers: vec![Container {
+                        name: "main".into(),
+                        image: "img".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            },
         },
         ..Default::default()
     }
@@ -480,6 +509,13 @@ impl Planner for Stub {
                     node: first_node.clone(),
                 })
                 .collect(),
+            // Echo each snapshot Deployment as (name, replicas) so tests can see them.
+            bound: (snapshot.deployments.iter())
+                .map(|d| PlannedBind {
+                    pod: d.metadata.name.clone(),
+                    node: d.spec.replicas.to_string(),
+                })
+                .collect(),
             deleted: (snapshot.pods.iter())
                 .map(|p| p.metadata.name.clone())
                 .collect(),
@@ -500,6 +536,7 @@ async fn plan_returns_the_plan_and_snapshot_revision_without_writing() {
     let alice = c.client("alice");
     alice.create(&node("n1"), None).await.unwrap();
     alice.create(&pod("p1", "img"), None).await.unwrap();
+    alice.create(&deployment("web", 3), None).await.unwrap();
     let before = alice.health().await.unwrap().revision;
     let objects_before = alice.list::<Pod>(At::Latest).await.unwrap();
     let audit_before = alice.audit(&AuditFilter::default()).await.unwrap();
@@ -520,6 +557,14 @@ async fn plan_returns_the_plan_and_snapshot_revision_without_writing() {
             node: Some("n1".into())
         }]
     );
+    // The snapshot carries Deployments (the real planner is driven by them).
+    assert_eq!(
+        got.plan.bound,
+        [PlannedBind {
+            pod: "web".into(),
+            node: "3".into()
+        }]
+    );
     assert!(got.plan.converged);
     assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
     // Read-only: no revision consumed, no object changed, no audit row, proposal not stored.
@@ -536,20 +581,40 @@ async fn plan_returns_the_plan_and_snapshot_revision_without_writing() {
 }
 
 #[tokio::test]
-async fn plan_rejects_an_invalid_proposed_object_before_calling_the_planner() {
+async fn plan_rejects_an_invalid_proposed_object_of_every_kind() {
     let c = start().await;
     let stub = Arc::new(Stub::default());
     c.server.set_planner(stub.clone());
     let alice = c.client("alice");
-    let req = PlanRequest {
-        pods: vec![pod("", "img")],
-        ..PlanRequest::default()
-    };
-    assert!(matches!(
-        alice.plan(&req).await,
-        Err(ClientError::Api(Error::Invalid(_)))
-    ));
+    let bad_requests = [
+        PlanRequest {
+            pods: vec![pod("", "img")],
+            ..PlanRequest::default()
+        },
+        PlanRequest {
+            deployments: vec![deployment("", 1)],
+            ..PlanRequest::default()
+        },
+        PlanRequest {
+            nodes: vec![node("")],
+            ..PlanRequest::default()
+        },
+    ];
+    for req in &bad_requests {
+        assert!(matches!(
+            alice.plan(req).await,
+            Err(ClientError::Api(Error::Invalid(_)))
+        ));
+    }
     assert_eq!(stub.calls.load(Ordering::SeqCst), 0);
+    // A valid proposal of each kind does reach the planner.
+    let ok = PlanRequest {
+        deployments: vec![deployment("web", 1)],
+        pods: vec![pod("p", "img")],
+        nodes: vec![node("n")],
+    };
+    alice.plan(&ok).await.unwrap();
+    assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
