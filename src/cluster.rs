@@ -57,8 +57,8 @@ pub const RETRY_TICKS: u64 = 10;
 
 /// Ticks after submit at which an unanswered write is abandoned with [`Error::Expired`].
 ///
-/// Assumes the host ticks every 50 ms (the `fleetr server` default; hypothesis: verify by
-/// reading `ServerConfig::tick` in the fleetr binary), so 600 ticks is about 30 s: longer
+/// Assumes the host ticks every 50 ms (the `fleetr server` default in
+/// `fleetr/src/server.rs`, checked by the reviewer), so 600 ticks is about 30 s: longer
 /// than the HTTP layer's 10 s `CLUSTER_TIMEOUT` (so a client is never told "applied" for a
 /// write that already expired) and long enough to ride out a leader election.
 pub const WRITE_EXPIRY_TICKS: u64 = 600;
@@ -958,6 +958,53 @@ mod tests {
         assert!(m.writes.is_empty(), "the expired write must leave the map");
         // Reported once only.
         assert!(m.tick().unwrap().writes.is_empty());
+    }
+
+    /// Feed `m` a heartbeat from leader 2 (term 1) so it keeps following it.
+    fn heartbeat(m: &mut Member<MemWal>) {
+        let msg = Message {
+            from: 2,
+            to: 1,
+            term: 1,
+            body: fleetr_raft::Body::Append {
+                prev_index: 0,
+                prev_term: 0,
+                entries: vec![],
+                commit: 0,
+            },
+        };
+        let env = Envelope {
+            from: 2,
+            to: 1,
+            body: Body::Raft(msg),
+        };
+        m.receive(env).unwrap();
+    }
+
+    #[test]
+    fn a_retry_due_on_the_deadline_tick_expires_instead_of_re_sending() {
+        let mut m = isolated();
+        heartbeat(&mut m);
+        assert_eq!(m.replica().node().leader(), Some(2));
+        let (req, out) = m.submit(w(0, "x")).unwrap();
+        let forwards = |out: &Out| {
+            (out.messages.iter())
+                .filter(|e| matches!(&e.body, Body::Forward { req: r, .. } if *r == req))
+                .count()
+        };
+        assert_eq!(forwards(&out), 1, "sent at once to the known leader");
+        // WRITE_EXPIRY_TICKS is a multiple of RETRY_TICKS, so the retry falls due on
+        // the deadline tick itself: it must expire, not go out one last time.
+        assert_eq!(WRITE_EXPIRY_TICKS % RETRY_TICKS, 0, "test premise");
+        for t in 1..WRITE_EXPIRY_TICKS {
+            heartbeat(&mut m);
+            let out = m.tick().unwrap();
+            assert!(out.writes.is_empty(), "expired early at tick {t}");
+        }
+        heartbeat(&mut m);
+        let out = m.tick().unwrap();
+        assert_eq!(out.writes, vec![(req, Err(Error::Expired))]);
+        assert_eq!(forwards(&out), 0, "an expired write must not be re-sent");
     }
 
     #[test]
