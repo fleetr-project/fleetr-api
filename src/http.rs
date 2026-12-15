@@ -7,6 +7,15 @@
 //! Routes (JSON bodies; `Kind` is `Node`, `Pod`, `Deployment`, `Lease`, `Volume` or `VolumeClaim`):
 //! - `POST /v1/{Kind}` create, `PUT /v1/{Kind}/{name}` update,
 //!   `DELETE /v1/{Kind}/{name}[?rv=N]` delete. Header `x-fleetr-reason` is the audit reason.
+//! - `POST /v1/Pod/{name}/bind` with a [`BindRequest`] body
+//!   (`{"nodeName":..,"expectedPodVersion":..,"expectedNodeVersion":..}`) binds the Pod to
+//!   the Node atomically and returns the bound Pod. Both versions are CAS preconditions; a
+//!   second bind from the same snapshot (same Pod or another Pod to the same Node), or a
+//!   bind of a Pod that already has a `nodeName`, answers 409 `Conflict` with the version
+//!   that mismatched, and a missing Pod or Node 404. Only Pods can be bound (any other kind
+//!   has no such route and answers 400). A replicated server submits one two-key CAS
+//!   `Write` (see `cluster`), applied exactly once under a duplicated Forward.
+//!   Header `x-fleetr-reason` is the audit reason, as for every write.
 //! - `GET /v1/{Kind}/{name}` get, `GET /v1/{Kind}` list as `{"items":[..],"revision":N}`;
 //!   both take `?rev=N` or `?time=MS` (ms since the Unix epoch) for time travel.
 //! - `GET /v1/watch?from=N[&kind=Kind]` streams one JSON [`WatchLine`] per line.
@@ -47,9 +56,10 @@
 //! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
 //! | `PUT .../status` | all kinds | Pod, Node, Deployment | Pod, its own Node |
 //! | delete | all kinds | Pod | no |
+//! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
 //!
 //! The Node row follows what the control loop in `fleetr/src/server.rs` does today (list
-//! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update, mark a Node not ready).
+//! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update or the bind route, mark a Node not ready).
 //! The Agent row follows `fleetr/src/agent.rs`: it reads its Node and lists Pods, registers
 //! its Node (create) and renews its lease by rewriting that Node, and reports Pod status.
 //! It never watches, deletes or time-travels. Authorization is enforced on the HTTP layer
@@ -354,6 +364,13 @@ fn authorize(
             forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
         }
         (&Method::POST, ["v1", "audit"]) => forbidden(format!("{who} may not read the audit log")),
+        (&Method::POST, ["v1", "Pod", name, "bind"]) => {
+            if role == Role::Node {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not bind Pod {name}"))
+            }
+        }
         (m, ["v1", kind, name, "status"]) if m == Method::PUT => {
             let Ok(kind) = parse_kind(kind) else {
                 return Ok(());
@@ -832,6 +849,54 @@ impl Server {
         at_rev(&json, rev)
     }
 
+    /// Bind Pod `pod_name` as `req` says; atomic in both modes (see [`Api::bind`]).
+    async fn bind(
+        &self,
+        pod_name: &str,
+        req: &BindRequest,
+        audit: Audit,
+    ) -> Result<Pod, ClientError> {
+        let api = ClientError::Api;
+        if !self.is_replicated() {
+            return self
+                .with_api(|a| {
+                    a.set_time(now_ms());
+                    a.bind(
+                        pod_name,
+                        req.expected_pod_version,
+                        &req.node_name,
+                        req.expected_node_version,
+                        audit,
+                    )
+                })
+                .map_err(api);
+        }
+        // Read both objects at a linearizable point and check them here, at the origin;
+        // the write below is a two-key CAS at exactly those versions, so anything that
+        // moved either object in between makes it a Conflict instead of a stale bind.
+        crate::api::check_audit(&audit).map_err(api)?;
+        let at = self.read_point().await?;
+        let (mut pod, ops) = (self.read(|r| {
+            r.bind_ops(
+                pod_name,
+                req.expected_pod_version,
+                &req.node_name,
+                req.expected_node_version,
+                at,
+            )
+        }))
+        .map_err(api)?;
+        let write = Write::bind(ops, audit, now_ms()).map_err(api)?;
+        let rev = self.replicated_write(write).await.map_err(|e| match e {
+            // An expected version is never 0 here, so a "does not exist" mismatch means
+            // the Pod or the Node was deleted after the read.
+            ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
+            e => e,
+        })?;
+        pod.metadata.resource_version = rev;
+        Ok(pod)
+    }
+
     async fn delete<T: Resource>(
         &self,
         name: &str,
@@ -984,6 +1049,16 @@ impl Server {
                     serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
                 Ok(json_resp(StatusCode::OK, &self.audit(&f)))
             }
+            (&Method::POST, ["v1", "Pod", name, "bind"]) => {
+                let b: BindRequest =
+                    serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+                let audit = Audit {
+                    actor: actor.to_string(),
+                    reason,
+                };
+                let pod = self.bind(name, &b, audit).await?;
+                Ok(json_resp(StatusCode::OK, &pod))
+            }
             (&Method::PUT, ["v1", kind, name, "status"]) => {
                 let call = Call {
                     method: &Method::PUT,
@@ -1075,6 +1150,16 @@ impl Server {
             .body(ChannelBody(rx).boxed())
             .expect("static response parts are valid"))
     }
+}
+
+/// Body of `POST /v1/Pod/{name}/bind`: the Node to bind to and the versions of the Pod and
+/// the Node the caller saw. Both are CAS preconditions (see [`Api::bind`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BindRequest {
+    pub node_name: String,
+    pub expected_pod_version: Revision,
+    pub expected_node_version: Revision,
 }
 
 /// Objects a dry run would apply, matched by name within a kind (mirrors
@@ -1351,6 +1436,39 @@ impl Client {
         let path = format!("/v1/{}/{}", kind_name(T::KIND), obj.meta().name);
         let body = serde_json::to_vec(obj).map_err(|e| bad(e.to_string()))?;
         self.call(Method::PUT, &path, reason, body).await
+    }
+
+    /// Sends `body` to `path` as is and returns the response JSON. For tests that need a
+    /// request the typed methods cannot build (an unknown route, a malformed body).
+    #[doc(hidden)]
+    pub async fn raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.call(method, path, None, body).await
+    }
+
+    /// Binds Pod `pod` to Node `node` atomically (`POST /v1/Pod/{name}/bind`) and returns
+    /// the bound Pod. Fails with `Conflict` if the Pod or the Node is no longer at the
+    /// version the caller saw, or the Pod is already bound.
+    pub async fn bind(
+        &self,
+        pod: &str,
+        expected_pod: Revision,
+        node: &str,
+        expected_node: Revision,
+        reason: Option<&str>,
+    ) -> Result<Pod, ClientError> {
+        let req = BindRequest {
+            node_name: node.to_string(),
+            expected_pod_version: expected_pod,
+            expected_node_version: expected_node,
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| bad(e.to_string()))?;
+        let path = format!("/v1/Pod/{pod}/bind");
+        self.call(Method::POST, &path, reason, body).await
     }
 
     /// Deletes `name`, only if still at `expected` when given; returns the delete revision.

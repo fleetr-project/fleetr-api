@@ -2,8 +2,8 @@
 //! run on the `fleetr_sim::Sim` harness (seeded drop / delay / partition / crash faults).
 
 use fleetr_api::api::{Audit, Error};
-use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
-use fleetr_api::types::{to_canonical_json, Lease};
+use fleetr_api::cluster::{Also, Envelope, Member, Out, ReqId, Write};
+use fleetr_api::types::{to_canonical_json, Lease, Node as NodeObj, ObjectMeta, Pod};
 use fleetr_raft::{Config, NodeId, Role};
 use fleetr_sim::{Faults, Input, Node, Rng, Sim, Time};
 use fleetr_store::replica::{MemWal, Replica, Wal};
@@ -287,6 +287,7 @@ fn write(name: &str, expected: Revision, tag: &str) -> Write {
         audit: Audit::new("client", Some("test")),
         at_ms: 0,
         floor: 0,
+        also: None,
     }
 }
 
@@ -692,4 +693,215 @@ fn expired_write_never_applies_after_quorum_recovers() {
     let ok = net.submit(follower, write("fresh", 0, "y"));
     assert!(net.run_until(2_000, |n| n.write_answer(ok).is_some()));
     assert!(net.write_answer(ok).unwrap().is_ok());
+}
+
+/// Stored bytes of `Pod/<name>`, bound to `node` when given.
+fn pod_bytes(name: &str, node: Option<&str>) -> Vec<u8> {
+    let mut pod = Pod {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    pod.spec.containers = vec![fleetr_api::types::Container {
+        name: "main".into(),
+        image: "img".into(),
+        ..Default::default()
+    }];
+    pod.spec.node_name = node.map(str::to_string);
+    to_canonical_json(&pod).into_bytes()
+}
+
+fn node_bytes(name: &str) -> Vec<u8> {
+    let node = NodeObj {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    to_canonical_json(&node).into_bytes()
+}
+
+fn raw_write(key: &str, expected: Revision, value: Vec<u8>) -> Write {
+    Write {
+        key: key.as_bytes().to_vec(),
+        expected,
+        value: Some(value),
+        audit: Audit::new("sched", Some("bind")),
+        at_ms: 0,
+        floor: 0,
+        also: None,
+    }
+}
+
+/// A bind of Pod `pod` (at `pod_rv`) to node `n1` (at `node_rv`), as `Write::bind` builds it.
+fn bind_write(pod: &str, pod_rv: Revision, node_rv: Revision) -> Write {
+    Write {
+        also: Some(Also {
+            key: b"Node/n1".to_vec(),
+            expected: node_rv,
+            value: node_bytes("n1"),
+        }),
+        ..raw_write(&format!("Pod/{pod}"), pod_rv, pod_bytes(pod, Some("n1")))
+    }
+}
+
+/// Create Node n1 and Pods p1, p2 through the cluster; returns their revisions.
+fn seed_bind_objects(net: &mut Cluster, origin: NodeId) -> (Revision, Revision, Revision) {
+    let mut revs = Vec::new();
+    for (key, value) in [
+        ("Node/n1", node_bytes("n1")),
+        ("Pod/p1", pod_bytes("p1", None)),
+        ("Pod/p2", pod_bytes("p2", None)),
+    ] {
+        let req = net.submit(origin, raw_write(key, 0, value));
+        assert!(net.run_until(3000, |n| n.write_answer(req).is_some()));
+        revs.push(net.write_answer(req).unwrap().unwrap());
+    }
+    (revs[0], revs[1], revs[2])
+}
+
+/// A bind written through a follower while the leader crashes at a random point applies
+/// exactly once: one revision moves both the Pod and the Node on every member, and a second
+/// bind from the same snapshot (another Pod, same Node version) conflicts.
+fn bind_crash_seed(seed: u64, stats: &mut Stats) {
+    let mut net = Cluster::new(seed, 50);
+    assert!(net.run_until(500, |n| n.leader().is_some()), "no leader");
+    let leader = net.leader().unwrap();
+    let origin = (1..=N).find(|&id| id != leader).unwrap();
+    let (node_rv, p1_rv, p2_rv) = seed_bind_objects(&mut net, origin);
+    assert!(net.run_until(3000, |n| n.leader().is_some()));
+    let leader = net.leader().unwrap();
+    let origin = (1..=N).find(|&id| id != leader).unwrap();
+
+    let req = net.submit(origin, bind_write("p1", p1_rv, node_rv));
+    let before = net.up(leader).unwrap().store().current_revision();
+    let wait = net.below(12);
+    net.run_until(wait, |_| false);
+    let applied = net.up(leader).unwrap().store().current_revision() > before;
+    if applied && net.write_answer(req).is_none() {
+        stats.crashed_after_apply += 1;
+    } else if !applied {
+        stats.crashed_before_apply += 1;
+    }
+    net.crash(leader);
+    let back = net.now() + 15 + net.below(20);
+    let answered = net.run_until(3000, |n| n.write_answer(req).is_some());
+    while net.now() < back {
+        net.step();
+    }
+    net.start(leader);
+    assert!(answered, "seed {seed}: bind never answered");
+    let rev = net
+        .write_answer(req)
+        .unwrap()
+        .unwrap_or_else(|e| panic!("seed {seed}: bind failed: {e:?}"));
+    assert!(
+        net.run_until(3000, |n| (1..=N).all(|id| n
+            .up(id)
+            .unwrap()
+            .store()
+            .current_revision()
+            >= rev)),
+        "seed {seed}: no convergence"
+    );
+    for id in 1..=N {
+        let m = net.up(id).unwrap();
+        for (key, at_rev) in [("Pod/p1", p1_rv), ("Node/n1", node_rv)] {
+            let recs = m.replica().audit(&AuditQuery {
+                key_prefix: key.as_bytes().to_vec(),
+                ..AuditQuery::default()
+            });
+            let got: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
+            assert_eq!(got, [at_rev, rev], "seed {seed}: node {id} {key} history");
+        }
+        let kv = m.store().get(b"Pod/p1", None).unwrap().unwrap();
+        assert_eq!(kv.value, pod_bytes("p1", Some("n1")));
+        assert_eq!(kv.mod_rev, rev);
+    }
+    // Same snapshot, other Pod: the Node moved, so the bind conflicts and writes nothing.
+    let req = net.submit(origin, bind_write("p2", p2_rv, node_rv));
+    assert!(net.run_until(3000, |n| n.write_answer(req).is_some()));
+    assert_eq!(
+        net.write_answer(req).unwrap(),
+        Err(Error::Conflict { actual: rev }),
+        "seed {seed}"
+    );
+    let st = net.stats();
+    stats.dropped += st.dropped;
+    stats.reordered += st.reordered;
+    stats.crashes += st.crashes;
+}
+
+#[test]
+fn leader_crash_during_bind_applies_it_exactly_once() {
+    let mut stats = Stats::default();
+    for seed in 0..100 {
+        bind_crash_seed(seed, &mut stats);
+    }
+    // Guard against a vacuous pass: the dangerous interleaving must actually happen.
+    assert!(stats.crashed_after_apply > 20, "{stats:?}");
+    assert!(stats.crashed_before_apply > 20, "{stats:?}");
+    assert!(stats.dropped > 100 && stats.crashes >= 100, "{stats:?}");
+}
+
+/// A two-key write is only a Pod-to-Node bind: anything else is refused before proposal.
+#[test]
+fn malformed_forwarded_binds_are_rejected_before_proposal() {
+    let mut net = Cluster::new(9, 0);
+    assert!(net.run_until(500, |n| n.leader().is_some()), "no leader");
+    let leader = net.leader().unwrap();
+    let follower = (1..=N).find(|&id| id != leader).unwrap();
+    let (node_rv, p1_rv, _) = seed_bind_objects(&mut net, follower);
+    let good = bind_write("p1", p1_rv, node_rv);
+
+    let mut cases: Vec<(&str, Write)> = Vec::new();
+    let mut c = good.clone();
+    c.also.as_mut().unwrap().key = b"Pod/p2".to_vec();
+    cases.push(("second key is a Pod", c));
+    let mut c = good.clone();
+    c.also.as_mut().unwrap().value = b"not json".to_vec();
+    cases.push(("second value is not a Node", c));
+    let mut c = good.clone();
+    c.also.as_mut().unwrap().key = b"Node/other".to_vec();
+    cases.push(("second value names another Node", c));
+    let mut c = good.clone();
+    c.value = None;
+    cases.push(("the Pod is deleted", c));
+    let mut c = good.clone();
+    c.key = b"Lease/p1".to_vec();
+    cases.push(("first key is a Lease", c));
+    let mut c = good.clone();
+    c.also.as_mut().unwrap().key = c.key.clone();
+    cases.push(("same key twice", c));
+
+    net.run_until(100, |_| false);
+    let before: Vec<Revision> = (1..=N)
+        .map(|id| net.up(id).unwrap().store().current_revision())
+        .collect();
+    for (name, w) in cases {
+        let req = net.submit(follower, w);
+        assert!(
+            net.run_until(500, |n| n.write_answer(req).is_some()),
+            "{name}"
+        );
+        let err = net.write_answer(req).unwrap().expect_err(name);
+        assert!(
+            matches!(err, Error::Rejected(_) | Error::Invalid(_)),
+            "{name}: {err:?}"
+        );
+    }
+    net.run_until(100, |_| false);
+    for id in 1..=N {
+        assert_eq!(
+            net.up(id).unwrap().store().current_revision(),
+            before[(id - 1) as usize],
+            "node {id}"
+        );
+    }
+    let req = net.submit(follower, good);
+    assert!(net.run_until(500, |n| n.write_answer(req).is_some()));
+    assert!(net.write_answer(req).unwrap().is_ok());
 }

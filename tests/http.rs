@@ -968,3 +968,109 @@ async fn idle_connection_after_handshake_is_closed_by_the_header_timeout() {
         "idle connection was not closed: {read:?}"
     );
 }
+
+#[tokio::test]
+async fn bind_route_binds_atomically_and_reports_conflicts() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let sched = c.client("node-1");
+    let n = admin.create(&node("n1"), None).await.unwrap();
+    let p1 = admin.create(&pod("p1", "img"), None).await.unwrap();
+    let p2 = admin.create(&pod("p2", "img"), None).await.unwrap();
+    let (n_rv, p1_rv, p2_rv) = (
+        n.metadata.resource_version,
+        p1.metadata.resource_version,
+        p2.metadata.resource_version,
+    );
+
+    let bound = sched
+        .bind("p1", p1_rv, "n1", n_rv, Some("schedule"))
+        .await
+        .unwrap();
+    assert_eq!(bound.spec.node_name.as_deref(), Some("n1"));
+    let stored: Pod = admin.get("p1", At::Latest).await.unwrap();
+    assert_eq!(stored, bound);
+    // One revision moved both objects.
+    let n_after: Node = admin.get("n1", At::Latest).await.unwrap();
+    assert_eq!(
+        n_after.metadata.resource_version,
+        bound.metadata.resource_version
+    );
+    let audit = admin.audit(&AuditFilter::default()).await.unwrap();
+    let at_bind: Vec<_> = audit
+        .iter()
+        .filter(|e| e.revision == bound.metadata.resource_version)
+        .collect();
+    assert_eq!(at_bind.len(), 2, "{audit:?}");
+    assert!(at_bind
+        .iter()
+        .all(|e| e.actor == "node-1" && e.reason.as_deref() == Some("schedule")));
+
+    // The same snapshot again: another Pod to the same Node conflicts on the Node, and the
+    // same Pod again conflicts on the Pod (already bound).
+    assert_eq!(
+        sched.bind("p2", p2_rv, "n1", n_rv, None).await.unwrap_err(),
+        ClientError::Api(Error::Conflict {
+            actual: n_after.metadata.resource_version
+        })
+    );
+    assert_eq!(
+        sched
+            .bind("p1", bound.metadata.resource_version, "n1", n_rv, None)
+            .await
+            .unwrap_err(),
+        ClientError::Api(Error::Conflict {
+            actual: bound.metadata.resource_version
+        })
+    );
+    let p2_now: Pod = admin.get("p2", At::Latest).await.unwrap();
+    assert_eq!(p2_now.spec.node_name, None, "a failed bind writes nothing");
+    // A fresh snapshot succeeds; a missing Pod or Node is NotFound.
+    sched
+        .bind("p2", p2_rv, "n1", n_after.metadata.resource_version, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sched.bind("p2", 1, "ghost", 1, None).await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn bind_route_is_pod_only_and_not_open_to_agents() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let n = admin.create(&node("n1"), None).await.unwrap();
+    let p = admin.create(&pod("p1", "img"), None).await.unwrap();
+    let (n_rv, p_rv) = (n.metadata.resource_version, p.metadata.resource_version);
+    // An agent (and an identity-less client) may not bind, and nothing is written.
+    forbidden(c.client("agent-a").bind("p1", p_rv, "n1", n_rv, None).await);
+    let rev = c.server.with_api(|a| a.current_revision());
+    // Only Pods have a bind route: the same shape on another kind is no route.
+    let body = serde_json::to_vec(&fleetr_api::http::BindRequest {
+        node_name: "n1".into(),
+        expected_pod_version: n_rv,
+        expected_node_version: n_rv,
+    })
+    .unwrap();
+    let err = admin
+        .raw(hyper::Method::POST, "/v1/Node/n1/bind", body)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err:?}");
+    // A body with an unknown field is a bad request, not a silent partial bind.
+    let err = admin
+        .raw(
+            hyper::Method::POST,
+            "/v1/Pod/p1/bind",
+            br#"{"nodeName":"n1","expectedPodVersion":1,"expectedNodeVersion":1,"x":1}"#.to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err:?}");
+    assert_eq!(c.server.with_api(|a| a.current_revision()), rev);
+    c.client("node-1")
+        .bind("p1", p_rv, "n1", n_rv, None)
+        .await
+        .unwrap();
+}
