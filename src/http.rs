@@ -29,6 +29,39 @@
 //!
 //! Errors carry a JSON [`ClientError`] body.
 //!
+//! # Authorization
+//!
+//! The certificate identity (subject CN) selects a coarse [`Role`] ([`role_of`]), and the
+//! server refuses what the role does not need with 403 [`ClientError::Forbidden`] before the
+//! request reaches the [`Api`], so a denied request writes nothing and leaves no audit entry.
+//! Roles: exactly `admin` is [`Role::Admin`]; `node-<digits>` is [`Role::Node`] (a server
+//! member, whose control loop runs the controllers); an empty identity has no access; every
+//! other identity (`agent-a` in dev, with or without an `agent-` prefix) is [`Role::Agent`].
+//! Matrix (`authorize`):
+//!
+//! | | Admin | Node | Agent |
+//! |---|---|---|---|
+//! | read (get/list, latest) | all kinds | all kinds | Node, Pod, Deployment, Lease |
+//! | `?rev=` / `?time=` reads, watch, audit, plan | yes | no | no |
+//! | create | all kinds | Pod | its own Node and Lease (name = identity) |
+//! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
+//! | `PUT .../status` | all kinds | Pod, Node, Deployment | Pod, its own Node |
+//! | delete | all kinds | Pod | no |
+//!
+//! The Node row follows what the control loop in `fleetr/src/server.rs` does today (list
+//! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update, mark a Node not ready).
+//! The Agent row follows `fleetr/src/agent.rs`: it reads its Node and lists Pods, registers
+//! its Node (create) and renews its lease by rewriting that Node, and reports Pod status.
+//! It never watches, deletes or time-travels. Authorization is enforced on the HTTP layer
+//! only: the local (non-HTTP) [`Api`] is called by in-process code, which is trusted.
+//!
+//! shortcut: the identity-to-role mapping is hard-coded in [`role_of`] and the matrix in
+//! `authorize`. Make them server configuration when a deployment needs other identity
+//! schemes; full RBAC (bindings as resources, per-object rules) is a separate epic.
+//! shortcut: an Agent may still write the spec of its own Node (registration and the lease
+//! renewal rewrite use the spec routes today); drop that when the agent renews through
+//! `PUT .../status` or a Lease.
+//!
 //! Two modes. [`Server::new`] serves one local [`Api`]. [`Server::replicated`] serves a
 //! cluster [`Member`](crate::cluster::Member): writes go through `Member::submit` and the
 //! handler waits for the replicated outcome; reads of the latest state wait for a
@@ -77,6 +110,8 @@ pub enum ClientError {
     /// A replicated server could not complete the request in time, e.g. no leader or no
     /// quorum. The request may still apply later; read before retrying a write.
     Unavailable(String),
+    /// The client's certificate identity may not perform this operation (HTTP 403).
+    Forbidden(String),
 }
 
 /// One line of a watch stream.
@@ -218,6 +253,118 @@ fn status_of(e: &ClientError) -> StatusCode {
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ClientError::Transport(_) => StatusCode::BAD_GATEWAY,
         ClientError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ClientError::Forbidden(_) => StatusCode::FORBIDDEN,
+    }
+}
+
+/// What a certificate identity may do; see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    Node,
+    Agent,
+}
+
+/// The role of a certificate identity, `None` (no access) for an empty one.
+pub fn role_of(identity: &str) -> Option<Role> {
+    match identity {
+        "" => None,
+        "admin" => Some(Role::Admin),
+        id => match id.strip_prefix("node-") {
+            Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Some(Role::Node),
+            _ => Some(Role::Agent),
+        },
+    }
+}
+
+fn forbidden<T>(msg: String) -> Result<T, ClientError> {
+    Err(ClientError::Forbidden(msg))
+}
+
+/// Checks `actor` against the permission matrix of the module docs for one request.
+/// Unroutable requests pass: the router answers them with a bad request.
+fn authorize(
+    actor: &str,
+    method: &Method,
+    segs: &[&str],
+    query: &str,
+    body: &[u8],
+) -> Result<(), ClientError> {
+    let Some(role) = role_of(actor) else {
+        return forbidden("the client certificate has no identity".into());
+    };
+    if role == Role::Admin {
+        return Ok(());
+    }
+    let who = format!("{role:?} identity {actor:?}");
+    match (method, segs) {
+        (&Method::GET, ["healthz"]) => Ok(()),
+        (&Method::POST, ["v1", "plan"]) | (&Method::GET, ["v1", "watch"]) => {
+            forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
+        }
+        (&Method::POST, ["v1", "audit"]) => forbidden(format!("{who} may not read the audit log")),
+        (m, ["v1", kind, name, "status"]) if m == Method::PUT => {
+            let Ok(kind) = parse_kind(kind) else {
+                return Ok(());
+            };
+            let ok = match role {
+                Role::Node => matches!(kind, Kind::Pod | Kind::Node | Kind::Deployment),
+                _ => kind == Kind::Pod || (kind == Kind::Node && *name == actor),
+            };
+            if ok {
+                Ok(())
+            } else {
+                forbidden(format!(
+                    "{who} may not update the status of {kind:?} {name}"
+                ))
+            }
+        }
+        (m, ["v1", kind, rest @ ..]) if rest.len() <= 1 => {
+            let Ok(kind) = parse_kind(kind) else {
+                return Ok(());
+            };
+            let name = rest.first().copied();
+            let own = |n: Option<&str>| {
+                matches!(kind, Kind::Node | Kind::Lease) && n.is_some_and(|n| n == actor)
+            };
+            let ok = if m == Method::GET {
+                if query_param(query, "rev").is_some() || query_param(query, "time").is_some() {
+                    return forbidden(format!("{who} may not read past revisions"));
+                }
+                role == Role::Node
+                    || matches!(
+                        kind,
+                        Kind::Node | Kind::Pod | Kind::Deployment | Kind::Lease
+                    )
+            } else if m == Method::POST && name.is_none() {
+                match role {
+                    Role::Node => kind == Kind::Pod,
+                    _ => {
+                        let created = serde_json::from_slice::<serde_json::Value>(body).ok();
+                        let created = created
+                            .as_ref()
+                            .and_then(|v| v["metadata"]["name"].as_str());
+                        own(created)
+                    }
+                }
+            } else if m == Method::PUT && name.is_some() {
+                match role {
+                    Role::Node => matches!(kind, Kind::Pod | Kind::Node),
+                    _ => own(name),
+                }
+            } else if m == Method::DELETE && name.is_some() {
+                role == Role::Node && kind == Kind::Pod
+            } else {
+                // Not a route: let the router answer it.
+                true
+            };
+            if ok {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not {m} {kind:?} {}", name.unwrap_or("")))
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -726,6 +873,7 @@ impl Server {
             .map_err(|e| bad(format!("reading body: {e}")))?
             .to_bytes();
         let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        authorize(actor, &parts.method, &segs, &query, &body)?;
         match (&parts.method, segs.as_slice()) {
             (&Method::GET, ["healthz"]) => {
                 let revision = self.lock().store().current_revision();
@@ -1215,5 +1363,60 @@ impl WatchStream {
                 Err(e) => return Some(Err(transport(e))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn identities_map_to_roles() {
+        assert_eq!(role_of(""), None);
+        assert_eq!(role_of("admin"), Some(Role::Admin));
+        assert_eq!(role_of("Admin"), Some(Role::Agent));
+        assert_eq!(role_of("admin2"), Some(Role::Agent));
+        assert_eq!(role_of("node-1"), Some(Role::Node));
+        assert_eq!(role_of("node-042"), Some(Role::Node));
+        for other in ["node-", "node-x", "node-1x", "node1", "agent-a", "alice"] {
+            assert_eq!(role_of(other), Some(Role::Agent), "{other}");
+        }
+    }
+
+    #[test]
+    fn matrix_spot_checks() {
+        let get = &Method::GET;
+        let ok = |who: &str, m: &Method, segs: &[&str], q: &str, b: &str| {
+            authorize(who, m, segs, q, b.as_bytes()).is_ok()
+        };
+        assert!(ok("agent-a", get, &["v1", "Pod"], "", ""));
+        assert!(!ok("agent-a", get, &["v1", "Pod"], "rev=3", ""));
+        assert!(!ok("agent-a", get, &["v1", "Volume"], "", ""));
+        assert!(ok("node-1", get, &["v1", "Volume"], "", ""));
+        assert!(!ok("node-1", get, &["v1", "Pod"], "time=3", ""));
+        assert!(ok("admin", get, &["v1", "Pod"], "time=3", ""));
+        let post = &Method::POST;
+        assert!(ok(
+            "agent-a",
+            post,
+            &["v1", "Node"],
+            "",
+            r#"{"metadata":{"name":"agent-a"}}"#
+        ));
+        assert!(!ok(
+            "agent-a",
+            post,
+            &["v1", "Node"],
+            "",
+            r#"{"metadata":{"name":"x"}}"#
+        ));
+        assert!(!ok("agent-a", post, &["v1", "Node"], "", "not json"));
+        assert!(!ok(
+            "agent-a",
+            post,
+            &["v1", "Pod"],
+            "",
+            r#"{"metadata":{"name":"agent-a"}}"#
+        ));
     }
 }
