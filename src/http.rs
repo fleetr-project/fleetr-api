@@ -81,7 +81,7 @@ use http_body::{Body, Frame};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const REASON_HEADER: &str = "x-fleetr-reason";
@@ -211,6 +211,55 @@ impl Core {
         match self {
             Core::Local(api) => api.store(),
             Core::Replicated(r) => r.host.store(),
+        }
+    }
+}
+
+/// Default cap on concurrent connections (see [`ServeLimits::max_connections`]). A cluster's
+/// clients are nodes, controllers and CLIs plus one connection per watch, so a few hundred is
+/// generous while still far below typical fd limits (1024+).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+/// Default time a client has to finish the TLS handshake. A healthy mutual-TLS handshake on a
+/// LAN takes milliseconds; 10s tolerates a loaded node without letting a silent peer hold an
+/// fd and a task forever.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default time a connection may wait for the next request's headers, which also bounds idle
+/// keep-alive connections. Clients open a connection per request or watch, so 30s idle is
+/// ample. A running watch stream is a response in flight, not a pending request, and is not
+/// affected.
+pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pause after a failed `accept()` before trying again, so a persistent error (for example
+/// EMFILE) cannot spin the loop at 100% CPU. 50ms is long enough to shed a hot loop and short
+/// enough to recover almost immediately once fds free up.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Connection-level limits for [`Server::serve_with`].
+///
+/// When the connection cap is reached a new connection is **dropped immediately** (closed
+/// before the TLS handshake) rather than left in the listen backlog. That sheds load at once
+/// and keeps a flood from queueing behind a slow client; the tradeoff is that a legitimate
+/// client sees a connection reset and must retry, which the client already does for reads.
+/// Watch streams hold a connection for their whole life and count against the cap like any
+/// other connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeLimits {
+    /// Maximum number of concurrently open connections.
+    pub max_connections: usize,
+    /// Maximum time for the TLS handshake after the TCP connection is accepted.
+    pub handshake_timeout: Duration,
+    /// Maximum time to wait for a request's headers (also bounds idle keep-alive).
+    pub header_timeout: Duration,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        ServeLimits {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            header_timeout: DEFAULT_HEADER_TIMEOUT,
         }
     }
 }
@@ -819,21 +868,56 @@ impl Server {
         })
     }
 
-    /// Accepts mutual-TLS connections on `listener` forever. `tls` must require client
-    /// certificates (`fleetr_pki::server_config` does).
+    /// Accepts mutual-TLS connections on `listener` forever with the default
+    /// [`ServeLimits`]. `tls` must require client certificates (`fleetr_pki::server_config`
+    /// does).
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
         tls: Arc<ServerConfig>,
     ) -> std::io::Result<()> {
+        self.serve_with(listener, tls, ServeLimits::default()).await
+    }
+
+    /// Like [`Server::serve`] with explicit connection limits.
+    ///
+    /// Never returns: an `accept()` error is transient in practice (EMFILE under fd pressure,
+    /// ECONNABORTED for a peer that left the backlog), and this crate cannot tell the rare
+    /// fatal one apart, so the loop sleeps [`ACCEPT_BACKOFF`] and tries again. The
+    /// `io::Result` return type is kept for callers that `?` it.
+    // shortcut: accept errors are retried forever with a fixed 50ms backoff and not logged
+    // (this crate has no logging dependency); revisit with exponential backoff and a log line
+    // when a logging facade is adopted.
+    pub async fn serve_with(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Arc<ServerConfig>,
+        limits: ServeLimits,
+    ) -> std::io::Result<()> {
         let acceptor = TlsAcceptor::from(tls);
+        let permits = Arc::new(Semaphore::new(limits.max_connections));
         loop {
-            let (tcp, _) = listener.accept().await?;
+            let tcp = match listener.accept().await {
+                Ok((tcp, _)) => tcp,
+                Err(_) => {
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
+            // Over the cap: close at once (see `ServeLimits`).
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                continue;
+            };
             let acceptor = acceptor.clone();
             let server = self.clone();
             tokio::spawn(async move {
-                // A failed handshake (missing or foreign certificate) just drops the connection.
-                let Ok(stream) = acceptor.accept(tcp).await else {
+                // Held until the connection ends, whatever way it ends.
+                let _permit = permit;
+                // A failed or stalled handshake (missing or foreign certificate, silent peer)
+                // just drops the connection.
+                let Ok(Ok(stream)) =
+                    tokio::time::timeout(limits.handshake_timeout, acceptor.accept(tcp)).await
+                else {
                     return;
                 };
                 let actor = peer_actor(stream.get_ref().1);
@@ -842,6 +926,8 @@ impl Server {
                     async move { Ok::<_, Infallible>(server.handle(&actor, req).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(limits.header_timeout)
                     .serve_connection(TokioIo::new(stream), svc)
                     .await;
             });
