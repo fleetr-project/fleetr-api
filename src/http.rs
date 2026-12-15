@@ -308,7 +308,7 @@ fn status_of(e: &ClientError) -> StatusCode {
             Error::TooOld { .. } => StatusCode::GONE,
             Error::FutureRevision { .. } => StatusCode::BAD_REQUEST,
             Error::OutcomeUnknown | Error::Expired => StatusCode::SERVICE_UNAVAILABLE,
-            Error::Corrupt(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::Corrupt(_) | Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Rejected(_) => StatusCode::BAD_REQUEST,
         },
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -690,9 +690,15 @@ impl Server {
         matches!(*self.lock(), Core::Replicated(_))
     }
 
-    /// Read the local store, which on a replicated server may lag the leader.
+    /// Read the local store, which on a replicated server may lag the leader. A local
+    /// server's Reader carries the Api's archived audit records, so watch polls and
+    /// audit queries see compacted revisions too.
     fn read<R>(&self, f: impl FnOnce(Reader) -> R) -> R {
-        f(Reader::new(self.lock().store()))
+        let core = self.lock();
+        match &*core {
+            Core::Local(api) => f(api.reader()),
+            Core::Replicated(r) => f(Reader::new(r.host.store())),
+        }
     }
 
     /// Advance a replicated member by one tick. A no-op on a local server.

@@ -5,7 +5,7 @@ use fleetr_api::types::{
     from_json, to_canonical_json, AccessMode, Container, Kind, Lease, LeaseSpec, Node, ObjectMeta,
     OwnerRef, Pod, PodSpec, Reason, Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
 };
-use fleetr_store::{Command, Store};
+use fleetr_store::{AuditQuery, AuditRecord, AuditSegment, Command, FileAudit, Store};
 use std::collections::BTreeMap;
 
 fn who(actor: &str) -> Audit {
@@ -227,6 +227,119 @@ fn compaction_makes_old_watches_too_old() {
     let revs: Vec<_> = api.poll(&mut w).unwrap().iter().map(|e| e.rev).collect();
     assert_eq!(revs, [4, 5]);
     assert_eq!(api.compact(2), Err(Error::TooOld { compacted: 3 }));
+}
+
+/// The local Api archives audit records before compaction, so `audit` and a watch
+/// replay answer the same before and after it (fleetr-api#54). Replacing the archived
+/// slice with `&[]` must fail this test.
+#[test]
+fn audit_records_survive_compaction() {
+    let mut api = Api::new();
+    let v1 = api.create(pod("web", "a"), who("alice")).unwrap(); // rev 1
+    api.create(node("n1"), who("bob")).unwrap(); // rev 2
+    let mut v2 = v1.clone();
+    v2.spec.containers[0].image = "b".into();
+    api.update(v2, who("alice")).unwrap(); // rev 3
+    api.delete::<Node>("n1", None, who("bob")).unwrap(); // rev 4
+    api.create(pod("other", "a"), who("carol")).unwrap(); // rev 5
+
+    let all = AuditQuery::default();
+    let by_alice = AuditQuery {
+        actor: Some("alice".into()),
+        ..AuditQuery::default()
+    };
+    let before = api.audit(&all);
+    assert_eq!(before.len(), 5);
+    let alice_before = api.audit(&by_alice);
+    assert_eq!(alice_before.len(), 2);
+
+    // A watch replay across the range about to be compacted.
+    let mut w = api.watch(None, 3).unwrap();
+    let events_before = api.poll(&mut w).unwrap();
+    assert_eq!(
+        events_before.iter().map(|e| e.rev).collect::<Vec<_>>(),
+        [4, 5]
+    );
+
+    // Compacting up to the cursor: the replay across the compacted range is unchanged.
+    api.compact(3).unwrap();
+    assert_eq!(api.audit(&all), before, "audit lost compacted records");
+    assert_eq!(api.audit(&by_alice), alice_before);
+    // The Reader the HTTP layer polls through sees the archived records too.
+    assert_eq!(api.reader().audit(&all), before);
+    let mut w = api.watch(None, 3).unwrap();
+    assert_eq!(api.poll(&mut w).unwrap(), events_before);
+
+    api.compact(5).unwrap();
+    assert_eq!(api.compacted_revision(), 5);
+    assert_eq!(api.audit(&all), before);
+    assert_eq!(api.watch(None, 3), Err(Error::TooOld { compacted: 5 }));
+    let mut w = api.watch(None, 5).unwrap();
+    assert!(api.poll(&mut w).unwrap().is_empty());
+
+    // A second compaction archives only the new records: no loss, no duplicates.
+    api.delete::<Pod>("other", None, who("carol")).unwrap(); // rev 6
+    let before = api.audit(&all);
+    assert_eq!(before.len(), 6);
+    let events = api.poll(&mut w).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        (
+            events[0].rev,
+            events[0].event_type,
+            events[0].audit.actor.as_str()
+        ),
+        (6, EventType::Delete, "carol")
+    );
+    api.compact(6).unwrap();
+    assert_eq!(api.audit(&all), before);
+    let revs: Vec<_> = api.audit(&all).iter().map(|r| r.revision).collect();
+    assert_eq!(revs, [1, 2, 3, 4, 5, 6]);
+}
+
+/// A host may pass a file-backed segment; reopening it with the persisted store
+/// answers audit queries for compacted revisions after a restart.
+#[test]
+fn audit_segment_file_survives_reopen() {
+    let path = std::env::temp_dir().join(format!("fleetr-api-54-audit-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut api = Api::with_audit_segment(FileAudit::open(&path).unwrap());
+    api.create(pod("web", "a"), who("alice")).unwrap();
+    api.create(node("n1"), who("bob")).unwrap();
+    let before = api.audit(&AuditQuery::default());
+    api.compact(2).unwrap();
+    assert_eq!(api.audit(&AuditQuery::default()), before);
+    let (store, segment) = api.into_parts();
+    drop(segment);
+
+    let api = Api::from_parts(store, FileAudit::open(&path).unwrap());
+    assert_eq!(api.audit(&AuditQuery::default()), before);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A segment that cannot archive: compaction fails with `Error::Io` and the store is
+/// left untouched, so no audit record is silently dropped.
+#[test]
+fn audit_segment_failure_leaves_store_untouched() {
+    struct Full;
+    impl AuditSegment for Full {
+        fn append(&mut self, _recs: &[AuditRecord]) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn records(&self) -> &[AuditRecord] {
+            &[]
+        }
+    }
+    let mut api = Api::with_audit_segment(Full);
+    api.create(pod("web", "a"), who("alice")).unwrap();
+    api.create(node("n1"), who("bob")).unwrap();
+    let before = api.audit(&AuditQuery::default());
+    assert_eq!(api.compact(2), Err(Error::Io("disk full".into())));
+    assert_eq!(api.compacted_revision(), 0);
+    assert_eq!(api.audit(&AuditQuery::default()), before);
+    // Writes that need no archiving still work.
+    api.create(pod("other", "a"), who("carol")).unwrap();
+    assert_eq!(api.current_revision(), 3);
 }
 
 /// Wrap a command the way `Api` does: audit around a stamp around the CAS.
