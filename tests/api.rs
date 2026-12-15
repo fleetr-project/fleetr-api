@@ -859,3 +859,45 @@ fn update_changing_owner_is_rejected_but_same_owner_passes() {
     same.metadata.labels.insert("k".into(), "v".into());
     assert!(api.update(same, who("a")).is_ok());
 }
+
+#[test]
+fn update_adopting_an_unowned_object_is_rejected() {
+    let mut api = Api::new();
+    let created = api.create(pod("p1", "img"), who("a")).unwrap();
+    assert_eq!(created.metadata.owner, None);
+    let mut adopted = created.clone();
+    adopted.metadata.owner = owned_pod("p1", "web", 1).metadata.owner;
+    let err = api.update(adopted, who("a")).unwrap_err();
+    assert!(matches!(&err, Error::Invalid(v)
+        if v.iter().any(|e| e.path == "metadata.owner" && e.reason == Reason::Immutable)));
+}
+
+#[test]
+fn invalid_owner_name_is_rejected_on_create() {
+    for bad in ["Bad_Name", ""] {
+        let mut api = Api::new();
+        let err = api.create(owned_pod("p1", bad, 1), who("a")).unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(v) if v.iter().any(|e| e.path == "metadata.owner.name")),
+            "{bad:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn stale_update_that_changes_owner_is_a_conflict_not_invalid() {
+    let mut api = Api::new();
+    let created = api.create(owned_pod("p1", "web", 7), who("a")).unwrap();
+    let mut fresh = created.clone();
+    fresh.metadata.labels.insert("k".into(), "v".into());
+    let updated = api.update(fresh, who("a")).unwrap();
+
+    let mut stale = created.clone(); // old resourceVersion
+    stale.metadata.owner.as_mut().unwrap().incarnation = 99;
+    assert_eq!(
+        api.update(stale, who("a")),
+        Err(Error::Conflict {
+            actual: updated.metadata.resource_version
+        })
+    );
+}
