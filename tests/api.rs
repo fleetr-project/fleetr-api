@@ -901,3 +901,231 @@ fn stale_update_that_changes_owner_is_a_conflict_not_invalid() {
         })
     );
 }
+
+mod ownership {
+    //! Field ownership: spec writes keep status, status writes keep spec (fleetr-api#43).
+    use super::*;
+    use fleetr_api::types::{Deployment, DeploymentSpec, PodPhase, PodTemplate};
+
+    fn running(mut p: Pod) -> Pod {
+        p.status.phase = PodPhase::Running;
+        p.status.ready = true;
+        p
+    }
+
+    fn immutable_at(e: Error, path: &str) -> bool {
+        matches!(e, Error::Invalid(v)
+            if v.iter().any(|x| x.path == path && x.reason == Reason::Immutable))
+    }
+
+    fn deployment(name: &str) -> Deployment {
+        let labels = BTreeMap::from([("app".to_string(), name.to_string())]);
+        Deployment {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                replicas: 1,
+                selector: labels.clone(),
+                template: PodTemplate {
+                    labels,
+                    spec: pod("t", "img").spec,
+                },
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_discards_a_forged_status() {
+        let mut api = Api::new();
+        let p = api.create(running(pod("p", "a")), who("mallory")).unwrap();
+        assert_eq!(p.status, Default::default());
+        assert_eq!(
+            api.get::<Pod>("p", None).unwrap().status,
+            Default::default()
+        );
+
+        let mut n = node("n");
+        n.status.ready = true;
+        assert!(!api.create(n, who("mallory")).unwrap().status.ready);
+
+        let mut d = deployment("d");
+        d.status.ready_replicas = 9;
+        assert_eq!(
+            api.create(d, who("mallory")).unwrap().status,
+            Default::default()
+        );
+    }
+
+    #[test]
+    fn spec_update_cannot_forge_status_and_keeps_the_stored_one() {
+        let mut api = Api::new();
+        let created = api.create(pod("p", "a"), who("alice")).unwrap();
+        // Forging ready=true through a spec write does not stick.
+        let mut forged = running(created.clone());
+        forged.spec.containers[0].image = "b".into();
+        let after = api.update(forged, who("mallory")).unwrap();
+        assert_eq!(after.spec.containers[0].image, "b");
+        assert_eq!(after.status, Default::default());
+        assert_eq!(
+            api.get::<Pod>("p", None).unwrap().status,
+            Default::default()
+        );
+
+        // The agent's status survives a later spec write that carries the stale status.
+        let mut s = after.clone();
+        s.status = running(pod("p", "x")).status;
+        let s = api.update_status(s, who("agent")).unwrap();
+        assert!(s.status.ready);
+        let mut spec = s.clone();
+        spec.status = Default::default();
+        spec.spec.containers[0].image = "c".into();
+        let after = api.update(spec, who("alice")).unwrap();
+        assert!(after.status.ready, "stored status is carried over");
+        assert_eq!(after.status.phase, PodPhase::Running);
+        assert_eq!(api.get::<Pod>("p", None).unwrap(), after);
+    }
+
+    #[test]
+    fn status_update_cannot_change_spec_or_metadata() {
+        let mut api = Api::new();
+        let mut p0 = pod("p", "a");
+        p0.metadata.labels.insert("app".into(), "web".into());
+        let created = api.create(p0, who("alice")).unwrap();
+        let mut sneaky = running(created.clone());
+        sneaky.spec.containers[0].image = "evil".into();
+        sneaky.spec.node_name = Some("n1".into());
+        sneaky.metadata.labels.clear();
+        sneaky.metadata.owner = owned_pod("x", "web", 1).metadata.owner;
+        let out = api.update_status(sneaky, who("agent")).unwrap();
+        assert_eq!(
+            out.metadata.resource_version,
+            created.metadata.resource_version + 1
+        );
+        assert!(out.status.ready);
+        let stored: Pod = api.get("p", None).unwrap();
+        assert_eq!(stored, out);
+        assert_eq!(stored.spec, created.spec);
+        assert_eq!(stored.metadata.labels, created.metadata.labels);
+        assert_eq!(stored.metadata.owner, None);
+    }
+
+    #[test]
+    fn status_update_is_a_cas_on_the_stored_version() {
+        let mut api = Api::new();
+        let created = api.create(pod("p", "a"), who("alice")).unwrap();
+        let mut bump = created.clone();
+        bump.spec.containers[0].image = "b".into();
+        let bumped = api.update(bump, who("alice")).unwrap();
+        // A status write based on the old version loses, and writes nothing.
+        let before = api.current_revision();
+        assert_eq!(
+            api.update_status(running(created), who("agent")),
+            Err(Error::Conflict {
+                actual: bumped.metadata.resource_version
+            })
+        );
+        assert_eq!(api.current_revision(), before);
+        // Missing object: NotFound.
+        let mut ghost = running(pod("ghost", "x"));
+        ghost.metadata.resource_version = 4;
+        assert_eq!(api.update_status(ghost, who("agent")), Err(Error::NotFound));
+    }
+
+    #[test]
+    fn status_path_rejects_spec_only_kinds() {
+        let mut api = Api::new();
+        let l = api
+            .create(
+                Lease {
+                    metadata: ObjectMeta {
+                        name: "l".into(),
+                        ..Default::default()
+                    },
+                    spec: LeaseSpec { renew_time_ms: 1 },
+                },
+                who("a"),
+            )
+            .unwrap();
+        let before = api.current_revision();
+        assert!(matches!(
+            api.update_status(l, who("a")),
+            Err(Error::Rejected(m)) if m.contains("no status")
+        ));
+        assert_eq!(api.current_revision(), before);
+    }
+
+    #[test]
+    fn node_name_changes_only_through_bind() {
+        let mut api = Api::new();
+        let n = api.create(node("n1"), who("admin")).unwrap();
+        let p = api.create(pod("p", "a"), who("alice")).unwrap();
+        // Setting it by PUT is refused, for both write kinds.
+        let mut set = p.clone();
+        set.spec.node_name = Some("n1".into());
+        assert!(immutable_at(
+            api.update(set.clone(), who("mallory")).unwrap_err(),
+            "spec.nodeName"
+        ));
+        // A status write cannot set it either: the stored spec wins.
+        let out = api.update_status(set, who("mallory")).unwrap();
+        assert_eq!(out.spec.node_name, None);
+        // Bind sets it; afterwards neither changing nor clearing it is possible.
+        let bound = api
+            .bind(
+                "p",
+                out.metadata.resource_version,
+                "n1",
+                n.metadata.resource_version,
+                who("sched"),
+            )
+            .unwrap();
+        assert_eq!(bound.spec.node_name.as_deref(), Some("n1"));
+        let mut moved = bound.clone();
+        moved.spec.node_name = Some("n2".into());
+        assert!(immutable_at(
+            api.update(moved, who("mallory")).unwrap_err(),
+            "spec.nodeName"
+        ));
+        let mut cleared = bound.clone();
+        cleared.spec.node_name = None;
+        assert!(immutable_at(
+            api.update(cleared, who("mallory")).unwrap_err(),
+            "spec.nodeName"
+        ));
+        // An unrelated spec edit with the same nodeName still works.
+        let mut edit = bound.clone();
+        edit.spec.containers[0].image = "b".into();
+        let edited = api.update(edit, who("alice")).unwrap();
+        assert_eq!(edited.spec.node_name.as_deref(), Some("n1"));
+    }
+
+    #[test]
+    fn deployment_selector_is_immutable_but_replicas_and_status_round_trip() {
+        let mut api = Api::new();
+        let d = api.create(deployment("web"), who("alice")).unwrap();
+        let mut sel = d.clone();
+        sel.spec.selector.insert("tier".into(), "x".into());
+        sel.spec.template.labels.insert("tier".into(), "x".into());
+        assert!(immutable_at(
+            api.update(sel, who("mallory")).unwrap_err(),
+            "spec.selector"
+        ));
+        // Scaling is a normal spec edit and keeps the controller's status.
+        let mut st = d.clone();
+        st.status.replicas = 1;
+        st.status.ready_replicas = 1;
+        let st = api.update_status(st, who("ctrl")).unwrap();
+        let mut scale = st.clone();
+        scale.spec.replicas = 3;
+        scale.status = Default::default();
+        let scaled = api.update(scale, who("alice")).unwrap();
+        assert_eq!(scaled.spec.replicas, 3);
+        assert_eq!(
+            (scaled.status.replicas, scaled.status.ready_replicas),
+            (1, 1)
+        );
+    }
+}

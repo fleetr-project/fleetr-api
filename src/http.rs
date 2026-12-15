@@ -37,7 +37,7 @@
 //! [`Server::deliver`] and sends the envelopes that arrive on the outbox channel, so this
 //! module still opens no peer sockets.
 
-use crate::api::{Api, Audit, Error, Event, Reader, Resource, Watch};
+use crate::api::{merge_update, Api, Audit, Error, Event, Reader, Resource, UpdateKind, Watch};
 use crate::cluster::{Envelope, Host, Out, ReqId, Write};
 use crate::types::{to_canonical_json, Deployment, Kind, Lease, Node, Pod, Volume, VolumeClaim};
 use bytes::Bytes;
@@ -340,6 +340,20 @@ async fn object_call<T: Resource>(
     }
 }
 
+/// `PUT /v1/{Kind}/{name}/status`: replaces the status of `name`, keeping its spec.
+async fn status_call<T: Resource>(
+    server: &Server,
+    c: Call<'_>,
+) -> Result<(StatusCode, serde_json::Value), ClientError> {
+    let name = c.name.expect("the status route has a name");
+    let obj: T = parse_obj(c.body)?;
+    if obj.meta().name != name {
+        return Err(bad("metadata.name differs from the path"));
+    }
+    let obj = server.update_status(obj, c.audit).await?;
+    Ok((StatusCode::OK, js(&obj)))
+}
+
 /// `json` (canonical, any version) parsed back as `T` with `resourceVersion` = `rev`.
 fn at_rev<T: Resource>(json: &str, rev: Revision) -> Result<T, ClientError> {
     let mut obj: T = crate::types::from_json(json).map_err(|e| bad(e.to_string()))?;
@@ -552,7 +566,8 @@ impl Server {
         Ok(obj.meta().resource_version)
     }
 
-    async fn create<T: Resource>(&self, obj: T, audit: Audit) -> Result<T, ClientError> {
+    async fn create<T: Resource>(&self, mut obj: T, audit: Audit) -> Result<T, ClientError> {
+        obj.reset_status();
         if !self.is_replicated() {
             return self
                 .with_api(|a| {
@@ -573,23 +588,45 @@ impl Server {
     }
 
     async fn update<T: Resource>(&self, obj: T, audit: Audit) -> Result<T, ClientError> {
+        self.update_as(UpdateKind::Spec, obj, audit).await
+    }
+
+    async fn update_status<T: Resource>(&self, obj: T, audit: Audit) -> Result<T, ClientError> {
+        self.update_as(UpdateKind::Status, obj, audit).await
+    }
+
+    async fn update_as<T: Resource>(
+        &self,
+        how: UpdateKind,
+        obj: T,
+        audit: Audit,
+    ) -> Result<T, ClientError> {
         if !self.is_replicated() {
             return self
                 .with_api(|a| {
                     a.set_time(now_ms());
-                    a.update(obj, audit)
+                    match how {
+                        UpdateKind::Spec => a.update(obj, audit),
+                        UpdateKind::Status => a.update_status(obj, audit),
+                    }
                 })
                 .map_err(ClientError::Api);
         }
-        if obj.meta().resource_version == 0 {
+        // Read the stored object at a linearizable point and merge here, at the origin. The
+        // write below is a CAS at the version that was read, so the carried-over fields
+        // are those of exactly the version the write replaces; any write in between
+        // makes it a Conflict.
+        let expected = obj.meta().resource_version;
+        let at = self.read_point().await?;
+        let stored = (self.read(|r| r.get::<T>(&obj.meta().name, at))).map_err(ClientError::Api)?;
+        if expected == 0 || stored.meta().resource_version != expected {
             // 0 would mean "must not exist" to the store; an update needs an existing object.
-            return Err(match self.version_of::<T>(&obj.meta().name).await {
-                Ok(actual) => ClientError::Api(Error::Conflict { actual }),
-                Err(e) => e,
-            });
+            let actual = stored.meta().resource_version;
+            return Err(ClientError::Api(Error::Conflict { actual }));
         }
-        let json = to_canonical_json(&obj);
-        let write = Write::put(obj, audit, now_ms()).map_err(ClientError::Api)?;
+        let merged = merge_update(how, &stored, obj).map_err(ClientError::Api)?;
+        let json = to_canonical_json(&merged);
+        let write = Write::put(merged, audit, now_ms()).map_err(ClientError::Api)?;
         let rev = self.replicated_write(write).await.map_err(|e| match e {
             ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
             e => e,
@@ -710,6 +747,20 @@ impl Server {
                 let f: AuditFilter =
                     serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
                 Ok(json_resp(StatusCode::OK, &self.audit(&f)))
+            }
+            (&Method::PUT, ["v1", kind, name, "status"]) => {
+                let call = Call {
+                    method: &Method::PUT,
+                    name: Some(name),
+                    query: &query,
+                    body: &body,
+                    audit: Audit {
+                        actor: actor.to_string(),
+                        reason,
+                    },
+                };
+                let (status, v) = by_kind!(parse_kind(kind)?, status_call(&self, call))?;
+                Ok(json_resp(status, &v))
             }
             (method, ["v1", kind, rest @ ..]) if rest.len() <= 1 => {
                 let call = Call {
@@ -1044,6 +1095,18 @@ impl Client {
         self.call(Method::POST, &path, reason, body).await
     }
 
+    /// Replaces `obj`'s status, keeping the stored spec (`PUT /v1/{Kind}/{name}/status`).
+    pub async fn update_status<T: Resource>(
+        &self,
+        obj: &T,
+        reason: Option<&str>,
+    ) -> Result<T, ClientError> {
+        let path = format!("/v1/{}/{}/status", kind_name(T::KIND), obj.meta().name);
+        let body = serde_json::to_vec(obj).map_err(|e| bad(e.to_string()))?;
+        self.call(Method::PUT, &path, reason, body).await
+    }
+
+    /// Replaces `obj`'s spec, keeping the stored status (`PUT /v1/{Kind}/{name}`).
     pub async fn update<T: Resource>(
         &self,
         obj: &T,
