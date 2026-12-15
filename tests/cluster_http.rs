@@ -275,3 +275,79 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
     let who: Vec<_> = audit.iter().map(|e| (e.actor.as_str(), e.delete)).collect();
     assert_eq!(who, [("alice", false), ("bob", false), ("bob", true)]);
 }
+
+/// Field ownership over HTTP (fleetr-api#43): forged status does not stick on create or
+/// spec update, the status route keeps the spec, and `nodeName` is immutable.
+async fn field_ownership_scenario(alice: &Client, agent: &Client) {
+    use fleetr_api::types::{Lease, LeaseSpec, PodPhase, Reason};
+    let mut forged = pod("p", "a");
+    forged.status.ready = true;
+    let v1 = alice.create(&forged, None).await.unwrap();
+    assert!(!v1.status.ready, "status forged on create is discarded");
+    assert!(
+        !agent
+            .get::<Pod>("p", At::Latest)
+            .await
+            .unwrap()
+            .status
+            .ready
+    );
+
+    // The agent writes status; the spec it sends along is ignored.
+    let mut st = v1.clone();
+    st.status.ready = true;
+    st.status.phase = PodPhase::Running;
+    st.spec.containers[0].image = "evil".into();
+    let v2 = agent.update_status(&st, Some("probe")).await.unwrap();
+    assert!(v2.status.ready);
+    assert_eq!(v2.spec.containers[0].image, "a");
+    assert_eq!(agent.get::<Pod>("p", At::Latest).await.unwrap(), v2);
+
+    // A user spec write that claims not-ready (or ready) cannot move the stored status.
+    let mut spec = v2.clone();
+    spec.status = Default::default();
+    spec.spec.containers[0].image = "b".into();
+    let v3 = alice.update(&spec, None).await.unwrap();
+    assert_eq!(v3.spec.containers[0].image, "b");
+    assert!(v3.status.ready && v3.status.phase == PodPhase::Running);
+    assert_eq!(alice.get::<Pod>("p", At::Latest).await.unwrap(), v3);
+
+    // nodeName changes only through bind.
+    let mut bind = v3.clone();
+    bind.spec.node_name = Some("n1".into());
+    match alice.update(&bind, None).await.unwrap_err() {
+        ClientError::Api(Error::Invalid(v)) => {
+            assert!(v
+                .iter()
+                .any(|e| e.path == "spec.nodeName" && e.reason == Reason::Immutable))
+        }
+        e => panic!("unexpected {e:?}"),
+    }
+    // A stale status write loses the compare-and-swap.
+    assert_eq!(
+        agent.update_status(&v2, None).await.unwrap_err(),
+        ClientError::Api(Error::Conflict {
+            actual: v3.metadata.resource_version
+        })
+    );
+    // Spec-only kinds have no status route.
+    let lease = Lease {
+        metadata: ObjectMeta {
+            name: "l".into(),
+            ..Default::default()
+        },
+        spec: LeaseSpec { renew_time_ms: 1 },
+    };
+    let lease = alice.create(&lease, None).await.unwrap();
+    assert!(matches!(
+        agent.update_status(&lease, None).await.unwrap_err(),
+        ClientError::Api(Error::Rejected(_))
+    ));
+}
+
+#[tokio::test]
+async fn field_ownership_holds_when_writes_forward_through_raft() {
+    let c = start().await;
+    // Both clients talk to followers or leader alike; the merge reads a linearizable point.
+    field_ownership_scenario(&c.client("alice", 1), &c.client("agent", 2)).await;
+}

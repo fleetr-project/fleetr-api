@@ -12,6 +12,33 @@
 //! is a cursor: it replays history after its start revision, then follows new writes on
 //! each [`Api::poll`]. A cursor that falls behind the compacted revision gets
 //! [`Error::TooOld`] and must re-list.
+//!
+//! # Field ownership
+//!
+//! Every object has a client-owned part (`spec`, labels, `dependsOn`, `owner`), a
+//! controller- or agent-owned part (`status`) and server-owned fields. A plain write
+//! cannot cross those lines:
+//!
+//! | Kind | spec (client) | status (agent/controller) | server-owned |
+//! |------|---------------|---------------------------|--------------|
+//! | Node | `spec` | `status.ready` | `resourceVersion` |
+//! | Pod | `spec`, except `nodeName` | `status.{phase,ready}` | `resourceVersion`, `spec.nodeName` (only through [`Api::bind`]) |
+//! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion` |
+//! | Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion` |
+//!
+//! * **Create** discards any submitted `status` (it is reset to its default). It does not
+//!   fail, so a manifest that round-trips a status from `get` still applies.
+//! * **Update** ([`Api::update`], `PUT /v1/{Kind}/{name}`) stores the submitted spec and
+//!   metadata and carries over the stored `status`; a submitted status is ignored.
+//!   `metadata.owner`, a Pod's `spec.nodeName` and a Deployment's `spec.selector` must equal
+//!   the stored values, else the write fails with [`Error::Invalid`] (`Reason::Immutable`).
+//! * **Status update** ([`Api::update_status`], `PUT /v1/{Kind}/{name}/status`) stores the
+//!   submitted `status` onto the stored object and keeps its spec and metadata; the
+//!   submitted spec is ignored. Spec-only kinds fail with [`Error::Rejected`].
+//! * Both update paths keep the CAS rule: `resourceVersion` must be the stored version, and
+//!   the carried-over fields are those of exactly that version.
+//!
+//! Who may call the status path is not decided here (see the authorization Issue).
 
 use crate::types::{
     from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, Reason,
@@ -23,17 +50,41 @@ use fleetr_store::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// A stored resource type.
-pub trait Resource: Serialize + DeserializeOwned {
+pub trait Resource: Serialize + DeserializeOwned + Clone {
     const KIND: Kind;
+    /// Whether the kind has a `status` separate from its spec (see the module docs).
+    const HAS_STATUS: bool;
     fn meta(&self) -> &ObjectMeta;
     fn meta_mut(&mut self) -> &mut ObjectMeta;
     fn check(&self) -> Result<(), Vec<ValidationError>>;
+    /// Reset `status` to its default; no-op for spec-only kinds.
+    fn reset_status(&mut self);
+    /// Replace `status` with `other`'s; no-op for spec-only kinds.
+    fn take_status_from(&mut self, other: &Self);
+    /// Fields other than `metadata.owner` that an update may not change from `stored`.
+    fn immutable_changes(&self, stored: &Self) -> Vec<ValidationError>;
+}
+
+fn immutable(path: &str) -> ValidationError {
+    ValidationError {
+        path: path.to_string(),
+        reason: Reason::Immutable,
+    }
 }
 
 macro_rules! resource {
-    ($t:ty, $k:expr) => {
+    (@status $s:ident, reset, true) => {
+        $s.status = Default::default()
+    };
+    (@status $s:ident, reset, false) => {};
+    (@status $s:ident, take $o:ident, true) => {
+        $s.status = $o.status.clone()
+    };
+    (@status $s:ident, take $o:ident, false) => {};
+    ($t:ty, $k:expr, $has_status:tt, |$new:ident, $old:ident| $imm:expr) => {
         impl Resource for $t {
             const KIND: Kind = $k;
+            const HAS_STATUS: bool = $has_status;
             fn meta(&self) -> &ObjectMeta {
                 &self.metadata
             }
@@ -43,15 +94,74 @@ macro_rules! resource {
             fn check(&self) -> Result<(), Vec<ValidationError>> {
                 self.validate()
             }
+            fn reset_status(&mut self) {
+                resource!(@status self, reset, $has_status);
+            }
+            fn take_status_from(&mut self, _other: &Self) {
+                resource!(@status self, take _other, $has_status);
+            }
+            fn immutable_changes(&self, stored: &Self) -> Vec<ValidationError> {
+                let ($new, $old) = (self, stored);
+                $imm
+            }
         }
     };
 }
-resource!(Node, Kind::Node);
-resource!(Pod, Kind::Pod);
-resource!(Deployment, Kind::Deployment);
-resource!(Lease, Kind::Lease);
-resource!(Volume, Kind::Volume);
-resource!(VolumeClaim, Kind::VolumeClaim);
+resource!(Node, Kind::Node, true, |_n, _o| Vec::new());
+resource!(Pod, Kind::Pod, true, |n, o| {
+    if n.spec.node_name != o.spec.node_name {
+        vec![immutable("spec.nodeName")]
+    } else {
+        Vec::new()
+    }
+});
+resource!(Deployment, Kind::Deployment, true, |n, o| {
+    if n.spec.selector != o.spec.selector {
+        vec![immutable("spec.selector")]
+    } else {
+        Vec::new()
+    }
+});
+resource!(Lease, Kind::Lease, false, |_n, _o| Vec::new());
+resource!(Volume, Kind::Volume, false, |_n, _o| Vec::new());
+resource!(VolumeClaim, Kind::VolumeClaim, false, |_n, _o| Vec::new());
+
+/// Which part of an object an update writes (see the module docs on field ownership).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateKind {
+    Spec,
+    Status,
+}
+
+/// The object an update of kind `how` stores, given the `stored` object at the version the
+/// caller's `resourceVersion` names and the submitted `new`.
+pub(crate) fn merge_update<T: Resource>(
+    how: UpdateKind,
+    stored: &T,
+    mut new: T,
+) -> Result<T, Error> {
+    match how {
+        UpdateKind::Spec => {
+            let mut errs = new.immutable_changes(stored);
+            if new.meta().owner != stored.meta().owner {
+                errs.push(immutable("metadata.owner"));
+            }
+            if !errs.is_empty() {
+                return Err(Error::Invalid(errs));
+            }
+            new.take_status_from(stored);
+            Ok(new)
+        }
+        UpdateKind::Status => {
+            if !T::HAS_STATUS {
+                return Err(Error::Rejected(format!("{:?} has no status", T::KIND)));
+            }
+            let mut out = stored.clone();
+            out.take_status_from(&new);
+            Ok(out)
+        }
+    }
+}
 
 /// Who made a write and why. Stored with the write's event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,32 +328,49 @@ impl Api {
         self.store.audit(&[], q)
     }
 
-    /// Create a new object; fails with `AlreadyExists` if the name is taken.
-    pub fn create<T: Resource>(&mut self, obj: T, audit: Audit) -> Result<T, Error> {
+    /// Create a new object; fails with `AlreadyExists` if the name is taken. A submitted
+    /// `status` is discarded (reset to its default).
+    pub fn create<T: Resource>(&mut self, mut obj: T, audit: Audit) -> Result<T, Error> {
+        obj.reset_status();
         self.write(obj, 0, audit).map_err(|e| match e {
             Error::Conflict { .. } => Error::AlreadyExists,
             e => e,
         })
     }
 
-    /// Replace an object; `obj.metadata.resourceVersion` must equal the stored version.
+    /// Replace an object's spec; `obj.metadata.resourceVersion` must equal the stored
+    /// version. The stored status is kept and immutable fields must not change (module docs).
     pub fn update<T: Resource>(&mut self, obj: T, audit: Audit) -> Result<T, Error> {
+        self.update_as(UpdateKind::Spec, obj, audit)
+    }
+
+    /// Replace an object's status, keeping its stored spec and metadata. Same CAS rule as
+    /// [`Api::update`]; spec-only kinds fail with [`Error::Rejected`].
+    pub fn update_status<T: Resource>(&mut self, obj: T, audit: Audit) -> Result<T, Error> {
+        self.update_as(UpdateKind::Status, obj, audit)
+    }
+
+    fn update_as<T: Resource>(
+        &mut self,
+        how: UpdateKind,
+        mut obj: T,
+        audit: Audit,
+    ) -> Result<T, Error> {
         let expected = obj.meta().resource_version;
         if expected == 0 {
             // 0 would mean "must not exist" to the store; an update needs an existing object.
             let actual = self.mod_rev(T::KIND, &obj.meta().name)?;
             return Err(Error::Conflict { actual });
         }
-        // shortcut: owner immutability is enforced only here; the replicated write path
-        // (cluster.rs) does not read the stored object. Revisit with fleetr-api#43.
+        // shortcut: the replicated path merges at the origin (http.rs) and the leader does
+        // not re-check ownership, so a misbehaving member could still forge a status.
+        // Revisit with the authorization Issue (identity-based rules).
         let stored = self.store.get(&key(T::KIND, &obj.meta().name), None)?;
         if let Some(kv) = stored {
-            let old: T = decode(&kv.value, kv.mod_rev)?;
-            if kv.mod_rev == expected && old.meta().owner != obj.meta().owner {
-                return Err(Error::Invalid(vec![ValidationError {
-                    path: "metadata.owner".to_string(),
-                    reason: Reason::Immutable,
-                }]));
+            // A stale `expected` is left to the store's CAS, which reports the conflict.
+            if kv.mod_rev == expected {
+                let old: T = decode(&kv.value, kv.mod_rev)?;
+                obj = merge_update(how, &old, obj)?;
             }
         }
         self.write(obj, expected, audit).map_err(|e| match e {
