@@ -45,7 +45,8 @@ use crate::types::{
     ValidationError, Volume, VolumeClaim,
 };
 use fleetr_store::{
-    AuditOp, AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store, TxnOp,
+    AuditOp, AuditQuery, AuditRecord, AuditSegment, AuditedStore, Command, Error as StoreError,
+    MemAudit, Revision, Store, TxnOp,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -230,6 +231,9 @@ pub enum Error {
     /// name/key mismatch, nonzero stored version). Distinct from a CAS conflict: retrying
     /// the same bytes can never succeed.
     Rejected(String),
+    /// Archiving audit records to the host's segment failed; the write or compaction was
+    /// not applied. Only a file-backed segment can fail this way.
+    Io(String),
 }
 
 impl From<StoreError> for Error {
@@ -250,11 +254,33 @@ pub struct Watch {
     pub last: Revision,
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct Api {
-    store: Store,
+/// The local (non-replicated) API over an [`AuditedStore`]: audit records of compacted
+/// revisions are archived to the segment `A` ([`MemAudit`] by default; a host may pass a
+/// `fleetr_store::FileAudit` to keep them across restarts), so [`Api::audit`] answers the
+/// same before and after compaction, as the replicated path does.
+pub struct Api<A: AuditSegment = MemAudit> {
+    store: AuditedStore<A>,
     /// Wall-clock ms stamped on the next writes (see [`Api::set_time`]).
     now_ms: u64,
+}
+
+impl<A: AuditSegment> std::fmt::Debug for Api<A> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api")
+            .field("current_revision", &self.current_revision())
+            .field("compacted_revision", &self.compacted_revision())
+            .field(
+                "archived_audit_records",
+                &self.store.segment().records().len(),
+            )
+            .finish()
+    }
+}
+
+impl Default for Api<MemAudit> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub(crate) fn key(kind: Kind, name: &str) -> Vec<u8> {
@@ -297,20 +323,50 @@ fn decode<T: Resource>(value: &[u8], rev: Revision) -> Result<T, Error> {
     Ok(obj)
 }
 
-impl Api {
+impl Api<MemAudit> {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_audit_segment(MemAudit::default())
     }
 
     /// An Api over an existing store, for example a replica's store that applies
-    /// committed commands directly. Watches and audit read the store's history.
+    /// committed commands directly. Watches and audit read the store's history; audit
+    /// records of revisions compacted before this Api took over are not in its (empty)
+    /// segment, so pass them with [`Api::from_parts`] if the host kept them.
     pub fn from_store(store: Store) -> Self {
-        Self { store, now_ms: 0 }
+        Self::from_parts(store, MemAudit::default())
+    }
+}
+
+impl<A: AuditSegment> Api<A> {
+    /// An empty Api archiving audit records of compacted revisions to `segment`.
+    pub fn with_audit_segment(segment: A) -> Self {
+        Self {
+            store: AuditedStore::new(segment),
+            now_ms: 0,
+        }
+    }
+
+    /// Reassemble after a restart from a persisted store and its audit segment.
+    pub fn from_parts(store: Store, segment: A) -> Self {
+        Self {
+            store: AuditedStore::from_parts(store, segment),
+            now_ms: 0,
+        }
+    }
+
+    /// Hand back the store and segment, e.g. to persist or reopen them.
+    pub fn into_parts(self) -> (Store, A) {
+        self.store.into_parts()
+    }
+
+    /// The audit segment holding records of compacted revisions.
+    pub fn segment(&self) -> &A {
+        self.store.segment()
     }
 
     /// The underlying store.
     pub fn store(&self) -> &Store {
-        &self.store
+        self.store.store()
     }
 
     pub fn current_revision(&self) -> Revision {
@@ -327,11 +383,10 @@ impl Api {
         self.now_ms = now_ms;
     }
 
-    /// Audit records of the writes matching `q`, in revision order.
-    // shortcut: no audit segment is passed to the store, so records of compacted revisions
-    // are not returned; revisit when the host owns an `AuditSegment` (fleetr-store audit).
+    /// Audit records of the writes matching `q`, in revision order, including records of
+    /// compacted revisions archived to the segment.
     pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
-        self.store.audit(&[], q)
+        self.store.audit(q)
     }
 
     /// Create a new object; fails with `AlreadyExists` if the name is taken. A submitted
@@ -371,7 +426,7 @@ impl Api {
         // shortcut: the replicated path merges at the origin (http.rs) and the leader does
         // not re-check ownership, so a misbehaving member could still forge a status.
         // Revisit with the authorization Issue (identity-based rules).
-        let stored = self.store.get(&key(T::KIND, &obj.meta().name), None)?;
+        let stored = self.store().get(&key(T::KIND, &obj.meta().name), None)?;
         if let Some(kv) = stored {
             // A stale `expected` is left to the store's CAS, which reports the conflict.
             if kv.mod_rev == expected {
@@ -442,7 +497,7 @@ impl Api {
     }
 
     pub fn reader(&self) -> Reader<'_> {
-        Reader::new(&self.store)
+        Reader::with_archived(self.store(), self.store.segment().records())
     }
 
     /// The revision that was current at wall-clock time `at_ms` (0 before the first write).
@@ -472,14 +527,18 @@ impl Api {
 
     /// Drop history before `rev`: reads and watches from older revisions get `TooOld`.
     pub fn compact(&mut self, rev: Revision) -> Result<(), Error> {
-        self.store.apply(Command::Compact { rev })?;
+        // Through the AuditedStore, so records of the revisions this drops are archived
+        // to the segment first; an IO error there leaves the store untouched.
+        self.store
+            .apply(Command::Compact { rev })
+            .map_err(|e| Error::Io(e.to_string()))??;
         Ok(())
     }
 
     /// Current version of an object; `NotFound` if absent.
     fn mod_rev(&self, kind: Kind, name: &str) -> Result<Revision, Error> {
         Ok(self
-            .store
+            .store()
             .get(&key(kind, name), None)?
             .ok_or(Error::NotFound)?
             .mod_rev)
@@ -510,14 +569,17 @@ impl Api {
 
     /// Apply a write stamped with the host time and the audit metadata.
     fn apply_write(&mut self, cmd: Command, audit: &Audit) -> Result<Revision, Error> {
-        Ok(self.store.apply(Command::Audited {
-            actor: audit.actor.clone(),
-            reason: audit.reason.clone(),
-            cmd: Box::new(Command::Stamped {
-                at_ms: self.now_ms,
-                cmd: Box::new(cmd),
-            }),
-        })?)
+        Ok(self
+            .store
+            .apply(Command::Audited {
+                actor: audit.actor.clone(),
+                reason: audit.reason.clone(),
+                cmd: Box::new(Command::Stamped {
+                    at_ms: self.now_ms,
+                    cmd: Box::new(cmd),
+                }),
+            })
+            .map_err(|e| Error::Io(e.to_string()))??)
     }
 }
 
@@ -526,11 +588,25 @@ impl Api {
 #[derive(Clone, Copy)]
 pub struct Reader<'a> {
     store: &'a Store,
+    /// Audit records of compacted revisions, in revision order (empty when the host
+    /// keeps none, as on a replicated member read through [`Reader::new`]).
+    archived: &'a [AuditRecord],
 }
 
 impl<'a> Reader<'a> {
     pub fn new(store: &'a Store) -> Self {
-        Reader { store }
+        Self::with_archived(store, &[])
+    }
+
+    /// A Reader that also answers audit queries and watch polls from `archived`, the
+    /// records of compacted revisions held by the host's audit segment.
+    pub fn with_archived(store: &'a Store, archived: &'a [AuditRecord]) -> Self {
+        Reader { store, archived }
+    }
+
+    /// Audit records matching `q` in revision order, archived records included.
+    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
+        self.store.audit(self.archived, q)
     }
 
     /// The two Txn ops of a bind of Pod `pod_name` to Node `node_name` and the bound Pod
@@ -630,7 +706,7 @@ impl<'a> Reader<'a> {
             ..AuditQuery::default()
         };
         let mut out = Vec::new();
-        for rec in self.store.audit(&[], &query) {
+        for rec in self.store.audit(self.archived, &query) {
             // Keys not written through this layer (no `Kind/name` shape) are not resources.
             let Some((kind, name)) = split_key(&rec.key) else {
                 continue;
