@@ -160,6 +160,21 @@ pub struct PodStatus {
     pub phase: PodPhase,
     #[serde(default)]
     pub ready: bool,
+    /// Per-container runtime status, one entry per container name. Always serialized
+    /// (no `skip_serializing_if`) so the generated KCL schema keeps the field optional
+    /// (see fleetr-project/fleetr-api#24).
+    #[serde(default)]
+    pub container_statuses: Vec<ContainerStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerStatus {
+    /// Matches a `spec.containers[].name`.
+    pub name: String,
+    /// How many times the agent restarted this container.
+    #[serde(default)]
+    pub restart_count: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +661,19 @@ impl Pod {
         let mut e = Errors(Vec::new());
         validate_meta(&mut e, Kind::Pod, &self.metadata);
         validate_pod_spec(&mut e, "spec", &self.spec);
+        e.cap_len(
+            "status.containerStatuses",
+            self.status.container_statuses.len(),
+            MAX_CONTAINERS,
+        );
+        let mut seen = BTreeSet::new();
+        for (i, c) in self.status.container_statuses.iter().enumerate() {
+            let p = format!("status.containerStatuses[{i}].name");
+            e.name(p.clone(), &c.name);
+            if !seen.insert(&c.name) {
+                e.push(p, Reason::Duplicate(c.name.clone()));
+            }
+        }
         e.finish()
     }
 }
@@ -1052,6 +1080,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pod_status_without_container_statuses_loads_with_empty_default() {
+        let old = r#"{"metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i"}]},"status":{"phase":"Running","ready":true}}"#;
+        let p: Pod = from_json(old).unwrap();
+        assert!(p.status.container_statuses.is_empty());
+        let none: Pod = from_json(
+            r#"{"metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i"}]}}"#,
+        )
+        .unwrap();
+        assert!(none.status.container_statuses.is_empty());
+    }
+
+    #[test]
+    fn pod_status_restart_count_round_trips_and_is_always_serialized() {
+        let mut p = pod_with_claims(&[]);
+        p.status.container_statuses = vec![ContainerStatus {
+            name: "main".into(),
+            restart_count: 7,
+        }];
+        let json = to_canonical_json(&p);
+        assert!(json.contains(r#""restartCount":7"#), "{json}");
+        assert_eq!(from_json::<Pod>(&json).unwrap(), p);
+        // Empty list is still written, so the KCL schema probe sees the field.
+        let empty = to_canonical_json(&pod_with_claims(&[]));
+        assert!(empty.contains(r#""containerStatuses":[]"#), "{empty}");
+    }
+
+    #[test]
+    fn pod_status_container_names_must_be_unique_and_valid() {
+        let st = |n: &str| ContainerStatus {
+            name: n.into(),
+            restart_count: 1,
+        };
+        let mut p = pod_with_claims(&[]);
+        p.status.container_statuses = vec![st("main"), st("side")];
+        assert_eq!(p.validate(), Ok(()));
+        p.status.container_statuses = vec![st("main"), st("main")];
+        assert_eq!(
+            reasons(p.validate()),
+            vec![(
+                "status.containerStatuses[1].name".into(),
+                Reason::Duplicate("main".into())
+            )]
+        );
+        p.status.container_statuses = vec![st("Bad_Name")];
+        assert_eq!(
+            reasons(p.validate()),
+            vec![(
+                "status.containerStatuses[0].name".into(),
+                Reason::InvalidName("Bad_Name".into())
+            )]
+        );
+    }
+
     fn pod_with_claims(names: &[&str]) -> Pod {
         Pod {
             metadata: meta("p"),
@@ -1092,6 +1174,10 @@ mod tests {
             status: PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                container_statuses: vec![ContainerStatus {
+                    name: "a".into(),
+                    restart_count: 3,
+                }],
             },
         };
         let node = Node {
@@ -1235,6 +1321,10 @@ mod tests {
             status: PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                container_statuses: vec![ContainerStatus {
+                    name: "a".into(),
+                    restart_count: 3,
+                }],
             },
         };
         pod.metadata.depends_on = vec![dep(Kind::Node, "n")];
@@ -1246,6 +1336,7 @@ mod tests {
                 "/metadata/dependsOn/0",
                 "/spec",
                 "/status",
+                "/status/containerStatuses/0",
                 "/spec/containers/0",
                 "/spec/containers/0/resources",
                 "/spec/containers/0/readiness/http",
