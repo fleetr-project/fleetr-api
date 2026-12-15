@@ -653,3 +653,43 @@ fn malformed_forwarded_writes_are_rejected_before_proposal() {
         Err(Error::Invalid(_))
     ));
 }
+
+/// A write forwarded into a partition is abandoned at its deadline with a typed error and
+/// is not retried after the partition heals, so it never applies late.
+#[test]
+fn expired_write_never_applies_after_quorum_recovers() {
+    let mut net = Cluster::new(11, 0);
+    assert!(net.run_until(500, |n| n.leader().is_some()), "no leader");
+    let leader = net.leader().unwrap();
+    let follower = (1..=N).find(|&id| id != leader).unwrap();
+    net.run_until(100, |_| false);
+    let key = b"Lease/late".to_vec();
+    let before = net.up(leader).unwrap().store().current_revision();
+
+    // The follower is cut off, then submits: its forward is lost, and without expiry it
+    // would be re-sent after the heal and applied.
+    net.cut(follower);
+    let req = net.submit(follower, write("late", 0, "x"));
+    assert!(
+        net.run_until(5_000, |n| n.write_answer(req).is_some()),
+        "the write was never answered"
+    );
+    assert_eq!(net.write_answer(req), Some(Err(Error::Expired)));
+
+    // Quorum recovers; give a stale retry every chance to arrive.
+    net.heal();
+    net.run_until(1_000, |_| false);
+    for id in 1..=N {
+        let store = net.up(id).unwrap().store();
+        assert!(
+            store.get(&key, None).unwrap().is_none(),
+            "node {id} applied an expired write"
+        );
+        assert_eq!(store.current_revision(), before, "node {id} moved");
+    }
+    // The origin answered once and the cluster still takes new writes.
+    assert_eq!(net.all_writes().len(), 1);
+    let ok = net.submit(follower, write("fresh", 0, "y"));
+    assert!(net.run_until(2_000, |n| n.write_answer(ok).is_some()));
+    assert!(net.write_answer(ok).unwrap().is_ok());
+}

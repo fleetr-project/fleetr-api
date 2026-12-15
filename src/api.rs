@@ -218,6 +218,10 @@ pub enum Error {
     /// A write was retried and the history that would show whether the first copy applied
     /// was MVCC-compacted away. It may or may not have applied: re-read the object.
     OutcomeUnknown,
+    /// The cluster did not confirm the write in time, or too many writes were already
+    /// waiting. Like [`Error::OutcomeUnknown`] it does not say the write failed: a copy
+    /// already sent to the leader may still commit. Re-read the object before retrying.
+    Expired,
     /// A stored value failed to parse (a bug, never expected).
     Corrupt(String),
     /// The leader refused a forwarded write as malformed (bad key, unparsable value,

@@ -297,7 +297,7 @@ fn status_of(e: &ClientError) -> StatusCode {
             Error::MissingActor => StatusCode::UNAUTHORIZED,
             Error::TooOld { .. } => StatusCode::GONE,
             Error::FutureRevision { .. } => StatusCode::BAD_REQUEST,
-            Error::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
+            Error::OutcomeUnknown | Error::Expired => StatusCode::SERVICE_UNAVAILABLE,
             Error::Corrupt(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Rejected(_) => StatusCode::BAD_REQUEST,
         },
