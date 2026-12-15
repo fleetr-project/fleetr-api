@@ -220,7 +220,9 @@ pub enum Error {
     OutcomeUnknown,
     /// The cluster did not confirm the write in time, or too many writes were already
     /// waiting. Like [`Error::OutcomeUnknown`] it does not say the write failed: a copy
-    /// already sent to the leader may still commit. Re-read the object before retrying.
+    /// already sent to the leader may still commit. Re-read the object before retrying. (A
+    /// submit refused because too many writes were pending also returns this, although
+    /// that write definitely did not apply.)
     Expired,
     /// A stored value failed to parse (a bug, never expected).
     Corrupt(String),
