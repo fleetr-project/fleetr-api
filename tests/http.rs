@@ -105,8 +105,8 @@ impl Cluster {
 #[tokio::test]
 async fn crud_with_cert_subject_as_audit_actor() {
     let c = start().await;
-    let alice = c.client("alice");
-    let bob = c.client("bob");
+    let alice = c.client("admin");
+    let bob = c.client("node-7");
 
     let v1 = alice
         .create(&pod("web", "a"), Some("deploy"))
@@ -171,14 +171,14 @@ async fn crud_with_cert_subject_as_audit_actor() {
     assert_eq!(
         who,
         vec![
-            (1, "alice", Some("deploy"), false),
-            (2, "bob", Some("bump"), false),
-            (4, "alice", Some("gone"), true),
+            (1, "admin", Some("deploy"), false),
+            (2, "node-7", Some("bump"), false),
+            (4, "admin", Some("gone"), true),
         ]
     );
     let by_bob = alice
         .audit(&AuditFilter {
-            actor: Some("bob".into()),
+            actor: Some("node-7".into()),
             ..Default::default()
         })
         .await
@@ -189,7 +189,7 @@ async fn crud_with_cert_subject_as_audit_actor() {
 #[tokio::test]
 async fn get_at_time() {
     let c = start().await;
-    let alice = c.client("alice");
+    let alice = c.client("admin");
     let before = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -238,7 +238,7 @@ async fn missing_or_foreign_client_cert_is_rejected() {
     ));
 
     // Neither wrote anything.
-    let (pods, _) = c.client("alice").list::<Pod>(At::Latest).await.unwrap();
+    let (pods, _) = c.client("admin").list::<Pod>(At::Latest).await.unwrap();
     assert!(pods.is_empty());
 }
 
@@ -253,14 +253,14 @@ async fn next(w: &mut WatchStream) -> Event {
 #[tokio::test]
 async fn watch_streams_and_reconnects_from_a_revision() {
     let c = start().await;
-    let alice = c.client("alice");
+    let alice = c.client("admin");
 
     alice.create(&pod("a", "x"), None).await.unwrap();
     let mut w = alice.watch(Some(Kind::Pod), 0).await.unwrap();
     // History before the watch started is replayed.
     let e = next(&mut w).await;
     assert_eq!((e.rev, e.name.as_str()), (1, "a"));
-    assert_eq!(e.audit.actor, "alice");
+    assert_eq!(e.audit.actor, "admin");
 
     // Live writes are pushed; other kinds are filtered out.
     alice.create(&node("n1"), None).await.unwrap();
@@ -292,7 +292,7 @@ async fn watch_streams_and_reconnects_from_a_revision() {
 #[tokio::test]
 async fn reads_and_watch_across_compaction() {
     let c = start().await;
-    let alice = c.client("alice");
+    let alice = c.client("admin");
 
     let v1 = alice.create(&pod("web", "a"), None).await.unwrap();
     // `from` is the last revision seen, so the stream starts after rev 1.
@@ -330,7 +330,7 @@ async fn reads_and_watch_across_compaction() {
 #[tokio::test]
 async fn lease_routes_work_over_mtls() {
     let c = start().await;
-    let agent = c.client("agent-n1");
+    let agent = c.client("admin");
     let l = Lease {
         metadata: ObjectMeta {
             name: "n1".into(),
@@ -352,7 +352,7 @@ async fn lease_routes_work_over_mtls() {
         .await
         .unwrap();
     assert_eq!(audit.len(), 2);
-    assert!(audit.iter().all(|a| a.actor == "agent-n1"));
+    assert!(audit.iter().all(|a| a.actor == "admin"));
     let mut w = agent.watch(Some(Kind::Lease), 0).await.unwrap();
     assert_eq!(next(&mut w).await.kind, Kind::Lease);
 }
@@ -385,7 +385,7 @@ async fn silent_tcp_server_times_out_during_handshake() {
             held.push(s);
         }
     });
-    let cfg = client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap();
+    let cfg = client_config(c.ca.cert(), &c.leaf("admin")).unwrap();
     let client = Client::new(addr, "api-1", Arc::new(cfg))
         .unwrap()
         .with_timeout(SHORT);
@@ -413,7 +413,7 @@ async fn server_that_never_answers_after_tls_times_out() {
             }
         }
     });
-    let cfg = client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap();
+    let cfg = client_config(c.ca.cert(), &c.leaf("admin")).unwrap();
     let client = Client::new(addr, "api-1", Arc::new(cfg))
         .unwrap()
         .with_timeout(SHORT);
@@ -427,7 +427,7 @@ async fn request_timeout_does_not_kill_an_idle_watch() {
     let agent = Client::new(
         c.addr,
         "api-1",
-        Arc::new(client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap()),
+        Arc::new(client_config(c.ca.cert(), &c.leaf("admin")).unwrap()),
     )
     .unwrap()
     .with_timeout(SHORT);
@@ -459,7 +459,7 @@ async fn stalled_response_body_times_out() {
             }
         }
     });
-    let cfg = client_config(c.ca.cert(), &c.leaf("agent-n1")).unwrap();
+    let cfg = client_config(c.ca.cert(), &c.leaf("admin")).unwrap();
     let client = Client::new(addr, "api-1", Arc::new(cfg))
         .unwrap()
         .with_timeout(SHORT);
@@ -469,7 +469,7 @@ async fn stalled_response_body_times_out() {
 #[tokio::test]
 async fn healthz_reports_liveness_and_revision() {
     let c = start().await;
-    let alice = c.client("alice");
+    let alice = c.client("admin");
     let h0 = alice.health().await.unwrap();
     assert_eq!((h0.status.as_str(), h0.revision), ("ok", 0));
     alice.create(&node("n1"), None).await.unwrap();
@@ -533,7 +533,7 @@ async fn plan_returns_the_plan_and_snapshot_revision_without_writing() {
     let c = start().await;
     let stub = Arc::new(Stub::default());
     c.server.set_planner(stub.clone());
-    let alice = c.client("alice");
+    let alice = c.client("admin");
     alice.create(&node("n1"), None).await.unwrap();
     alice.create(&pod("p1", "img"), None).await.unwrap();
     alice.create(&deployment("web", 3), None).await.unwrap();
@@ -585,7 +585,7 @@ async fn plan_rejects_an_invalid_proposed_object_of_every_kind() {
     let c = start().await;
     let stub = Arc::new(Stub::default());
     c.server.set_planner(stub.clone());
-    let alice = c.client("alice");
+    let alice = c.client("admin");
     let bad_requests = [
         PlanRequest {
             pods: vec![pod("", "img")],
@@ -620,7 +620,7 @@ async fn plan_rejects_an_invalid_proposed_object_of_every_kind() {
 #[tokio::test]
 async fn plan_without_a_planner_is_unavailable() {
     let c = start().await;
-    let alice = c.client("alice");
+    let alice = c.client("admin");
     assert!(matches!(
         alice.plan(&PlanRequest::default()).await,
         Err(ClientError::Unavailable(_))
@@ -693,7 +693,7 @@ async fn field_ownership_scenario(alice: &Client, agent: &Client) {
     };
     let lease = alice.create(&lease, None).await.unwrap();
     assert!(matches!(
-        agent.update_status(&lease, None).await.unwrap_err(),
+        alice.update_status(&lease, None).await.unwrap_err(),
         ClientError::Api(Error::Rejected(_))
     ));
 }
@@ -701,5 +701,139 @@ async fn field_ownership_scenario(alice: &Client, agent: &Client) {
 #[tokio::test]
 async fn field_ownership_over_mtls() {
     let c = start().await;
-    field_ownership_scenario(&c.client("alice"), &c.client("agent")).await;
+    field_ownership_scenario(&c.client("admin"), &c.client("agent")).await;
+}
+
+// ---- authorization (fleetr-api#44) ----
+
+fn forbidden<T: std::fmt::Debug>(r: Result<T, ClientError>) {
+    assert!(matches!(r, Err(ClientError::Forbidden(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn agent_may_renew_and_report_but_not_administer() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let agent = c.client("agent-a");
+    admin.create(&pod("web", "img"), None).await.unwrap();
+    admin.create(&deployment("d", 1), None).await.unwrap();
+
+    // What the agent needs: register and renew its own Node and Lease, read, report Pod status.
+    let n = agent
+        .create(&node("agent-a"), Some("register"))
+        .await
+        .unwrap();
+    agent.update(&n, Some("lease")).await.unwrap();
+    let l = Lease {
+        metadata: ObjectMeta {
+            name: "agent-a".into(),
+            ..Default::default()
+        },
+        spec: LeaseSpec { renew_time_ms: 1 },
+    };
+    let mut l = agent.create(&l, None).await.unwrap();
+    l.spec.renew_time_ms = 2;
+    agent.update(&l, None).await.unwrap();
+    let (pods, _) = agent.list::<Pod>(At::Latest).await.unwrap();
+    let mut p = pods[0].clone();
+    p.status.ready = true;
+    assert!(
+        agent
+            .update_status(&p, Some("probe"))
+            .await
+            .unwrap()
+            .status
+            .ready
+    );
+    agent.get::<Node>("agent-a", At::Latest).await.unwrap();
+    agent.get::<Deployment>("d", At::Latest).await.unwrap();
+    agent.list::<Lease>(At::Latest).await.unwrap();
+    let before = admin.audit(&AuditFilter::default()).await.unwrap().len();
+
+    // What it must not do.
+    forbidden(agent.create(&deployment("evil", 9), None).await);
+    forbidden(agent.create(&pod("evil", "img"), None).await);
+    let d: Deployment = agent.get("d", At::Latest).await.unwrap();
+    forbidden(agent.update(&d, None).await);
+    forbidden(agent.update_status(&d, None).await);
+    forbidden(agent.update(&pods[0], None).await);
+    forbidden(agent.delete::<Deployment>("d", None, None).await);
+    forbidden(agent.delete::<Pod>("web", None, None).await);
+    forbidden(agent.audit(&AuditFilter::default()).await);
+    forbidden(agent.get::<Pod>("web", At::Revision(1)).await);
+    forbidden(agent.get::<Pod>("web", At::TimeMs(u64::MAX / 2)).await);
+    forbidden(agent.list::<Pod>(At::Revision(1)).await);
+    forbidden(agent.watch(None, 0).await.map(|_| ()));
+    forbidden(agent.plan(&PlanRequest::default()).await);
+    // Another node's Node and Lease are not its own.
+    forbidden(agent.create(&node("agent-b"), None).await);
+    let other = Lease {
+        metadata: ObjectMeta {
+            name: "agent-b".into(),
+            ..Default::default()
+        },
+        spec: LeaseSpec { renew_time_ms: 1 },
+    };
+    forbidden(agent.create(&other, None).await);
+    let b = admin.create(&node("agent-b"), None).await.unwrap();
+    forbidden(agent.update(&b, None).await);
+    forbidden(agent.update_status(&b, None).await);
+
+    // Denied requests wrote nothing and left no audit entry; admin is unaffected.
+    assert_eq!(
+        admin.audit(&AuditFilter::default()).await.unwrap().len(),
+        before + 1, // the admin's own create of agent-b
+    );
+    admin.get::<Pod>("web", At::Revision(1)).await.unwrap();
+    admin
+        .delete::<Deployment>("d", None, Some("cleanup"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn node_identity_runs_controllers_but_not_audit_or_time_travel() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let node1 = c.client("node-1");
+    admin.create(&deployment("d", 1), None).await.unwrap();
+    admin.create(&node("n1"), None).await.unwrap();
+
+    // What the control loop does: list, create/bind/delete Pods, rewrite a Node.
+    node1.list::<Deployment>(At::Latest).await.unwrap();
+    let (nodes, _) = node1.list::<Node>(At::Latest).await.unwrap();
+    node1.update(&nodes[0], Some("controller")).await.unwrap();
+    let p = node1
+        .create(&pod("p", "img"), Some("controller"))
+        .await
+        .unwrap();
+    node1.update(&p, Some("controller")).await.unwrap();
+    node1
+        .delete::<Pod>("p", None, Some("controller"))
+        .await
+        .unwrap();
+
+    forbidden(node1.create(&deployment("x", 1), None).await);
+    forbidden(node1.create(&node("x"), None).await);
+    forbidden(node1.delete::<Node>("n1", None, None).await);
+    forbidden(node1.audit(&AuditFilter::default()).await);
+    forbidden(node1.get::<Pod>("p", At::Revision(1)).await);
+    forbidden(node1.watch(None, 0).await.map(|_| ()));
+    forbidden(node1.plan(&PlanRequest::default()).await);
+}
+
+#[tokio::test]
+async fn unknown_identity_gets_agent_rights_and_empty_identity_none() {
+    let c = start().await;
+    // "node-" without digits and "node-1x" are not members: they get the Agent role.
+    for who in ["node-", "node-1x", "mallory"] {
+        let cl = c.client(who);
+        forbidden(cl.create(&deployment("d", 1), None).await);
+        forbidden(cl.audit(&AuditFilter::default()).await);
+        cl.list::<Pod>(At::Latest).await.unwrap();
+    }
+    // A certificate whose subject has no common name has no access at all, not even reads.
+    let cl = c.client("");
+    forbidden(cl.list::<Pod>(At::Latest).await);
+    forbidden(cl.health().await.map(|_| ()));
 }

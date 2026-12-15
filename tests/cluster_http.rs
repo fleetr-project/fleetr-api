@@ -109,7 +109,7 @@ async fn https_write_on_follower_is_visible_on_leader() {
     let c = start().await;
     // Watch on the third member before anything is written.
     let mut stream = c
-        .client("watcher", 3)
+        .client("admin", 3)
         .watch(Some(Kind::Pod), 0)
         .await
         .unwrap();
@@ -119,7 +119,7 @@ async fn https_write_on_follower_is_visible_on_leader() {
     for (i, id) in IDS.into_iter().enumerate() {
         let name = format!("web-{i}");
         let created = c
-            .client("alice", id)
+            .client("admin", id)
             .create(&pod(&name, "img"), Some("deploy"))
             .await
             .unwrap();
@@ -132,7 +132,7 @@ async fn https_write_on_follower_is_visible_on_leader() {
 
     // Every member, leader included, serves every pod at the version the writer was told.
     for id in IDS {
-        let reader = c.client("bob", id);
+        let reader = c.client("node-7", id);
         let (pods, _) = reader.list::<Pod>(At::Latest).await.unwrap();
         let names: Vec<_> = pods.iter().map(|p| p.metadata.name.as_str()).collect();
         assert_eq!(names, ["web-0", "web-1", "web-2"], "member {id}");
@@ -149,7 +149,7 @@ async fn https_write_on_follower_is_visible_on_leader() {
             .unwrap();
         assert_eq!(ev.name, format!("web-{i}"));
         assert_eq!(ev.event_type, EventType::Put);
-        assert_eq!(ev.audit.actor, "alice");
+        assert_eq!(ev.audit.actor, "admin");
         assert_eq!(ev.audit.reason.as_deref(), Some("deploy"));
     }
 }
@@ -157,8 +157,8 @@ async fn https_write_on_follower_is_visible_on_leader() {
 #[tokio::test]
 async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
     let c = start().await;
-    let a = c.client("alice", 1);
-    let b = c.client("bob", 2);
+    let a = c.client("admin", 1);
+    let b = c.client("node-7", 2);
 
     let v1 = a.create(&pod("p", "v1"), None).await.unwrap();
     assert_eq!(
@@ -251,7 +251,7 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
     assert!(rev > v2.metadata.resource_version);
     for id in IDS {
         assert_eq!(
-            c.client("carol", id)
+            c.client("admin", id)
                 .get::<Pod>("p", At::Latest)
                 .await
                 .unwrap_err(),
@@ -265,7 +265,7 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
 
     // Audit on any member names who did what.
     let audit = c
-        .client("carol", 3)
+        .client("admin", 3)
         .audit(&fleetr_api::http::AuditFilter {
             prefix: "Pod/p".into(),
             ..Default::default()
@@ -273,7 +273,7 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
         .await
         .unwrap();
     let who: Vec<_> = audit.iter().map(|e| (e.actor.as_str(), e.delete)).collect();
-    assert_eq!(who, [("alice", false), ("bob", false), ("bob", true)]);
+    assert_eq!(who, [("admin", false), ("node-7", false), ("node-7", true)]);
 }
 
 /// Field ownership over HTTP (fleetr-api#43): forged status does not stick on create or
@@ -340,7 +340,7 @@ async fn field_ownership_scenario(alice: &Client, agent: &Client) {
     };
     let lease = alice.create(&lease, None).await.unwrap();
     assert!(matches!(
-        agent.update_status(&lease, None).await.unwrap_err(),
+        alice.update_status(&lease, None).await.unwrap_err(),
         ClientError::Api(Error::Rejected(_))
     ));
 }
@@ -349,5 +349,5 @@ async fn field_ownership_scenario(alice: &Client, agent: &Client) {
 async fn field_ownership_holds_when_writes_forward_through_raft() {
     let c = start().await;
     // Both clients talk to followers or leader alike; the merge reads a linearizable point.
-    field_ownership_scenario(&c.client("alice", 1), &c.client("agent", 2)).await;
+    field_ownership_scenario(&c.client("admin", 1), &c.client("agent", 2)).await;
 }
