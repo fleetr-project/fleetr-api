@@ -3,7 +3,7 @@
 use fleetr_api::api::{Api, Error, Event, EventType};
 use fleetr_api::http::{
     At, AuditFilter, Client, ClientError, Plan, PlanRequest, PlannedBind, PlannedPod, Planner,
-    Server, Snapshot, WatchStream,
+    ServeLimits, Server, Snapshot, WatchStream,
 };
 use fleetr_api::types::{
     Container, Deployment, DeploymentSpec, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec,
@@ -80,6 +80,10 @@ struct Cluster {
 
 // Handshakes check expiry against the real clock, so certs are issued at the real now.
 async fn start() -> Cluster {
+    start_with(ServeLimits::default()).await
+}
+
+async fn start_with(limits: ServeLimits) -> Cluster {
     let now = SystemTime::now();
     let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
     let leaf = ca.issue("api-1", now, HOUR).unwrap();
@@ -87,7 +91,7 @@ async fn start() -> Cluster {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = Server::new(Api::new());
-    tokio::spawn(server.clone().serve(listener, tls));
+    tokio::spawn(server.clone().serve_with(listener, tls, limits));
     Cluster { ca, addr, server }
 }
 
@@ -879,4 +883,88 @@ async fn unknown_identity_gets_agent_rights_and_empty_identity_none() {
     let cl = c.client("");
     forbidden(cl.list::<Pod>(At::Latest).await);
     forbidden(cl.health().await.map(|_| ()));
+}
+
+/// True when the server closed `sock` within `within`: a read yields EOF or a reset.
+async fn closed_within(sock: &mut tokio::net::TcpStream, within: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 16];
+    match tokio::time::timeout(within, sock.read(&mut buf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => true,
+        Ok(Ok(_)) => false,
+        Err(_) => false,
+    }
+}
+
+#[tokio::test]
+async fn connection_cap_drops_the_excess_and_frees_permits() {
+    let c = start_with(ServeLimits {
+        max_connections: 1,
+        handshake_timeout: Duration::from_secs(60),
+        ..ServeLimits::default()
+    })
+    .await;
+    // The first connection takes the only permit and stays silent.
+    let mut first = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The second is closed at once, long before any timeout could fire.
+    let mut second = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    assert!(closed_within(&mut second, Duration::from_secs(5)).await);
+    // The first is untouched.
+    assert!(!closed_within(&mut first, Duration::from_millis(300)).await);
+    // A real client cannot get in while the permit is held ...
+    let client = c.client("admin").with_timeout(Duration::from_secs(2));
+    assert!(client.get::<Pod>("x", At::Latest).await.is_err());
+    // ... and can once it is released.
+    drop(first);
+    let mut got = None;
+    for _ in 0..50 {
+        match client.create(&pod("web", "a"), None).await {
+            Ok(p) => {
+                got = Some(p);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(
+        got.is_some(),
+        "permit was not released after the connection closed"
+    );
+}
+
+#[tokio::test]
+async fn silent_peer_is_disconnected_after_the_handshake_timeout() {
+    let c = start_with(ServeLimits {
+        handshake_timeout: Duration::from_millis(200),
+        ..ServeLimits::default()
+    })
+    .await;
+    let mut silent = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    // Not closed before the timeout ...
+    assert!(!closed_within(&mut silent, Duration::from_millis(50)).await);
+    // ... closed soon after it.
+    assert!(closed_within(&mut silent, Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn idle_connection_after_handshake_is_closed_by_the_header_timeout() {
+    use tokio::io::AsyncReadExt;
+    let c = start_with(ServeLimits {
+        header_timeout: Duration::from_millis(300),
+        ..ServeLimits::default()
+    })
+    .await;
+    let cfg = client_config(c.ca.cert(), &c.leaf("admin")).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let tcp = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("api-1").unwrap();
+    let mut tls = connector.connect(name, tcp).await.unwrap();
+    // The handshake succeeded; sending no request leaves the connection to the header timeout.
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+        "idle connection was not closed: {read:?}"
+    );
 }
