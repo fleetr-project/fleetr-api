@@ -61,6 +61,8 @@
 //! shortcut: an Agent may still write the spec of its own Node (registration and the lease
 //! renewal rewrite use the spec routes today); drop that when the agent renews through
 //! `PUT .../status` or a Lease.
+//! shortcut: an Agent may write the status of any Pod, not only Pods bound to its own Node
+//! (`spec.node_name == identity`); tighten it with a read of the stored Pod when needed.
 //!
 //! Two modes. [`Server::new`] serves one local [`Api`]. [`Server::replicated`] serves a
 //! cluster [`Member`](crate::cluster::Member): writes go through `Member::submit` and the

@@ -823,6 +823,49 @@ async fn node_identity_runs_controllers_but_not_audit_or_time_travel() {
 }
 
 #[tokio::test]
+async fn node_identity_spec_and_status_cells() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let node1 = c.client("node-1");
+    let d = admin.create(&deployment("d", 1), None).await.unwrap();
+    let n = admin.create(&node("n1"), None).await.unwrap();
+    let p = admin.create(&pod("p", "img"), None).await.unwrap();
+    let l = Lease {
+        metadata: ObjectMeta {
+            name: "l".into(),
+            ..Default::default()
+        },
+        spec: LeaseSpec { renew_time_ms: 1 },
+    };
+    let l = admin.create(&l, None).await.unwrap();
+
+    // Spec updates: only Pod and Node. Deployment and Lease are denied and stay unchanged.
+    let mut d2 = d.clone();
+    d2.spec.replicas = 5;
+    forbidden(node1.update(&d2, None).await);
+    let mut l2 = l.clone();
+    l2.spec.renew_time_ms = 9;
+    forbidden(node1.update(&l2, None).await);
+    assert_eq!(admin.get::<Deployment>("d", At::Latest).await.unwrap(), d);
+    assert_eq!(admin.get::<Lease>("l", At::Latest).await.unwrap(), l);
+    node1.update(&p, None).await.unwrap();
+    node1.update(&n, None).await.unwrap();
+
+    // Status updates: Pod, Node and Deployment are allowed; a Lease is outside the set.
+    let p = admin.get::<Pod>("p", At::Latest).await.unwrap();
+    node1.update_status(&p, None).await.unwrap();
+    let n = admin.get::<Node>("n1", At::Latest).await.unwrap();
+    node1.update_status(&n, None).await.unwrap();
+    node1.update_status(&d, None).await.unwrap();
+    forbidden(node1.update_status(&l, None).await);
+    // Admin reaches the Lease route and is refused by the Api itself, not by authorization.
+    assert!(matches!(
+        admin.update_status(&l, None).await,
+        Err(ClientError::Api(Error::Rejected(_)))
+    ));
+}
+
+#[tokio::test]
 async fn unknown_identity_gets_agent_rights_and_empty_identity_none() {
     let c = start().await;
     // "node-" without digits and "node-1x" are not members: they get the Agent role.
