@@ -11,6 +11,17 @@
 //! may be proposed more than once, for example when the leader crashes after replicating
 //! it but before replying.
 //!
+//! Expiry. The origin does not retry forever. A write that has no result
+//! [`WRITE_EXPIRY_TICKS`] ticks after [`Member::submit`] is dropped from the pending set
+//! and completed with [`Error::Expired`]; at most [`MAX_PENDING_WRITES`] writes wait at
+//! once, and a submit beyond that completes at once with the same error. The guarantee is
+//! deliberately weak, like [`Error::OutcomeUnknown`]: `Expired` means "outcome unknown,
+//! re-read the object", not "definitely not applied". A copy that was already forwarded
+//! (or proposed by a leader) before the deadline can still commit afterwards. CAS bounds
+//! the damage: a client that re-reads and retries with the version it saw either finds
+//! its write applied or fails the CAS if the version moved. A write that was never sent
+//! (no leader the whole time) or that overflowed the cap cannot apply later.
+//!
 //! Exactly-once application. Every write is a store CAS on the version it replaces, so
 //! `(key, expected version)` is the write's idempotency key: once one copy applies, the
 //! key's version moves and every other copy fails its CAS. A copy that fails is checked
@@ -43,6 +54,18 @@ pub type ReqId = (u64, u64);
 
 /// Ticks the origin waits for a reply before re-sending a request to the current leader.
 pub const RETRY_TICKS: u64 = 10;
+
+/// Ticks after submit at which an unanswered write is abandoned with [`Error::Expired`].
+///
+/// Assumes the host ticks every 50 ms (the `fleetr server` default; hypothesis: verify by
+/// reading `ServerConfig::tick` in the fleetr binary), so 600 ticks is about 30 s: longer
+/// than the HTTP layer's 10 s `CLUSTER_TIMEOUT` (so a client is never told "applied" for a
+/// write that already expired) and long enough to ride out a leader election.
+pub const WRITE_EXPIRY_TICKS: u64 = 600;
+
+/// Most writes an origin keeps pending; further submits fail at once with
+/// [`Error::Expired`] instead of queueing.
+pub const MAX_PENDING_WRITES: usize = 1024;
 
 /// A CAS write of one key, as submitted by a client.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,6 +402,8 @@ pub struct Out {
 
 struct PendingWrite {
     write: Write,
+    /// Tick at which the write expires.
+    deadline: u64,
     /// Tick of the last send; `None` = send at the next chance.
     sent: Option<u64>,
 }
@@ -449,8 +474,18 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     pub fn submit(&mut self, mut write: Write) -> io::Result<(ReqId, Out)> {
         write.floor = self.store().current_revision();
         let req = self.new_req();
-        self.writes.insert(req, PendingWrite { write, sent: None });
         let mut out = Out::default();
+        if self.writes.len() >= MAX_PENDING_WRITES {
+            out.writes.push((req, Err(Error::Expired)));
+            return Ok((req, out));
+        }
+        let deadline = self.tick + WRITE_EXPIRY_TICKS;
+        let pending = PendingWrite {
+            write,
+            deadline,
+            sent: None,
+        };
+        self.writes.insert(req, pending);
         self.route(&mut out)?;
         Ok((req, out))
     }
@@ -475,8 +510,27 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         let mut out = Out::default();
         let ready = self.replica.step(Input::Tick)?;
         self.absorb(ready, &mut out);
+        self.expire_writes(&mut out);
         self.route(&mut out)?;
         Ok(out)
+    }
+
+    /// Abandon writes past their deadline. Any later reply for them is ignored.
+    ///
+    /// Pending reads are not expired: they carry no side effect and have no error channel
+    /// in [`Out::reads`]; a client that gave up leaves one small entry until the leader
+    /// answers it. shortcut: bound and expire reads too if abandoned reads ever show up
+    /// as a leak (they cost memory only, never a stale answer).
+    fn expire_writes(&mut self, out: &mut Out) {
+        let now = self.tick;
+        let expired: Vec<ReqId> = (self.writes.iter())
+            .filter(|(_, p)| now >= p.deadline)
+            .map(|(&req, _)| req)
+            .collect();
+        for req in expired {
+            self.writes.remove(&req);
+            out.writes.push((req, Err(Error::Expired)));
+        }
     }
 
     pub fn receive(&mut self, env: Envelope) -> io::Result<Out> {
@@ -852,6 +906,7 @@ mod tests {
             (1, 99),
             PendingWrite {
                 write: w(0, "x"),
+                deadline: u64::MAX,
                 sent: None,
             },
         );
@@ -865,6 +920,7 @@ mod tests {
             (1, 100),
             PendingWrite {
                 write: late.clone(),
+                deadline: u64::MAX,
                 sent: None,
             },
         );
@@ -873,6 +929,66 @@ mod tests {
             out.writes,
             vec![((1, 100), Err(Error::Conflict { actual: 2 }))]
         );
+    }
+
+    /// A member of a 3-voter cluster whose peers never answer: it never has a leader.
+    fn isolated() -> Member<MemWal> {
+        let cfg = Config {
+            id: 1,
+            voters: vec![1, 2, 3],
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            seed: 1,
+        };
+        Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 0)
+    }
+
+    #[test]
+    fn unanswered_write_expires_exactly_at_the_deadline() {
+        let mut m = isolated();
+        let (req, out) = m.submit(w(0, "x")).unwrap();
+        assert!(out.writes.is_empty());
+        for _ in 1..WRITE_EXPIRY_TICKS {
+            let out = m.tick().unwrap();
+            assert!(out.writes.is_empty(), "expired early at tick {}", m.tick);
+        }
+        assert_eq!(m.writes.len(), 1);
+        let out = m.tick().unwrap();
+        assert_eq!(out.writes, vec![(req, Err(Error::Expired))]);
+        assert!(m.writes.is_empty(), "the expired write must leave the map");
+        // Reported once only.
+        assert!(m.tick().unwrap().writes.is_empty());
+    }
+
+    #[test]
+    fn a_late_reply_for_an_expired_write_is_ignored() {
+        let mut m = isolated();
+        let (req, _) = m.submit(w(0, "x")).unwrap();
+        for _ in 0..WRITE_EXPIRY_TICKS {
+            m.tick().unwrap();
+        }
+        let mut out = Out::default();
+        m.written(req, Ok(5), &mut out);
+        assert!(out.writes.is_empty(), "a write must complete only once");
+    }
+
+    #[test]
+    fn pending_writes_are_capped_and_overflow_fails_at_once() {
+        let mut m = isolated();
+        for _ in 0..MAX_PENDING_WRITES {
+            let (_, out) = m.submit(w(0, "x")).unwrap();
+            assert!(out.writes.is_empty());
+        }
+        let (req, out) = m.submit(w(0, "x")).unwrap();
+        assert_eq!(out.writes, vec![(req, Err(Error::Expired))]);
+        assert_eq!(m.writes.len(), MAX_PENDING_WRITES, "overflow is not queued");
+        // Expiry frees the slots again.
+        for _ in 0..WRITE_EXPIRY_TICKS {
+            m.tick().unwrap();
+        }
+        assert!(m.writes.is_empty());
+        let (_, out) = m.submit(w(0, "x")).unwrap();
+        assert!(out.writes.is_empty(), "room again after expiry");
     }
 
     #[test]
@@ -908,6 +1024,7 @@ mod tests {
             (1, 7),
             PendingWrite {
                 write: w(0, "x"),
+                deadline: u64::MAX,
                 sent: None,
             },
         );
