@@ -14,8 +14,8 @@
 //! [`Error::TooOld`] and must re-list.
 
 use crate::types::{
-    from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, ValidationError,
-    Volume, VolumeClaim,
+    from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, Reason,
+    ValidationError, Volume, VolumeClaim,
 };
 use fleetr_store::{
     AuditOp, AuditQuery, AuditRecord, Command, Error as StoreError, Revision, Store, TxnOp,
@@ -233,6 +233,18 @@ impl Api {
             // 0 would mean "must not exist" to the store; an update needs an existing object.
             let actual = self.mod_rev(T::KIND, &obj.meta().name)?;
             return Err(Error::Conflict { actual });
+        }
+        // shortcut: owner immutability is enforced only here; the replicated write path
+        // (cluster.rs) does not read the stored object. Revisit with fleetr-api#43.
+        let stored = self.store.get(&key(T::KIND, &obj.meta().name), None)?;
+        if let Some(kv) = stored {
+            let old: T = decode(&kv.value, kv.mod_rev)?;
+            if kv.mod_rev == expected && old.meta().owner != obj.meta().owner {
+                return Err(Error::Invalid(vec![ValidationError {
+                    path: "metadata.owner".to_string(),
+                    reason: Reason::Immutable,
+                }]));
+            }
         }
         self.write(obj, expected, audit).map_err(|e| match e {
             Error::Conflict { actual: 0 } => Error::NotFound,

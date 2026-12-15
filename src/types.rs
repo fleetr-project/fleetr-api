@@ -52,6 +52,22 @@ pub struct ObjectMeta {
     pub resource_version: u64,
     #[serde(default)]
     pub depends_on: Vec<DependsOn>,
+    /// The object that owns this one (for example the Deployment of a Pod). Immutable
+    /// after create. Serialized as `null` when absent: no `skip_serializing_if`, so the
+    /// KCL schema probe still sees the field as omittable (fleetr-api#24 review).
+    #[serde(default)]
+    pub owner: Option<OwnerRef>,
+}
+
+/// Reference to an owning object, used by controllers for garbage collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnerRef {
+    pub kind: Kind,
+    pub name: String,
+    /// The owner's `resource_version` when the child was created. fleetr-api has no uid,
+    /// so this tells a child of a previous same-name incarnation from a current one.
+    pub incarnation: u64,
 }
 
 /// Compute and memory amounts.
@@ -301,6 +317,8 @@ pub enum Reason {
     /// Selector label missing from (or different in) the Pod template.
     SelectorMismatch(String),
     SelfDependency,
+    /// A field that cannot change after create was changed by an update.
+    Immutable,
     /// `dependsOn` cannot reference a Lease (it has no readiness), and a Lease cannot carry `dependsOn`.
     UnsupportedDependency,
     UnknownReference {
@@ -425,6 +443,9 @@ fn validate_meta(e: &mut Errors, kind: Kind, m: &ObjectMeta) {
     e.name("metadata.name", &m.name);
     validate_labels(e, "metadata.labels", &m.labels);
     e.cap_len("metadata.dependsOn", m.depends_on.len(), MAX_DEPENDS_ON);
+    if let Some(o) = &m.owner {
+        e.name("metadata.owner.name", &o.name);
+    }
     for (i, d) in m.depends_on.iter().enumerate() {
         let path = format!("metadata.dependsOn[{i}]");
         e.name(format!("{path}.name"), &d.name);
@@ -1115,7 +1136,7 @@ mod tests {
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"dependsOn":[]},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false}}"#
         );
     }
 
