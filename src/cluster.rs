@@ -30,6 +30,12 @@
 //! conflict. A proposal whose log index was taken over by another leader is resolved the
 //! same way, or left to the origin's retry.
 //!
+//! A bind ([`Write::bind`]) is the one two-key write: a store `Txn` that CAS-checks a Pod
+//! and a Node and rewrites both in one revision. Its idempotency key is the pair of
+//! `(key, expected version)`; the duplicate check requires both keys to have moved from
+//! their expected versions at the same revision with the write's values, so a lookalike
+//! single-key write of the Pod is not mistaken for it.
+//!
 //! shortcut: only CAS writes are idempotent; a blind write (Put without a precondition)
 //! would need a replicated dedupe table keyed by a client request id in fleetr-store. All
 //! API writes are CAS today, so none is needed yet.
@@ -39,11 +45,12 @@
 //! and returns the store revision it may read at. A deposed or partitioned leader cannot
 //! gather the quorum, so it cannot serve a stale linearizable read.
 
-use crate::api::{check_audit, check_write, key, Audit, Error, Resource};
+use crate::api::{check_audit, check_write, key, split_key, Audit, Error, Resource};
 use crate::types::to_canonical_json;
+use crate::types::Kind;
 use fleetr_raft::{Index, Input, Message, NodeId, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
-use fleetr_store::{AuditQuery, AuditSegment, Command, MemAudit, Revision, Store};
+use fleetr_store::{AuditQuery, AuditSegment, Command, MemAudit, Revision, Store, TxnOp};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -81,6 +88,19 @@ pub struct Write {
     /// A revision at which the write had not applied yet (set by [`Member::submit`]); the
     /// duplicate check only looks at later revisions.
     pub floor: Revision,
+    /// A second key written in the same revision (a bind rewrites its Node), or `None`.
+    /// With it the write is a two-key store `Txn`: both CAS checks hold or neither key
+    /// changes.
+    pub also: Option<Also>,
+}
+
+/// The second key of a two-key [`Write`] (see [`Write::bind`]); same meaning as the
+/// `key`/`expected`/`value` of the write itself, except the value is never a delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Also {
+    pub key: Vec<u8>,
+    pub expected: Revision,
+    pub value: Vec<u8>,
 }
 
 impl Write {
@@ -98,6 +118,31 @@ impl Write {
             audit,
             at_ms,
             floor: 0,
+            also: None,
+        })
+    }
+
+    /// Bind a Pod to a Node: the two ops of [`crate::api::Reader::bind_ops`] (Pod first)
+    /// as one atomic write, so the Pod's and the Node's versions both move in one
+    /// revision or the write fails without a trace.
+    pub(crate) fn bind(ops: [TxnOp; 2], audit: Audit, at_ms: u64) -> Result<Write, Error> {
+        check_audit(&audit)?;
+        let [pod, node] = ops;
+        let (Some(_), Some(node_value)) = (&pod.value, node.value) else {
+            return Err(Error::Rejected("a bind writes both objects".to_string()));
+        };
+        Ok(Write {
+            key: pod.key,
+            expected: pod.expected_mod_rev,
+            value: pod.value,
+            audit,
+            at_ms,
+            floor: 0,
+            also: Some(Also {
+                key: node.key,
+                expected: node.expected_mod_rev,
+                value: node_value,
+            }),
         })
     }
 
@@ -116,20 +161,38 @@ impl Write {
             audit,
             at_ms,
             floor: 0,
+            also: None,
         })
     }
 
     fn command(&self) -> Command {
+        let cmd = match &self.also {
+            None => Command::Cas {
+                key: self.key.clone(),
+                expected_mod_rev: self.expected,
+                value: self.value.clone(),
+            },
+            Some(a) => Command::Txn {
+                ops: vec![
+                    TxnOp {
+                        key: self.key.clone(),
+                        expected_mod_rev: self.expected,
+                        value: self.value.clone(),
+                    },
+                    TxnOp {
+                        key: a.key.clone(),
+                        expected_mod_rev: a.expected,
+                        value: Some(a.value.clone()),
+                    },
+                ],
+            },
+        };
         Command::Audited {
             actor: self.audit.actor.clone(),
             reason: self.audit.reason.clone(),
             cmd: Box::new(Command::Stamped {
                 at_ms: self.at_ms,
-                cmd: Box::new(Command::Cas {
-                    key: self.key.clone(),
-                    expected_mod_rev: self.expected,
-                    value: self.value.clone(),
-                }),
+                cmd: Box::new(cmd),
             }),
         }
     }
@@ -281,6 +344,15 @@ impl Write {
         put_opt(b, self.audit.reason.as_deref().map(str::as_bytes));
         put_u64(b, self.at_ms);
         put_u64(b, self.floor);
+        match &self.also {
+            None => b.push(0),
+            Some(a) => {
+                b.push(1);
+                put_bytes(b, &a.key);
+                put_u64(b, a.expected);
+                put_bytes(b, &a.value);
+            }
+        }
     }
 
     fn decode_from(r: &mut Reader) -> Result<Write, DecodeError> {
@@ -294,6 +366,15 @@ impl Write {
             },
             at_ms: r.u64()?,
             floor: r.u64()?,
+            also: match r.u8()? {
+                0 => None,
+                1 => Some(Also {
+                    key: r.bytes()?.to_vec(),
+                    expected: r.u64()?,
+                    value: r.bytes()?.to_vec(),
+                }),
+                t => return Err(DecodeError::BadTag(t)),
+            },
         })
     }
 }
@@ -611,9 +692,24 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         out: &mut Out,
     ) -> io::Result<()> {
         // Never let bytes the origin's `Write::put` would have refused into the log.
-        if let Err(e) =
-            check_audit(&write.audit).and_then(|()| check_write(&write.key, write.value.as_deref()))
-        {
+        let valid = check_audit(&write.audit)
+            .and_then(|()| check_write(&write.key, write.value.as_deref()))
+            .and_then(|()| match &write.also {
+                // A forwarded bind may only carry what `Write::bind` builds: a Pod and a
+                // Node, both with values the origin's `put` would have accepted.
+                Some(a) => {
+                    let pod_and_node = split_key(&write.key).is_some_and(|(k, _)| k == Kind::Pod)
+                        && split_key(&a.key).is_some_and(|(k, _)| k == Kind::Node);
+                    if !pod_and_node || write.value.is_none() {
+                        return Err(Error::Rejected(
+                            "a two-key write must bind a Pod to a Node".to_string(),
+                        ));
+                    }
+                    check_write(&a.key, Some(&a.value))
+                }
+                None => Ok(()),
+            });
+        if let Err(e) = valid {
             let body = Body::Written {
                 req,
                 result: Err(e),
@@ -759,21 +855,35 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             ..AuditQuery::default()
         };
         // `Err(())`: compacted away.
-        let value_at = |rev| {
-            (store.get(&w.key, Some(rev)).ok())
+        let value_at = |k: &[u8], rev| {
+            (store.get(k, Some(rev)).ok())
                 .map(|kv| kv.map(|kv| (kv.mod_rev, kv.value)))
                 .ok_or(())
+        };
+        // A key was at `expected` before revision `rev` and holds `value` at it.
+        let moved = |k: &[u8], expected, value: Option<&[u8]>, rev: Revision| match (
+            value_at(k, rev - 1),
+            value_at(k, rev),
+        ) {
+            (Ok(before), Ok(after)) => Ok(before.map_or(0, |(r, _)| r) == expected
+                && after.map(|(_, v)| v).as_deref() == value),
+            _ => Err(()),
         };
         let mut unknown = false;
         for r in (self.replica.audit(&q).into_iter())
             .filter(|r| r.key == w.key && r.actor == w.audit.actor && r.reason == w.audit.reason)
         {
-            let (Ok(before), Ok(after)) = (value_at(r.revision - 1), value_at(r.revision)) else {
-                unknown = true;
-                continue;
+            // A two-key write also has to have moved its second key in that revision;
+            // `Txn` guarantees both or neither, so this only rules out a lookalike.
+            let main = moved(&w.key, w.expected, w.value.as_deref(), r.revision);
+            let both = match (&main, &w.also) {
+                (Ok(true), Some(a)) => moved(&a.key, a.expected, Some(&a.value), r.revision),
+                _ => main,
             };
-            if before.map_or(0, |(rev, _)| rev) == w.expected && after.map(|(_, v)| v) == w.value {
-                return Applied::At(r.revision);
+            match both {
+                Ok(true) => return Applied::At(r.revision),
+                Ok(false) => {}
+                Err(()) => unknown = true,
             }
         }
         if unknown {
@@ -1100,6 +1210,15 @@ mod tests {
             audit: Audit::new("alice", Some("why")),
             at_ms: 1_700_000_000_123,
             floor: 9,
+            also: None,
+        };
+        let bind = Write {
+            also: Some(Also {
+                key: b"Node/n1".to_vec(),
+                expected: 3,
+                value: b"{\"n\":2}".to_vec(),
+            }),
+            ..write.clone()
         };
         let delete = Write {
             value: None,
@@ -1115,6 +1234,10 @@ mod tests {
             Body::Forward {
                 req: (1, 2),
                 write: delete,
+            },
+            Body::Forward {
+                req: (1, 3),
+                write: bind,
             },
             Body::Written {
                 req: (3, 4),

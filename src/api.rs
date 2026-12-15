@@ -433,42 +433,10 @@ impl Api {
         audit: Audit,
     ) -> Result<Pod, Error> {
         check_audit(&audit)?;
-        let pod_key = key(Kind::Pod, pod_name);
-        let node_key = key(Kind::Node, node_name);
-        let pod_kv = self.store.get(&pod_key, None)?.ok_or(Error::NotFound)?;
-        let node_kv = self.store.get(&node_key, None)?.ok_or(Error::NotFound)?;
-        let mut pod: Pod = decode(&pod_kv.value, pod_kv.mod_rev)?;
-        if pod_kv.mod_rev != expected_pod || pod.spec.node_name.is_some() {
-            return Err(Error::Conflict {
-                actual: pod_kv.mod_rev,
-            });
-        }
-        if node_kv.mod_rev != expected_node {
-            return Err(Error::Conflict {
-                actual: node_kv.mod_rev,
-            });
-        }
-        pod.spec.node_name = Some(node_name.to_string());
-        pod.check().map_err(Error::Invalid)?;
-        pod.metadata.resource_version = 0;
-        let rev = self.apply_write(
-            Command::Txn {
-                ops: vec![
-                    TxnOp {
-                        key: pod_key,
-                        expected_mod_rev: expected_pod,
-                        value: Some(to_canonical_json(&pod).into_bytes()),
-                    },
-                    TxnOp {
-                        key: node_key,
-                        expected_mod_rev: expected_node,
-                        // Same bytes: the write only moves the Node's version.
-                        value: Some(node_kv.value.clone()),
-                    },
-                ],
-            },
-            &audit,
-        )?;
+        let (mut pod, ops) =
+            self.reader()
+                .bind_ops(pod_name, expected_pod, node_name, expected_node, None)?;
+        let rev = self.apply_write(Command::Txn { ops: ops.to_vec() }, &audit)?;
         pod.metadata.resource_version = rev;
         Ok(pod)
     }
@@ -563,6 +531,52 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub fn new(store: &'a Store) -> Self {
         Reader { store }
+    }
+
+    /// The two Txn ops of a bind of Pod `pod_name` to Node `node_name` and the bound Pod
+    /// (its `resourceVersion` still 0), checked against the objects read at `at`. Shared by
+    /// the local [`Api::bind`] and the replicated origin, which then submits the same ops
+    /// as one CAS transaction, so the stored result is identical in both modes.
+    pub(crate) fn bind_ops(
+        &self,
+        pod_name: &str,
+        expected_pod: Revision,
+        node_name: &str,
+        expected_node: Revision,
+        at: Option<Revision>,
+    ) -> Result<(Pod, [TxnOp; 2]), Error> {
+        let pod_key = key(Kind::Pod, pod_name);
+        let node_key = key(Kind::Node, node_name);
+        let pod_kv = self.store.get(&pod_key, at)?.ok_or(Error::NotFound)?;
+        let node_kv = self.store.get(&node_key, at)?.ok_or(Error::NotFound)?;
+        let mut pod: Pod = decode(&pod_kv.value, pod_kv.mod_rev)?;
+        if pod_kv.mod_rev != expected_pod || pod.spec.node_name.is_some() {
+            return Err(Error::Conflict {
+                actual: pod_kv.mod_rev,
+            });
+        }
+        if node_kv.mod_rev != expected_node {
+            return Err(Error::Conflict {
+                actual: node_kv.mod_rev,
+            });
+        }
+        pod.spec.node_name = Some(node_name.to_string());
+        pod.check().map_err(Error::Invalid)?;
+        pod.metadata.resource_version = 0;
+        let ops = [
+            TxnOp {
+                key: pod_key,
+                expected_mod_rev: expected_pod,
+                value: Some(to_canonical_json(&pod).into_bytes()),
+            },
+            TxnOp {
+                key: node_key,
+                expected_mod_rev: expected_node,
+                // Same bytes: the write only moves the Node's version.
+                value: Some(node_kv.value.clone()),
+            },
+        ];
+        Ok((pod, ops))
     }
 
     /// The revision that was current at wall-clock time `at_ms` (0 before the first write).

@@ -4,7 +4,7 @@
 use fleetr_api::api::{Error, EventType};
 use fleetr_api::cluster::{Body, Member};
 use fleetr_api::http::{At, Client, ClientError, Server};
-use fleetr_api::types::{Container, Kind, ObjectMeta, Pod, PodSpec};
+use fleetr_api::types::{Container, Kind, Node, ObjectMeta, Pod, PodSpec};
 use fleetr_pki::{client_config, server_config, Ca};
 use fleetr_raft::Config;
 use fleetr_store::replica::{MemWal, Replica};
@@ -350,4 +350,93 @@ async fn field_ownership_holds_when_writes_forward_through_raft() {
     let c = start().await;
     // Both clients talk to followers or leader alike; the merge reads a linearizable point.
     field_ownership_scenario(&c.client("admin", 1), &c.client("agent", 2)).await;
+}
+
+#[tokio::test]
+async fn replicated_bind_is_atomic_and_conflicts_like_the_single_node_api() {
+    let c = start().await;
+    let admin = c.client("admin", 1);
+    // The scheduler binds through a follower, wherever the leader is.
+    let sched = c.client("node-7", 2);
+    let n = admin
+        .create(
+            &Node {
+                metadata: ObjectMeta {
+                    name: "n1".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let p1 = admin.create(&pod("p1", "img"), None).await.unwrap();
+    let p2 = admin.create(&pod("p2", "img"), None).await.unwrap();
+    let (n_rv, p1_rv, p2_rv) = (
+        n.metadata.resource_version,
+        p1.metadata.resource_version,
+        p2.metadata.resource_version,
+    );
+    let mut stream = c.client("admin", 3).watch(None, p2_rv).await.unwrap();
+
+    let bound = sched
+        .bind("p1", p1_rv, "n1", n_rv, Some("schedule"))
+        .await
+        .unwrap();
+    assert_eq!(bound.spec.node_name.as_deref(), Some("n1"));
+    // Pod and Node moved in one revision, visible on every member.
+    for id in IDS {
+        let r = c.client("admin", id);
+        let got: Pod = r.get("p1", At::Latest).await.unwrap();
+        assert_eq!(got, bound, "member {id}");
+        let node: Node = r.get("n1", At::Latest).await.unwrap();
+        assert_eq!(
+            node.metadata.resource_version,
+            bound.metadata.resource_version
+        );
+    }
+    // The watch shows both objects at the bind revision, attributed to the scheduler.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("watch event in time")
+            .expect("stream open")
+            .unwrap();
+        assert_eq!(ev.rev, bound.metadata.resource_version);
+        assert_eq!(ev.audit.actor, "node-7");
+        assert_eq!(ev.audit.reason.as_deref(), Some("schedule"));
+        seen.push(ev.name);
+    }
+    seen.sort();
+    assert_eq!(seen, ["n1", "p1"]);
+
+    // Same snapshot, other Pod: Conflict on the Node, nothing written.
+    let rev = c
+        .client("admin", 3)
+        .get::<Pod>("p2", At::Latest)
+        .await
+        .unwrap();
+    assert_eq!(
+        sched.bind("p2", p2_rv, "n1", n_rv, None).await.unwrap_err(),
+        ClientError::Api(Error::Conflict {
+            actual: bound.metadata.resource_version
+        })
+    );
+    assert_eq!(rev.spec.node_name, None);
+    // Bound already: a Conflict on the Pod. A deleted Node: NotFound.
+    assert_eq!(
+        sched
+            .bind("p1", bound.metadata.resource_version, "n1", n_rv, None)
+            .await
+            .unwrap_err(),
+        ClientError::Api(Error::Conflict {
+            actual: bound.metadata.resource_version
+        })
+    );
+    assert_eq!(
+        sched.bind("p2", p2_rv, "ghost", 1, None).await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
 }
