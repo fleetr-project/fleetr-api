@@ -3,6 +3,7 @@
 
 use fleetr_api::api::{Audit, Error};
 use fleetr_api::cluster::{Envelope, Member, Out, ReqId, Write};
+use fleetr_api::types::{to_canonical_json, Lease};
 use fleetr_raft::{Config, NodeId, Role};
 use fleetr_sim::{Faults, Input, Node, Rng, Sim, Time};
 use fleetr_store::replica::{MemWal, Replica, Wal};
@@ -269,11 +270,20 @@ impl Cluster {
     }
 }
 
-fn write(key: &str, expected: Revision, value: String) -> Write {
+/// Canonical stored bytes of a valid Lease `name` whose label `v` is `tag`.
+fn lease_bytes(name: &str, tag: &str) -> Vec<u8> {
+    let mut lease = Lease::default();
+    lease.metadata.name = name.into();
+    lease.metadata.labels.insert("v".into(), tag.into());
+    to_canonical_json(&lease).into_bytes()
+}
+
+/// A valid CAS write of `Lease/<name>`, distinguishable by `tag`.
+fn write(name: &str, expected: Revision, tag: &str) -> Write {
     Write {
-        key: key.into(),
+        key: format!("Lease/{name}").into_bytes(),
         expected,
-        value: Some(value.into_bytes()),
+        value: Some(lease_bytes(name, tag)),
         audit: Audit::new("client", Some("test")),
         at_ms: 0,
         floor: 0,
@@ -308,7 +318,7 @@ fn crash_seed(seed: u64, stats: &mut Stats) {
         let leader = net.leader().unwrap();
         let origin = (1..=N).find(|&id| id != leader).unwrap();
         let value = format!("v{i}");
-        let req = net.submit(origin, write("k", version, value.clone()));
+        let req = net.submit(origin, write("k", version, &value));
         let before = net.up(leader).unwrap().store().current_revision();
         let wait = net.below(12);
         net.run_until(wait, |_| false);
@@ -347,15 +357,15 @@ fn crash_seed(seed: u64, stats: &mut Stats) {
     for id in 1..=N {
         let m = net.up(id).unwrap();
         let recs = m.replica().audit(&AuditQuery {
-            key_prefix: b"k".to_vec(),
+            key_prefix: b"Lease/k".to_vec(),
             ..AuditQuery::default()
         });
         let got: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
         let want: Vec<Revision> = revs.iter().map(|(r, _)| *r).collect();
         assert_eq!(got, want, "seed {seed}: node {id} history");
         for (rev, value) in &revs {
-            let kv = m.store().get(b"k", Some(*rev)).unwrap().unwrap();
-            assert_eq!(kv.value, value.as_bytes());
+            let kv = m.store().get(b"Lease/k", Some(*rev)).unwrap().unwrap();
+            assert_eq!(kv.value, lease_bytes("k", value));
         }
     }
     let st = net.stats();
@@ -392,7 +402,7 @@ fn partitioned_old_leader_serves_no_stale_linearizable_read() {
             .filter(|&id| id != old)
             .find(|&id| net.up(id).unwrap().replica().node().role() == Role::Leader)
             .unwrap();
-        let req = net.submit(new, write("k", 0, "x".into()));
+        let req = net.submit(new, write("k", 0, "x"));
         assert!(net.run_until(500, |n| n.write_answer(req).is_some()));
         let acked = net.write_answer(req).unwrap().unwrap();
         // The old leader's local store is stale: a plain read there would miss the write.
@@ -409,8 +419,8 @@ fn partitioned_old_leader_serves_no_stale_linearizable_read() {
         assert!(net.run_until(1000, |n| n.read_answer(r).is_some()));
         let read_rev = net.read_answer(r).unwrap();
         assert!(read_rev >= acked, "seed {seed}");
-        let kv = net.up(old).unwrap().store().get(b"k", Some(read_rev));
-        assert_eq!(kv.unwrap().unwrap().value, b"x");
+        let kv = net.up(old).unwrap().store().get(b"Lease/k", Some(read_rev));
+        assert_eq!(kv.unwrap().unwrap().value, lease_bytes("k", "x"));
     }
 }
 
@@ -446,7 +456,7 @@ fn linearizable_reads_never_go_back_under_faults() {
                     let k = format!("k{}", net.below(3));
                     let v: Revision = *versions.get(&k).unwrap_or(&0);
                     let value = format!("{}", submitted.len());
-                    let req = net.submit(id, write(&k, v, value.clone()));
+                    let req = net.submit(id, write(&k, v, &value));
                     submitted.insert(req, (k, value));
                 }
                 7 => {
@@ -472,7 +482,7 @@ fn linearizable_reads_never_go_back_under_faults() {
             // Track the latest acknowledged version per key so later writes usually succeed.
             for m in (1..=N).filter_map(|id| net.up(id)) {
                 for k in ["k0", "k1", "k2"] {
-                    if let Ok(Some(kv)) = m.store().get(k.as_bytes(), None) {
+                    if let Ok(Some(kv)) = m.store().get(format!("Lease/{k}").as_bytes(), None) {
                         let v = versions.entry(k.to_string()).or_insert(0);
                         *v = (*v).max(kv.mod_rev);
                     }
@@ -502,9 +512,11 @@ fn linearizable_reads_never_go_back_under_faults() {
         let value_at = |key: &str, rev| m.store().get(key.as_bytes(), Some(rev)).unwrap();
         for (req, res) in &net.all_writes() {
             let (key, value) = &submitted[req];
+            let full = format!("Lease/{key}");
             let landed = history.iter().find(|r| {
-                r.key == key.as_bytes()
-                    && value_at(key, r.revision).is_some_and(|kv| kv.value == value.as_bytes())
+                r.key == full.as_bytes()
+                    && value_at(&full, r.revision)
+                        .is_some_and(|kv| kv.value == lease_bytes(key, value))
             });
             match res {
                 Ok(rev) => {
@@ -534,4 +546,110 @@ fn linearizable_reads_never_go_back_under_faults() {
         acked_writes > 300 && refused_writes > 100,
         "{acked_writes} acked, {refused_writes} refused"
     );
+}
+
+/// A follower forwards hand-crafted malformed writes. The leader must refuse each before
+/// proposing it: the origin gets a typed error, no log entry or store revision appears, the
+/// Kind stays decodable, and a valid write to the same Kind still applies.
+#[test]
+fn malformed_forwarded_writes_are_rejected_before_proposal() {
+    let mut net = Cluster::new(7, 0);
+    assert!(net.run_until(500, |n| n.leader().is_some()), "no leader");
+    let leader = net.leader().unwrap();
+    let follower = (1..=N).find(|&id| id != leader).unwrap();
+    let good = write("a", 0, "x");
+
+    let mut wrong_kind = good.clone();
+    wrong_kind.key = b"Pod/a".to_vec(); // a Lease body under a Pod key
+    let mut name_mismatch = good.clone();
+    name_mismatch.key = b"Lease/b".to_vec();
+    let mut nonzero_version = good.clone();
+    nonzero_version.value = Some(
+        String::from_utf8(good.value.clone().unwrap())
+            .unwrap()
+            .replace("\"resourceVersion\":0", "\"resourceVersion\":5")
+            .into_bytes(),
+    );
+    assert_ne!(
+        nonzero_version.value, good.value,
+        "test must change the bytes"
+    );
+    let mut invalid_name = write("A_b", 0, "x");
+    invalid_name.key = b"Lease/A_b".to_vec();
+    let mut no_actor = good.clone();
+    no_actor.audit = Audit::new("  ", None);
+    let mut bad_key = good.clone();
+    bad_key.key = b"Widget/a".to_vec();
+    let mut garbage = good.clone();
+    garbage.value = Some(vec![0xff, 0xfe, b'{']);
+    let mut not_json = good.clone();
+    not_json.value = Some(b"not json".to_vec());
+    let mut bad_delete = good.clone();
+    bad_delete.key = b"nokind".to_vec();
+    bad_delete.value = None;
+
+    type Check = fn(&Error) -> bool;
+    let cases: Vec<(&str, Write, Check)> = vec![
+        ("garbage bytes", garbage, |e| {
+            matches!(e, Error::Rejected(_))
+        }),
+        ("not json", not_json, |e| matches!(e, Error::Rejected(_))),
+        ("wrong kind body", wrong_kind, |e| {
+            matches!(e, Error::Rejected(_))
+        }),
+        ("name/key mismatch", name_mismatch, |e| {
+            matches!(e, Error::Rejected(_))
+        }),
+        ("nonzero resourceVersion", nonzero_version, |e| {
+            matches!(e, Error::Rejected(_))
+        }),
+        (
+            "failed validate()",
+            invalid_name,
+            |e| matches!(e, Error::Invalid(v) if !v.is_empty()),
+        ),
+        ("empty actor", no_actor, |e| {
+            matches!(e, Error::MissingActor)
+        }),
+        ("unknown kind", bad_key, |e| matches!(e, Error::Rejected(_))),
+        ("delete with bad key", bad_delete, |e| {
+            matches!(e, Error::Rejected(_))
+        }),
+    ];
+    // Let the new leader's no-op entry commit so the baseline is steady.
+    net.run_until(100, |_| false);
+    let before: Vec<Revision> = (1..=N)
+        .map(|id| net.up(id).unwrap().store().current_revision())
+        .collect();
+    let log_before = net.up(leader).unwrap().replica().applied();
+    for (name, w, is_expected) in cases {
+        let req = net.submit(follower, w);
+        assert!(
+            net.run_until(500, |n| n.write_answer(req).is_some()),
+            "{name}: no answer"
+        );
+        let err = net.write_answer(req).unwrap().expect_err(name);
+        assert!(is_expected(&err), "{name}: unexpected {err:?}");
+    }
+    // Nothing reached the log: the leader applied no new entry and no store moved.
+    net.run_until(100, |_| false);
+    assert_eq!(net.up(leader).unwrap().replica().applied(), log_before);
+    for id in 1..=N {
+        assert_eq!(
+            net.up(id).unwrap().store().current_revision(),
+            before[(id - 1) as usize],
+            "node {id}"
+        );
+    }
+    // The Kind is still usable: a valid write from the same follower applies.
+    let req = net.submit(follower, good);
+    assert!(net.run_until(500, |n| n.write_answer(req).is_some()));
+    assert!(net.write_answer(req).unwrap().is_ok());
+    // A malformed write submitted at the leader itself is rejected the same way.
+    let req = net.submit(leader, write("Z", 0, "x"));
+    assert!(net.run_until(500, |n| n.write_answer(req).is_some()));
+    assert!(matches!(
+        net.write_answer(req).unwrap(),
+        Err(Error::Invalid(_))
+    ));
 }

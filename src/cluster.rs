@@ -28,7 +28,7 @@
 //! and returns the store revision it may read at. A deposed or partitioned leader cannot
 //! gather the quorum, so it cannot serve a stale linearizable read.
 
-use crate::api::{check_audit, key, Audit, Error, Resource};
+use crate::api::{check_audit, check_write, key, Audit, Error, Resource};
 use crate::types::to_canonical_json;
 use fleetr_raft::{Index, Input, Message, NodeId, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
@@ -556,6 +556,17 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         write: Write,
         out: &mut Out,
     ) -> io::Result<()> {
+        // Never let bytes the origin's `Write::put` would have refused into the log.
+        if let Err(e) =
+            check_audit(&write.audit).and_then(|()| check_write(&write.key, write.value.as_deref()))
+        {
+            let body = Body::Written {
+                req,
+                result: Err(e),
+            };
+            self.reply(origin, body, out);
+            return Ok(());
+        }
         let term = self.replica.node().term();
         // A retry of a proposal still in flight in this term adds nothing.
         if (self.proposals.values()).any(|p| p.origin == origin && p.req == req && p.term == term) {
@@ -766,15 +777,13 @@ mod tests {
     use fleetr_raft::{Config, Role};
     use fleetr_store::replica::MemWal;
 
+    /// A valid Lease write whose stored bytes differ by `value` (carried in a label).
     fn w(expected: Revision, value: &str) -> Write {
-        Write {
-            key: b"k".to_vec(),
-            expected,
-            value: Some(value.into()),
-            audit: Audit::new("a", None),
-            at_ms: 0,
-            floor: 0,
-        }
+        let mut lease = crate::types::Lease::default();
+        lease.metadata.name = "k".into();
+        lease.metadata.resource_version = expected;
+        lease.metadata.labels.insert("v".into(), value.into());
+        Write::put(lease, Audit::new("a", None), 0).unwrap()
     }
 
     #[test]

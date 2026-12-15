@@ -110,6 +110,10 @@ pub enum Error {
     OutcomeUnknown,
     /// A stored value failed to parse (a bug, never expected).
     Corrupt(String),
+    /// The leader refused a forwarded write as malformed (bad key, unparsable value,
+    /// name/key mismatch, nonzero stored version). Distinct from a CAS conflict: retrying
+    /// the same bytes can never succeed.
+    Rejected(String),
 }
 
 impl From<StoreError> for Error {
@@ -142,7 +146,7 @@ pub(crate) fn key(kind: Kind, name: &str) -> Vec<u8> {
 }
 
 /// Split `Kind/name` back into its parts; `None` for any other key shape.
-fn split_key(k: &[u8]) -> Option<(Kind, String)> {
+pub(crate) fn split_key(k: &[u8]) -> Option<(Kind, String)> {
     let s = std::str::from_utf8(k).ok()?;
     let (kind, name) = s.split_once('/')?;
     let kind = [
@@ -515,6 +519,44 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(())
+    }
+}
+
+/// Check that `value` is the canonical stored form of the `name` object of kind `T`:
+/// parses, passes `check()`, carries `name`, and has `resourceVersion` 0.
+fn check_stored<T: Resource>(name: &str, value: &[u8]) -> Result<(), Error> {
+    let s = std::str::from_utf8(value).map_err(|e| Error::Rejected(format!("value: {e}")))?;
+    let obj: T = from_json(s).map_err(|e| Error::Rejected(format!("value: {e}")))?;
+    obj.check().map_err(Error::Invalid)?;
+    if obj.meta().name != name {
+        return Err(Error::Rejected(format!(
+            "metadata.name {:?} does not match key name {name:?}",
+            obj.meta().name
+        )));
+    }
+    if obj.meta().resource_version != 0 {
+        return Err(Error::Rejected(
+            "stored resourceVersion must be 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a write's key and value the way [`crate::cluster::Write::put`] would have at
+/// the origin. `value: None` (a delete) only needs a well-formed key.
+pub(crate) fn check_write(key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
+    let (kind, name) = split_key(key)
+        .ok_or_else(|| Error::Rejected("key is not Kind/name of a known kind".to_string()))?;
+    let Some(value) = value else {
+        return Ok(());
+    };
+    match kind {
+        Kind::Node => check_stored::<Node>(&name, value),
+        Kind::Pod => check_stored::<Pod>(&name, value),
+        Kind::Deployment => check_stored::<Deployment>(&name, value),
+        Kind::Lease => check_stored::<Lease>(&name, value),
+        Kind::Volume => check_stored::<Volume>(&name, value),
+        Kind::VolumeClaim => check_stored::<VolumeClaim>(&name, value),
     }
 }
 
