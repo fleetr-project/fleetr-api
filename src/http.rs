@@ -213,6 +213,7 @@ fn status_of(e: &ClientError) -> StatusCode {
             Error::FutureRevision { .. } => StatusCode::BAD_REQUEST,
             Error::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
             Error::Corrupt(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::Rejected(_) => StatusCode::BAD_REQUEST,
         },
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ClientError::Transport(_) => StatusCode::BAD_GATEWAY,
