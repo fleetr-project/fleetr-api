@@ -3,7 +3,7 @@
 use fleetr_api::api::{Api, Audit, Error, EventType, Resource};
 use fleetr_api::types::{
     from_json, to_canonical_json, AccessMode, Container, Kind, Lease, LeaseSpec, Node, ObjectMeta,
-    Pod, PodSpec, Reason, Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
+    OwnerRef, Pod, PodSpec, Reason, Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
 };
 use fleetr_store::{Command, Store};
 use std::collections::BTreeMap;
@@ -543,7 +543,7 @@ fn lease_validation_and_unknown_fields() {
     let l: Lease = from_json(r#"{"spec":{"renewTimeMs":7},"metadata":{"name":"n1"}}"#).unwrap();
     assert_eq!(
         to_canonical_json(&l),
-        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"dependsOn":[]},"spec":{"renewTimeMs":7}}"#
+        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"dependsOn":[],"owner":null},"spec":{"renewTimeMs":7}}"#
     );
 }
 
@@ -803,4 +803,59 @@ fn absurd_replicas_are_rejected_on_create_and_update_without_a_write() {
         api.update(stored, who("a")),
         Err(Error::Invalid(_))
     ));
+}
+
+fn owned_pod(name: &str, owner_name: &str, incarnation: u64) -> Pod {
+    let mut p = pod(name, "img");
+    p.metadata.owner = Some(OwnerRef {
+        kind: Kind::Deployment,
+        name: owner_name.into(),
+        incarnation,
+    });
+    p
+}
+
+#[test]
+fn owner_round_trips_through_json_and_api() {
+    let p = owned_pod("p1", "web", 7);
+    let back: Pod = from_json(&to_canonical_json(&p)).unwrap();
+    assert_eq!(back.metadata.owner, p.metadata.owner);
+
+    let mut api = Api::new();
+    let created = api.create(p.clone(), who("a")).unwrap();
+    assert_eq!(created.metadata.owner, p.metadata.owner);
+    let got: Pod = api.get("p1", None).unwrap();
+    assert_eq!(got.metadata.owner, p.metadata.owner);
+}
+
+#[test]
+fn json_without_owner_decodes_to_none() {
+    let json =
+        r#"{"metadata":{"name":"p1"},"spec":{"containers":[{"name":"main","image":"img"}]}}"#;
+    let p: Pod = from_json(json).unwrap();
+    assert_eq!(p.metadata.owner, None);
+}
+
+#[test]
+fn update_changing_owner_is_rejected_but_same_owner_passes() {
+    let mut api = Api::new();
+    let created = api.create(owned_pod("p1", "web", 7), who("a")).unwrap();
+
+    let mut changed = created.clone();
+    changed.metadata.owner.as_mut().unwrap().incarnation = 8;
+    let err = api.update(changed, who("a")).unwrap_err();
+    assert!(matches!(&err, Error::Invalid(v)
+        if v.iter().any(|e| e.path == "metadata.owner" && e.reason == Reason::Immutable)));
+
+    let mut cleared = created.clone();
+    cleared.metadata.owner = None;
+    assert!(matches!(
+        api.update(cleared, who("a")),
+        Err(Error::Invalid(_))
+    ));
+
+    // Unchanged owner with an unrelated edit still updates.
+    let mut same = created.clone();
+    same.metadata.labels.insert("k".into(), "v".into());
+    assert!(api.update(same, who("a")).is_ok());
 }
