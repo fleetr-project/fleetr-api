@@ -111,6 +111,7 @@ impl Write {
         let expected = obj.meta().resource_version;
         // Stored with version 0 so the bytes do not depend on the revision they land at.
         obj.meta_mut().resource_version = 0;
+        obj.meta_mut().create_revision = 0;
         Ok(Write {
             key: key(T::KIND, &obj.meta().name),
             expected,

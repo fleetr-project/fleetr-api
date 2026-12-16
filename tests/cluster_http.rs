@@ -171,6 +171,18 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
     stale.spec.containers[0].image = "v2".into();
     let v2 = b.update(&stale, Some("bump")).await.unwrap();
     assert!(v2.metadata.resource_version > v1.metadata.resource_version);
+    // createRevision names the incarnation: set at create, kept across the update,
+    // and the same on a read from another member.
+    assert_eq!(v1.metadata.create_revision, v1.metadata.resource_version);
+    assert_eq!(v2.metadata.create_revision, v1.metadata.create_revision);
+    assert_eq!(
+        a.get::<Pod>("p", At::Latest)
+            .await
+            .unwrap()
+            .metadata
+            .create_revision,
+        v1.metadata.create_revision
+    );
     assert_eq!(
         a.update(&stale, None).await.unwrap_err(),
         ClientError::Api(Error::Conflict {

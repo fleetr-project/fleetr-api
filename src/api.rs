@@ -3,7 +3,10 @@
 //! Sans-IO: every method is a pure call on in-memory state; transports (HTTP, Raft
 //! forwarding) wrap it later. Objects are stored as canonical JSON under `Kind/name`.
 //! An object's `resourceVersion` is the store revision of its last write, and every
-//! write is a store CAS on that revision (optimistic concurrency).
+//! write is a store CAS on that revision (optimistic concurrency). Its
+//! `createRevision` is the store revision that created this incarnation of the
+//! object: read-only, kept across updates, and larger after a delete and re-create
+//! under the same name. Both are filled from the store on reads and stored as 0.
 //!
 //! Events are derived from the store's own history, not from a log kept here: each
 //! write revision has an audit record (key, operation, actor, reason) and the value at
@@ -21,10 +24,10 @@
 //!
 //! | Kind | spec (client) | status (agent/controller) | server-owned |
 //! |------|---------------|---------------------------|--------------|
-//! | Node | `spec` | `status.ready` | `resourceVersion` |
-//! | Pod | `spec`, except `nodeName` | `status.{phase,ready}` | `resourceVersion`, `spec.nodeName` (only through [`Api::bind`]) |
-//! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion` |
-//! | Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion` |
+//! | Node | `spec` | `status.ready` | `resourceVersion`, `createRevision` |
+//! | Pod | `spec`, except `nodeName` | `status.{phase,ready}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
+//! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision` |
+//! | Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
 //!
 //! * **Create** discards any submitted `status` (it is reset to its default). It does not
 //!   fail, so a manifest that round-trips a status from `get` still applies.
@@ -193,7 +196,8 @@ pub struct Event {
     pub kind: Kind,
     pub name: String,
     pub event_type: EventType,
-    /// Canonical JSON with `resourceVersion == rev`; `None` for deletes.
+    /// Canonical JSON with `resourceVersion == rev` and the object's
+    /// `createRevision`; `None` for deletes.
     pub object: Option<String>,
     pub audit: Audit,
 }
@@ -304,22 +308,29 @@ pub(crate) fn split_key(k: &[u8]) -> Option<(Kind, String)> {
     Some((kind, name.to_string()))
 }
 
-/// Canonical JSON of the stored `value` with `resourceVersion` set to `rev`.
-fn canonical_at(kind: Kind, value: &[u8], rev: Revision) -> Result<String, Error> {
+/// Canonical JSON of the stored `value` with `resourceVersion` set to `rev` and
+/// `createRevision` set to `create_rev`.
+fn canonical_at(
+    kind: Kind,
+    value: &[u8],
+    rev: Revision,
+    create_rev: Revision,
+) -> Result<String, Error> {
     Ok(match kind {
-        Kind::Node => to_canonical_json(&decode::<Node>(value, rev)?),
-        Kind::Pod => to_canonical_json(&decode::<Pod>(value, rev)?),
-        Kind::Deployment => to_canonical_json(&decode::<Deployment>(value, rev)?),
-        Kind::Lease => to_canonical_json(&decode::<Lease>(value, rev)?),
-        Kind::Volume => to_canonical_json(&decode::<Volume>(value, rev)?),
-        Kind::VolumeClaim => to_canonical_json(&decode::<VolumeClaim>(value, rev)?),
+        Kind::Node => to_canonical_json(&decode::<Node>(value, rev, create_rev)?),
+        Kind::Pod => to_canonical_json(&decode::<Pod>(value, rev, create_rev)?),
+        Kind::Deployment => to_canonical_json(&decode::<Deployment>(value, rev, create_rev)?),
+        Kind::Lease => to_canonical_json(&decode::<Lease>(value, rev, create_rev)?),
+        Kind::Volume => to_canonical_json(&decode::<Volume>(value, rev, create_rev)?),
+        Kind::VolumeClaim => to_canonical_json(&decode::<VolumeClaim>(value, rev, create_rev)?),
     })
 }
 
-fn decode<T: Resource>(value: &[u8], rev: Revision) -> Result<T, Error> {
+fn decode<T: Resource>(value: &[u8], rev: Revision, create_rev: Revision) -> Result<T, Error> {
     let s = std::str::from_utf8(value).map_err(|e| Error::Corrupt(e.to_string()))?;
     let mut obj: T = from_json(s).map_err(|e| Error::Corrupt(e.to_string()))?;
     obj.meta_mut().resource_version = rev;
+    obj.meta_mut().create_revision = create_rev;
     Ok(obj)
 }
 
@@ -430,7 +441,7 @@ impl<A: AuditSegment> Api<A> {
         if let Some(kv) = stored {
             // A stale `expected` is left to the store's CAS, which reports the conflict.
             if kv.mod_rev == expected {
-                let old: T = decode(&kv.value, kv.mod_rev)?;
+                let old: T = decode(&kv.value, kv.mod_rev, kv.create_rev)?;
                 obj = merge_update(how, &old, obj)?;
             }
         }
@@ -552,9 +563,19 @@ impl<A: AuditSegment> Api<A> {
     ) -> Result<T, Error> {
         check_audit(&audit)?;
         obj.check().map_err(Error::Invalid)?;
+        let name = obj.meta().name.clone();
+        // The incarnation's create revision: this write's revision on create, the
+        // stored one on update. A submitted value is never trusted.
+        let stored_create_rev = if expected == 0 {
+            None
+        } else {
+            self.store()
+                .get(&key(T::KIND, &name), None)?
+                .map(|kv| kv.create_rev)
+        };
         // Stored with version 0 so the bytes do not depend on the revision they land at.
         obj.meta_mut().resource_version = 0;
-        let name = obj.meta().name.clone();
+        obj.meta_mut().create_revision = 0;
         let rev = self.apply_write(
             Command::Cas {
                 key: key(T::KIND, &name),
@@ -564,6 +585,7 @@ impl<A: AuditSegment> Api<A> {
             &audit,
         )?;
         obj.meta_mut().resource_version = rev;
+        obj.meta_mut().create_revision = stored_create_rev.unwrap_or(rev);
         Ok(obj)
     }
 
@@ -610,7 +632,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The two Txn ops of a bind of Pod `pod_name` to Node `node_name` and the bound Pod
-    /// (its `resourceVersion` still 0), checked against the objects read at `at`. Shared by
+    /// (its `resourceVersion` still 0, its `createRevision` the stored one), checked
+    /// against the objects read at `at`. Shared by
     /// the local [`Api::bind`] and the replicated origin, which then submits the same ops
     /// as one CAS transaction, so the stored result is identical in both modes.
     pub(crate) fn bind_ops(
@@ -625,7 +648,7 @@ impl<'a> Reader<'a> {
         let node_key = key(Kind::Node, node_name);
         let pod_kv = self.store.get(&pod_key, at)?.ok_or(Error::NotFound)?;
         let node_kv = self.store.get(&node_key, at)?.ok_or(Error::NotFound)?;
-        let mut pod: Pod = decode(&pod_kv.value, pod_kv.mod_rev)?;
+        let mut pod: Pod = decode(&pod_kv.value, pod_kv.mod_rev, pod_kv.create_rev)?;
         if pod_kv.mod_rev != expected_pod || pod.spec.node_name.is_some() {
             return Err(Error::Conflict {
                 actual: pod_kv.mod_rev,
@@ -638,7 +661,9 @@ impl<'a> Reader<'a> {
         }
         pod.spec.node_name = Some(node_name.to_string());
         pod.check().map_err(Error::Invalid)?;
+        let create_revision = pod.metadata.create_revision;
         pod.metadata.resource_version = 0;
+        pod.metadata.create_revision = 0;
         let ops = [
             TxnOp {
                 key: pod_key,
@@ -652,6 +677,7 @@ impl<'a> Reader<'a> {
                 value: Some(node_kv.value.clone()),
             },
         ];
+        pod.metadata.create_revision = create_revision;
         Ok((pod, ops))
     }
 
@@ -666,7 +692,7 @@ impl<'a> Reader<'a> {
             .store
             .get(&key(T::KIND, name), at)?
             .ok_or(Error::NotFound)?;
-        decode(&kv.value, kv.mod_rev)
+        decode(&kv.value, kv.mod_rev, kv.create_rev)
     }
 
     /// All objects of `T`'s kind at `at` (latest when `None`), in name order, plus the
@@ -681,7 +707,7 @@ impl<'a> Reader<'a> {
             .store
             .range(&start, &end, Some(rev))?
             .iter()
-            .map(|kv| decode(&kv.value, kv.mod_rev))
+            .map(|kv| decode(&kv.value, kv.mod_rev, kv.create_rev))
             .collect::<Result<_, _>>()?;
         Ok((objs, rev))
     }
@@ -722,7 +748,7 @@ impl<'a> Reader<'a> {
                         })?;
                     (
                         EventType::Put,
-                        Some(canonical_at(kind, &kv.value, rec.revision)?),
+                        Some(canonical_at(kind, &kv.value, rec.revision, kv.create_rev)?),
                     )
                 }
             };
@@ -758,7 +784,8 @@ impl<'a> Reader<'a> {
 }
 
 /// Check that `value` is the canonical stored form of the `name` object of kind `T`:
-/// parses, passes `check()`, carries `name`, and has `resourceVersion` 0.
+/// parses, passes `check()`, carries `name`, and has `resourceVersion` and
+/// `createRevision` 0 (both are filled from the store on reads, never stored).
 fn check_stored<T: Resource>(name: &str, value: &[u8]) -> Result<(), Error> {
     let s = std::str::from_utf8(value).map_err(|e| Error::Rejected(format!("value: {e}")))?;
     let obj: T = from_json(s).map_err(|e| Error::Rejected(format!("value: {e}")))?;
@@ -772,6 +799,11 @@ fn check_stored<T: Resource>(name: &str, value: &[u8]) -> Result<(), Error> {
     if obj.meta().resource_version != 0 {
         return Err(Error::Rejected(
             "stored resourceVersion must be 0".to_string(),
+        ));
+    }
+    if obj.meta().create_revision != 0 {
+        return Err(Error::Rejected(
+            "stored createRevision must be 0".to_string(),
         ));
     }
     Ok(())

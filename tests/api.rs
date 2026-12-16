@@ -656,7 +656,7 @@ fn lease_validation_and_unknown_fields() {
     let l: Lease = from_json(r#"{"spec":{"renewTimeMs":7},"metadata":{"name":"n1"}}"#).unwrap();
     assert_eq!(
         to_canonical_json(&l),
-        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"dependsOn":[],"owner":null},"spec":{"renewTimeMs":7}}"#
+        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"renewTimeMs":7}}"#
     );
 }
 
@@ -1241,4 +1241,125 @@ mod ownership {
             (1, 1)
         );
     }
+}
+
+#[test]
+fn create_revision_grows_across_delete_and_recreate() {
+    let mut api = Api::new();
+    let first = api.create(pod("web", "a"), who("alice")).unwrap();
+    assert_eq!(first.metadata.create_revision, 1);
+    assert_eq!(first.metadata.resource_version, 1);
+    api.delete::<Pod>("web", None, who("alice")).unwrap();
+    let second = api.create(pod("web", "a"), who("alice")).unwrap();
+    assert!(
+        second.metadata.create_revision > first.metadata.create_revision,
+        "re-created incarnation must be distinguishable: {} vs {}",
+        second.metadata.create_revision,
+        first.metadata.create_revision
+    );
+    assert_eq!(
+        second.metadata.create_revision,
+        second.metadata.resource_version
+    );
+    // Time travel still sees the first incarnation with its own create revision.
+    let old: Pod = api.get("web", Some(1)).unwrap();
+    assert_eq!(old.metadata.create_revision, first.metadata.create_revision);
+}
+
+#[test]
+fn create_revision_is_kept_across_updates() {
+    let mut api = Api::new();
+    let v1 = api.create(pod("web", "a"), who("alice")).unwrap();
+    let mut edit = v1.clone();
+    edit.spec.containers[0].image = "b".into();
+    let v2 = api.update(edit, who("alice")).unwrap();
+    assert_eq!(v2.metadata.create_revision, v1.metadata.create_revision);
+    assert!(v2.metadata.resource_version > v2.metadata.create_revision);
+    let mut st = v2.clone();
+    st.status.ready = true;
+    let v3 = api.update_status(st, who("agent")).unwrap();
+    assert_eq!(v3.metadata.create_revision, v1.metadata.create_revision);
+    // Bind moves resourceVersion but not createRevision.
+    api.create(node("n1"), who("alice")).unwrap();
+    let bound = api
+        .bind(
+            "web",
+            v3.metadata.resource_version,
+            "n1",
+            api.get::<Node>("n1", None)
+                .unwrap()
+                .metadata
+                .resource_version,
+            who("sched"),
+        )
+        .unwrap();
+    assert_eq!(bound.metadata.create_revision, v1.metadata.create_revision);
+    assert_eq!(
+        api.get::<Pod>("web", None)
+            .unwrap()
+            .metadata
+            .create_revision,
+        v1.metadata.create_revision
+    );
+}
+
+#[test]
+fn create_revision_agrees_across_get_list_and_watch() {
+    let mut api = Api::new();
+    api.create(pod("web", "a"), who("alice")).unwrap();
+    api.create(pod("db", "a"), who("alice")).unwrap();
+    let mut edit = api.get::<Pod>("web", None).unwrap();
+    edit.spec.containers[0].image = "b".into();
+    api.update(edit, who("alice")).unwrap();
+
+    let got: Pod = api.get("web", None).unwrap();
+    let (listed, _) = api.list::<Pod>(None).unwrap();
+    let in_list = listed.iter().find(|p| p.metadata.name == "web").unwrap();
+    assert_eq!(
+        in_list.metadata.create_revision,
+        got.metadata.create_revision
+    );
+    assert_eq!(got.metadata.create_revision, 1);
+
+    let mut w = api.watch(Some(Kind::Pod), 0).unwrap();
+    let events = api.poll(&mut w).unwrap();
+    let web_puts: Vec<Pod> = events
+        .iter()
+        .filter(|e| e.name == "web")
+        .map(|e| from_json(e.object.as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(web_puts.len(), 2, "create and update events");
+    for p in &web_puts {
+        assert_eq!(p.metadata.create_revision, got.metadata.create_revision);
+    }
+    assert_eq!(
+        web_puts[1].metadata.resource_version,
+        got.metadata.resource_version
+    );
+}
+
+#[test]
+fn create_revision_submitted_by_a_writer_is_ignored() {
+    let mut api = Api::new();
+    let mut forged = pod("web", "a");
+    forged.metadata.create_revision = 999;
+    let v1 = api.create(forged, who("mallory")).unwrap();
+    assert_eq!(v1.metadata.create_revision, 1);
+    let mut edit = v1.clone();
+    edit.metadata.create_revision = 999;
+    edit.spec.containers[0].image = "b".into();
+    let v2 = api.update(edit, who("mallory")).unwrap();
+    assert_eq!(v2.metadata.create_revision, 1);
+    assert_eq!(
+        api.get::<Pod>("web", None)
+            .unwrap()
+            .metadata
+            .create_revision,
+        1
+    );
+    // The persisted bytes carry 0, like resourceVersion: the store is the source.
+    let kv = api.store().get(b"Pod/web", None).unwrap().expect("stored");
+    let stored: Pod = from_json(std::str::from_utf8(&kv.value).unwrap()).unwrap();
+    assert_eq!(stored.metadata.create_revision, 0);
+    assert_eq!(kv.create_rev, 1);
 }
