@@ -230,6 +230,13 @@ impl Core {
 /// generous while still far below typical fd limits (1024+).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+/// Default cap on connections still in the TLS handshake (see
+/// [`ServeLimits::max_handshakes`]). Handshakes are short and mostly unauthenticated, so this
+/// is far smaller than the connection cap: 64 concurrent handshakes is ample for a cluster
+/// reconnecting at once, while a silent peer can only ever occupy this pool, never the
+/// authenticated connection cap.
+pub const DEFAULT_MAX_HANDSHAKES: usize = 64;
+
 /// Default time a client has to finish the TLS handshake. A healthy mutual-TLS handshake on a
 /// LAN takes milliseconds; 10s tolerates a loaded node without letting a silent peer hold an
 /// fd and a task forever.
@@ -248,16 +255,31 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Connection-level limits for [`Server::serve_with`].
 ///
-/// When the connection cap is reached a new connection is **dropped immediately** (closed
-/// before the TLS handshake) rather than left in the listen backlog. That sheds load at once
-/// and keeps a flood from queueing behind a slow client; the tradeoff is that a legitimate
-/// client sees a connection reset and must retry, which the client already does for reads.
-/// Watch streams hold a connection for their whole life and count against the cap like any
-/// other connection.
+/// There are two separate caps. A connection first counts against the handshake cap
+/// ([`ServeLimits::max_handshakes`], default [`DEFAULT_MAX_HANDSHAKES`]) while its mutual-TLS
+/// handshake is in progress; only after a successful handshake does it take a slot from the
+/// connection cap ([`ServeLimits::max_connections`], default [`DEFAULT_MAX_CONNECTIONS`])
+/// and release its handshake slot. Unauthenticated peers therefore cannot fill the
+/// connection cap by opening TCP connections and stalling the handshake: at most
+/// `max_handshakes` of them are ever in flight, and authenticated connections are unaffected
+/// by a full handshake pool.
+///
+/// When either cap is reached a new connection is **dropped immediately** rather than left
+/// in the listen backlog. That sheds load at once and keeps a flood from queueing behind a
+/// slow client; the tradeoff is that a legitimate client sees a connection reset and must
+/// retry, which the client already does for reads. Watch streams hold a connection for
+/// their whole life and count against the connection cap like any other connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServeLimits {
-    /// Maximum number of concurrently open connections.
+    /// Maximum number of concurrently open authenticated connections (default
+    /// [`DEFAULT_MAX_CONNECTIONS`]). Connections still handshaking do not count against
+    /// this; see `max_handshakes`.
     pub max_connections: usize,
+    /// Maximum number of connections concurrently in the TLS handshake (default
+    /// [`DEFAULT_MAX_HANDSHAKES`]). A connection holds a handshake slot from `accept()`
+    /// until its handshake succeeds (when it moves to the connection cap) or fails or
+    /// times out.
+    pub max_handshakes: usize,
     /// Maximum time for the TLS handshake after the TCP connection is accepted.
     pub handshake_timeout: Duration,
     /// Maximum time to wait for a request's headers (also bounds idle keep-alive).
@@ -268,6 +290,7 @@ impl Default for ServeLimits {
     fn default() -> Self {
         ServeLimits {
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_handshakes: DEFAULT_MAX_HANDSHAKES,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             header_timeout: DEFAULT_HEADER_TIMEOUT,
         }
@@ -967,6 +990,7 @@ impl Server {
     ) -> std::io::Result<()> {
         let acceptor = TlsAcceptor::from(tls);
         let permits = Arc::new(Semaphore::new(limits.max_connections));
+        let handshake_permits = Arc::new(Semaphore::new(limits.max_handshakes));
         loop {
             let tcp = match listener.accept().await {
                 Ok((tcp, _)) => tcp,
@@ -975,22 +999,31 @@ impl Server {
                     continue;
                 }
             };
-            // Over the cap: close at once (see `ServeLimits`).
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
+            // Over the handshake cap: close at once (see `ServeLimits`). The connection
+            // cap is only taken after a successful handshake, so unauthenticated peers
+            // cannot occupy it.
+            let Ok(handshake_permit) = handshake_permits.clone().try_acquire_owned() else {
                 continue;
             };
             let acceptor = acceptor.clone();
             let server = self.clone();
+            let permits = permits.clone();
             tokio::spawn(async move {
-                // Held until the connection ends, whatever way it ends.
-                let _permit = permit;
                 // A failed or stalled handshake (missing or foreign certificate, silent peer)
-                // just drops the connection.
+                // just drops the connection, releasing the handshake permit.
                 let Ok(Ok(stream)) =
                     tokio::time::timeout(limits.handshake_timeout, acceptor.accept(tcp)).await
                 else {
                     return;
                 };
+                // Authenticated now: move from the handshake pool to the connection cap.
+                // Over the connection cap: close at once (see `ServeLimits`).
+                let Ok(permit) = permits.try_acquire_owned() else {
+                    return;
+                };
+                drop(handshake_permit);
+                // Held until the connection ends, whatever way it ends.
+                let _permit = permit;
                 let actor = peer_actor(stream.get_ref().1);
                 let svc = hyper::service::service_fn(move |req| {
                     let (server, actor) = (server.clone(), actor.clone());

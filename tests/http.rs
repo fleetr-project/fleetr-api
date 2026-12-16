@@ -896,26 +896,49 @@ async fn closed_within(sock: &mut tokio::net::TcpStream, within: Duration) -> bo
     }
 }
 
+/// An authenticated (handshake-complete) connection held open without sending a request.
+async fn authenticated(c: &Cluster) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let cfg = client_config(c.ca.cert(), &c.leaf("admin")).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let tcp = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("api-1").unwrap();
+    connector.connect(name, tcp).await.unwrap()
+}
+
+/// One raw `GET /healthz` over an already-authenticated connection; returns the response text.
+async fn health_over(tls: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tls.write_all(b"GET /healthz HTTP/1.1\r\nhost: api-1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut text = String::new();
+    let mut buf = [0u8; 1024];
+    while !text.contains("\"ok\"") {
+        let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf))
+            .await
+            .expect("health response timed out")
+            .unwrap();
+        assert!(n > 0, "connection closed before health response: {text:?}");
+        text.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    text
+}
+
 #[tokio::test]
 async fn connection_cap_drops_the_excess_and_frees_permits() {
     let c = start_with(ServeLimits {
         max_connections: 1,
         handshake_timeout: Duration::from_secs(60),
+        header_timeout: Duration::from_secs(60),
         ..ServeLimits::default()
     })
     .await;
-    // The first connection takes the only permit and stays silent.
-    let mut first = tokio::net::TcpStream::connect(c.addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // The second is closed at once, long before any timeout could fire.
-    let mut second = tokio::net::TcpStream::connect(c.addr).await.unwrap();
-    assert!(closed_within(&mut second, Duration::from_secs(5)).await);
-    // The first is untouched.
-    assert!(!closed_within(&mut first, Duration::from_millis(300)).await);
-    // A real client cannot get in while the permit is held ...
+    // An authenticated connection takes the only connection permit and stays idle.
+    let first = authenticated(&c).await;
+    // A real client handshakes but is then dropped: the connection cap is full.
     let client = c.client("admin").with_timeout(Duration::from_secs(2));
     assert!(client.get::<Pod>("x", At::Latest).await.is_err());
-    // ... and can once it is released.
+    // Once the holder goes away the permit is freed and clients get in again.
     drop(first);
     let mut got = None;
     for _ in 0..50 {
@@ -931,6 +954,70 @@ async fn connection_cap_drops_the_excess_and_frees_permits() {
         got.is_some(),
         "permit was not released after the connection closed"
     );
+}
+
+#[tokio::test]
+async fn handshake_cap_drops_excess_silent_peer_and_authenticated_keeps_working() {
+    let c = start_with(ServeLimits {
+        max_handshakes: 1,
+        handshake_timeout: Duration::from_secs(60),
+        header_timeout: Duration::from_secs(60),
+        ..ServeLimits::default()
+    })
+    .await;
+    // Already authenticated before the silent peers arrive.
+    let mut auth = authenticated(&c).await;
+    // One silent peer takes the only handshake slot ...
+    let mut first = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // ... so a second silent peer is dropped at once, long before any timeout.
+    let mut second = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    assert!(closed_within(&mut second, Duration::from_secs(5)).await);
+    // The first silent peer is untouched, and the authenticated connection still works
+    // while the handshake pool is full of unauthenticated peers.
+    assert!(!closed_within(&mut first, Duration::from_millis(300)).await);
+    let resp = health_over(&mut auth).await;
+    assert!(
+        resp.contains("200"),
+        "health over auth connection: {resp:?}"
+    );
+}
+
+#[tokio::test]
+async fn handshake_permit_is_released_after_the_handshake() {
+    let c = start_with(ServeLimits {
+        max_handshakes: 1,
+        handshake_timeout: Duration::from_secs(60),
+        header_timeout: Duration::from_secs(60),
+        ..ServeLimits::default()
+    })
+    .await;
+    // Hold one authenticated connection open. If its handshake permit were held for the
+    // connection's whole life, no further client could ever handshake (cap is 1).
+    let _auth = authenticated(&c).await;
+    let client = c.client("admin").with_timeout(Duration::from_secs(5));
+    client.create(&pod("web", "a"), None).await.unwrap();
+    assert_eq!(client.health().await.unwrap().status, "ok");
+}
+
+#[tokio::test]
+async fn silent_peer_counts_only_against_the_handshake_cap() {
+    let c = start_with(ServeLimits {
+        max_connections: 1,
+        max_handshakes: 1,
+        handshake_timeout: Duration::from_secs(60),
+        header_timeout: Duration::from_secs(60),
+    })
+    .await;
+    // The connection cap is fully held by an authenticated client ...
+    let _auth = authenticated(&c).await;
+    // ... yet a silent peer is not dropped at once: it counts only against the
+    // handshake cap, which still has its one slot free.
+    let mut first = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    assert!(!closed_within(&mut first, Duration::from_millis(300)).await);
+    // A second silent peer exceeds the handshake cap and is dropped at once.
+    let mut second = tokio::net::TcpStream::connect(c.addr).await.unwrap();
+    assert!(closed_within(&mut second, Duration::from_secs(5)).await);
 }
 
 #[tokio::test]
