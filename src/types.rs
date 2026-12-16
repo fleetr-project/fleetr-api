@@ -50,6 +50,13 @@ pub struct ObjectMeta {
     /// Writes compare it for optimistic concurrency.
     #[serde(default)]
     pub resource_version: u64,
+    /// Store revision at which this incarnation of the object was created; 0 means
+    /// "not stored yet". Server-owned and read-only: filled from the store on reads,
+    /// ignored on writes, and stored as 0. A delete followed by a re-create under the
+    /// same name yields a larger value, so it tells incarnations apart where
+    /// `resource_version` (which moves on every write) cannot.
+    #[serde(default)]
+    pub create_revision: u64,
     #[serde(default)]
     pub depends_on: Vec<DependsOn>,
     /// The object that owns this one (for example the Deployment of a Pod). Immutable
@@ -1222,7 +1229,7 @@ mod tests {
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false}}"#
         );
     }
 

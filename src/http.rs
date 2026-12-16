@@ -592,10 +592,13 @@ async fn status_call<T: Resource>(
     Ok((StatusCode::OK, js(&obj)))
 }
 
-/// `json` (canonical, any version) parsed back as `T` with `resourceVersion` = `rev`.
-fn at_rev<T: Resource>(json: &str, rev: Revision) -> Result<T, ClientError> {
+/// `json` (canonical, any version) parsed back as `T` with `resourceVersion` = `rev`
+/// and `createRevision` = `create_rev` (the write's revision on create, the stored
+/// incarnation's on update).
+fn at_rev<T: Resource>(json: &str, rev: Revision, create_rev: Revision) -> Result<T, ClientError> {
     let mut obj: T = crate::types::from_json(json).map_err(|e| bad(e.to_string()))?;
     obj.meta_mut().resource_version = rev;
+    obj.meta_mut().create_revision = create_rev;
     Ok(obj)
 }
 
@@ -828,7 +831,7 @@ impl Server {
             ClientError::Api(Error::Conflict { .. }) => ClientError::Api(Error::AlreadyExists),
             e => e,
         })?;
-        at_rev(&json, rev)
+        at_rev(&json, rev, rev)
     }
 
     async fn update<T: Resource>(&self, obj: T, audit: Audit) -> Result<T, ClientError> {
@@ -868,6 +871,7 @@ impl Server {
             let actual = stored.meta().resource_version;
             return Err(ClientError::Api(Error::Conflict { actual }));
         }
+        let create_rev = stored.meta().create_revision;
         let merged = merge_update(how, &stored, obj).map_err(ClientError::Api)?;
         let json = to_canonical_json(&merged);
         let write = Write::put(merged, audit, now_ms()).map_err(ClientError::Api)?;
@@ -875,7 +879,7 @@ impl Server {
             ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
             e => e,
         })?;
-        at_rev(&json, rev)
+        at_rev(&json, rev, create_rev)
     }
 
     /// Bind Pod `pod_name` as `req` says; atomic in both modes (see [`Api::bind`]).
