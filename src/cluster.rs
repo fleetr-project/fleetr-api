@@ -48,7 +48,7 @@
 use crate::api::{check_audit, check_write, key, split_key, Audit, Error, Resource};
 use crate::types::to_canonical_json;
 use crate::types::Kind;
-use fleetr_raft::{Index, Input, Message, NodeId, Term};
+use fleetr_raft::{Index, Input, Message, NodeId, Role, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
 use fleetr_store::{AuditQuery, AuditSegment, Command, MemAudit, Revision, Store, TxnOp};
 use std::collections::BTreeMap;
@@ -516,6 +516,9 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     reads: BTreeMap<ReqId, PendingRead>,
     /// Leader side: proposals by log index, and ReadIndex contexts.
     proposals: BTreeMap<Index, Proposal>,
+    /// History compaction this leader proposed but has not applied yet
+    /// ([`Member::compact_history`]); while set, further calls propose nothing.
+    compaction: Option<Revision>,
     read_ctx: BTreeMap<u64, (NodeId, ReqId)>,
 }
 
@@ -532,6 +535,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             writes: BTreeMap::new(),
             reads: BTreeMap::new(),
             proposals: BTreeMap::new(),
+            compaction: None,
             read_ctx: BTreeMap::new(),
         }
     }
@@ -613,6 +617,50 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             self.writes.remove(&req);
             out.writes.push((req, Err(Error::Expired)));
         }
+    }
+
+    /// Propose dropping MVCC history older than `rev` (`Command::Compact`), so every
+    /// member's `compacted_revision` advances and reads below `rev` fail explicitly
+    /// instead of answering from retained history. Leader only: a non-leader, a `rev`
+    /// at or below the already-compacted revision, and a `rev` past the current
+    /// revision all propose nothing and return an empty [`Out`]. While a compaction
+    /// proposal is still unapplied, further calls also propose nothing, so a host
+    /// calling this every tick cannot flood the log with `Compact` entries; the next
+    /// call after it applies may propose a newer `rev`. Audit records of the dropped
+    /// revisions are archived by each replica before it applies the command, so audit
+    /// answers do not change. The host routes the returned messages like any other.
+    pub fn compact_history(&mut self, rev: Revision) -> io::Result<Out> {
+        let mut out = Out::default();
+        let store = self.store();
+        if self.replica.node().role() != Role::Leader
+            || self.compaction.is_some()
+            || rev <= store.compacted_revision()
+            || rev > store.current_revision()
+        {
+            return Ok(out);
+        }
+        let ready = self.replica.propose(&Command::Compact { rev })?;
+        if ready.proposed.is_some() {
+            self.compaction = Some(rev);
+        }
+        self.absorb(ready, &mut out);
+        Ok(out)
+    }
+
+    /// Snapshot the local store at the applied index and truncate the Raft log up to
+    /// it, bounding the WAL this member keeps on disk. Local to this member (leader
+    /// and followers alike); it changes no readable state, and a lagging follower can
+    /// still be caught up from the leader's snapshot. A no-op when nothing is applied
+    /// or the log is already empty. The host routes the returned messages like any
+    /// other (a leader's snapshot may be sent to a lagging follower).
+    pub fn compact_log(&mut self) -> io::Result<Out> {
+        let mut out = Out::default();
+        if self.replica.applied() == 0 || self.replica.node().log().is_empty() {
+            return Ok(out);
+        }
+        let ready = self.replica.compact()?;
+        self.absorb(ready, &mut out);
+        Ok(out)
     }
 
     pub fn receive(&mut self, env: Envelope) -> io::Result<Out> {
@@ -749,6 +797,16 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// Carry out a replica step's output: send its messages, answer the proposals and
     /// reads it completed.
     fn absorb(&mut self, ready: Ready, out: &mut Out) {
+        // A compaction proposal is settled once it applied here; losing leadership
+        // also clears it, since the entry may never commit and a later leader (this
+        // node re-elected, or another) must be free to propose its own. A stale entry
+        // that does commit later is harmless: the store refuses a `rev` it has
+        // already compacted past.
+        if self.compaction.is_some_and(|rev| {
+            rev <= self.store().compacted_revision() || self.replica.node().role() != Role::Leader
+        }) {
+            self.compaction = None;
+        }
         for m in ready.messages {
             let to = m.to;
             out.messages.push(self.envelope(to, Body::Raft(m)));
@@ -1319,5 +1377,160 @@ mod tests {
                 .collect();
             let _ = Envelope::decode(&junk);
         }
+    }
+
+    /// Three members with manual message delivery (no faults).
+    fn three() -> Vec<Member<MemWal>> {
+        (1..=3)
+            .map(|id| {
+                let cfg = Config {
+                    id,
+                    voters: vec![1, 2, 3],
+                    election_ticks: 3,
+                    heartbeat_ticks: 1,
+                    seed: id * 2 + 1,
+                };
+                Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 0)
+            })
+            .collect()
+    }
+
+    /// Deliver every message in `outs`, recursively, without ticking.
+    fn deliver(ms: &mut [Member<MemWal>], outs: Vec<Out>) {
+        let mut queue: Vec<Envelope> = outs.into_iter().flat_map(|o| o.messages).collect();
+        while let Some(env) = queue.pop() {
+            let to = (env.to - 1) as usize;
+            let out = ms[to].receive(env).unwrap();
+            queue.extend(out.messages);
+        }
+    }
+
+    /// Tick and deliver until `done` holds for every member (bounded).
+    fn settle(ms: &mut [Member<MemWal>], done: impl Fn(&Member<MemWal>) -> bool) {
+        for _ in 0..200 {
+            if ms.iter().all(&done) {
+                return;
+            }
+            let outs: Vec<Out> = ms.iter_mut().map(|m| m.tick().unwrap()).collect();
+            deliver(ms, outs);
+        }
+        panic!("members did not settle");
+    }
+
+    fn leader(ms: &[Member<MemWal>]) -> usize {
+        ms.iter()
+            .position(|m| m.replica().node().role() == Role::Leader)
+            .expect("a leader")
+    }
+
+    #[test]
+    fn leader_history_compaction_advances_every_member_and_keeps_audit() {
+        let mut ms = three();
+        settle(&mut ms, |m| m.replica().node().leader().is_some());
+        // Five lease-style rewrites of one key, revisions 1..=5.
+        for rev in 0..5 {
+            let l = leader(&ms);
+            let (_, out) = ms[l].submit(w(rev, &format!("v{rev}"))).unwrap();
+            deliver(&mut ms, vec![out]);
+            settle(&mut ms, |m| m.store().current_revision() == rev + 1);
+        }
+        let l = leader(&ms);
+        let out = ms[l].compact_history(4).unwrap();
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| m.store().compacted_revision() == 4);
+        for m in &ms {
+            // Below the window: an explicit error, never a silent empty read.
+            let key = crate::api::key(crate::types::Kind::Lease, "k");
+            assert_eq!(
+                m.store().get(&key, Some(2)),
+                Err(fleetr_store::Error::Compacted { compacted: 4 })
+            );
+            // Inside the window the retained state still answers.
+            assert!(m.store().get(&key, Some(4)).unwrap().is_some());
+            assert!(m.store().get(&key, None).unwrap().is_some());
+            // Audit of compacted revisions was archived, not dropped.
+            let recs = m.replica().audit(&AuditQuery::default());
+            let revs: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
+            assert_eq!(revs, vec![1, 2, 3, 4, 5], "member {}", m.id());
+        }
+    }
+
+    #[test]
+    fn history_compaction_is_leader_only_and_never_floods_the_log() {
+        let mut ms = three();
+        settle(&mut ms, |m| m.replica().node().leader().is_some());
+        let l = leader(&ms);
+        let (_, out) = ms[l].submit(w(0, "x")).unwrap();
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| m.store().current_revision() == 1);
+        let (_, out) = ms[l].submit(w(1, "y")).unwrap();
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| m.store().current_revision() == 2);
+
+        // A follower proposes nothing.
+        let f = (0..3).find(|&i| i != l).unwrap();
+        let out = ms[f].compact_history(2).unwrap();
+        assert!(out.messages.is_empty());
+        assert_eq!(ms[f].store().compacted_revision(), 0);
+
+        // The leader proposes once; repeats while it is unapplied (messages not
+        // delivered) add no further Compact entries, whatever rev they ask for.
+        let first = ms[l].compact_history(2).unwrap();
+        assert!(!first.messages.is_empty(), "the proposal must replicate");
+        for _ in 0..5 {
+            let out = ms[l].compact_history(2).unwrap();
+            assert!(out.messages.is_empty());
+        }
+        let compacts = ms[l]
+            .replica()
+            .node()
+            .log()
+            .iter()
+            .filter(|e| matches!(Command::decode(&e.data), Some(Command::Compact { .. })))
+            .count();
+        assert_eq!(compacts, 1);
+        // Out-of-range revs are no-ops too (checked after the pending one settles).
+        deliver(&mut ms, vec![first]);
+        settle(&mut ms, |m| m.store().compacted_revision() == 2);
+        let l = leader(&ms);
+        assert!(ms[l].compact_history(2).unwrap().messages.is_empty());
+        assert!(ms[l].compact_history(99).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn log_compaction_truncates_the_log_and_keeps_state_and_writes() {
+        let cfg = Config {
+            id: 1,
+            voters: vec![1],
+            election_ticks: 3,
+            heartbeat_ticks: 1,
+            seed: 1,
+        };
+        let mut m = Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 0);
+        while m.replica().node().role() != Role::Leader {
+            m.tick().unwrap();
+        }
+        for rev in 0..5 {
+            let (_, out) = m.submit(w(rev, &format!("v{rev}"))).unwrap();
+            assert_eq!(out.writes[0].1, Ok(rev + 1));
+        }
+        assert!(!m.replica().node().log().is_empty());
+        let applied = m.replica().applied();
+        m.compact_log().unwrap();
+        assert!(m.replica().node().log().is_empty(), "log truncated");
+        assert_eq!(
+            m.replica().node().snapshot().map(|s| s.index),
+            Some(applied)
+        );
+        // State intact and the next write still lands.
+        assert_eq!(m.store().current_revision(), 5);
+        let (_, out) = m.submit(w(5, "v5")).unwrap();
+        assert_eq!(out.writes[0].1, Ok(6));
+        // A second call with a one-entry log still works; an empty log is a no-op
+        // only after truncating that entry.
+        m.compact_log().unwrap();
+        assert!(m.replica().node().log().is_empty());
+        let out = m.compact_log().unwrap();
+        assert!(out.messages.is_empty());
     }
 }
