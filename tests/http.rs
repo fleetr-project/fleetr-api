@@ -1161,3 +1161,143 @@ async fn bind_route_is_pod_only_and_not_open_to_agents() {
         .await
         .unwrap();
 }
+
+/// Records every fetch and answers with a scripted result, so tests see exactly
+/// which (node, address, pod) the route resolved.
+#[derive(Default)]
+struct StubFetcher {
+    calls: std::sync::Mutex<Vec<(String, String, String)>>,
+    answer: std::sync::Mutex<Option<Result<String, String>>>,
+}
+
+impl fleetr_api::http::LogFetcher for StubFetcher {
+    fn fetch<'a>(
+        &'a self,
+        node: &'a str,
+        address: &'a str,
+        pod: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+    {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((node.into(), address.into(), pod.into()));
+        let answer = self
+            .answer
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Ok("hello from the container\n".into()));
+        Box::pin(async move { answer })
+    }
+}
+
+/// A Node `n1` whose agent registered `address` (or none) and a Pod `p1` bound to it.
+async fn bound_pod(c: &Cluster, address: Option<&str>) {
+    let admin = c.client("admin");
+    let mut n = admin.create(&node("n1"), None).await.unwrap();
+    if let Some(addr) = address {
+        n.status.log_address = Some(addr.into());
+        n = admin.update_status(&n, Some("ready")).await.unwrap();
+    }
+    let p = admin.create(&pod("p1", "img"), None).await.unwrap();
+    admin
+        .bind(
+            "p1",
+            p.metadata.resource_version,
+            "n1",
+            n.metadata.resource_version,
+            Some("schedule"),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pod_logs_route_fetches_from_the_bound_nodes_agent() {
+    let c = start().await;
+    let fetcher = Arc::new(StubFetcher::default());
+    c.server.set_log_fetcher(fetcher.clone());
+    bound_pod(&c, Some("127.0.0.1:7443")).await;
+    let admin = c.client("admin");
+    let before = admin.health().await.unwrap().revision;
+
+    assert_eq!(
+        admin.pod_logs("p1").await.unwrap(),
+        "hello from the container\n"
+    );
+    // The route resolved Pod -> Node -> registered address, exactly once.
+    assert_eq!(
+        *fetcher.calls.lock().unwrap(),
+        [("n1".into(), "127.0.0.1:7443".into(), "p1".into())]
+    );
+    // Read-only: no revision consumed.
+    assert_eq!(admin.health().await.unwrap().revision, before);
+}
+
+#[tokio::test]
+async fn pod_logs_errors_are_distinct_and_never_fetch() {
+    let c = start().await;
+    let fetcher = Arc::new(StubFetcher::default());
+    let admin = c.client("admin");
+
+    // No fetcher installed yet: Unavailable naming that, even for a missing Pod.
+    let err = admin.pod_logs("ghost").await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("no log fetcher")),
+        "{err:?}"
+    );
+    c.server.set_log_fetcher(fetcher.clone());
+
+    // Unknown Pod: NotFound.
+    assert_eq!(
+        admin.pod_logs("ghost").await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+    // Unscheduled Pod: distinct Unavailable.
+    admin.create(&pod("pending", "img"), None).await.unwrap();
+    let err = admin.pod_logs("pending").await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("not scheduled")),
+        "{err:?}"
+    );
+    // Bound, but the Node registered no log address.
+    bound_pod(&c, None).await;
+    let err = admin.pod_logs("p1").await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("no log address") || m.contains("not registered a log address")),
+        "{err:?}"
+    );
+    assert!(
+        fetcher.calls.lock().unwrap().is_empty(),
+        "no fetch attempted"
+    );
+
+    // A failed fetch surfaces its reason with the Pod, Node and address.
+    let mut n: Node = admin.get("n1", At::Latest).await.unwrap();
+    n.status.log_address = Some("127.0.0.1:7443".into());
+    admin.update_status(&n, Some("ready")).await.unwrap();
+    *fetcher.answer.lock().unwrap() = Some(Err("logs already reclaimed".into()));
+    let err = admin.pod_logs("p1").await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m)
+            if m.contains("Pod p1") && m.contains("Node n1")
+                && m.contains("127.0.0.1:7443") && m.contains("logs already reclaimed")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pod_logs_route_is_admin_only() {
+    let c = start().await;
+    let fetcher = Arc::new(StubFetcher::default());
+    c.server.set_log_fetcher(fetcher.clone());
+    bound_pod(&c, Some("127.0.0.1:7443")).await;
+    forbidden(c.client("agent-a").pod_logs("p1").await);
+    forbidden(c.client("node-1").pod_logs("p1").await);
+    assert!(
+        fetcher.calls.lock().unwrap().is_empty(),
+        "no fetch attempted"
+    );
+    assert!(c.client("admin").pod_logs("p1").await.is_ok());
+}

@@ -20,6 +20,13 @@
 //!   both take `?rev=N` or `?time=MS` (ms since the Unix epoch) for time travel.
 //! - `GET /v1/watch?from=N[&kind=Kind]` streams one JSON [`WatchLine`] per line.
 //! - `POST /v1/audit` with an [`AuditFilter`] body returns `[AuditEntry]`.
+//! - `GET /v1/Pod/{name}/logs` returns `{"logs": "..."}`: the Pod's container output,
+//!   fetched from the agent of the Node the Pod is bound to. The fetch itself is the
+//!   host-installed [`LogFetcher`] ([`Server::set_log_fetcher`]; this crate cannot dial
+//!   agents); without one the route answers `Unavailable` (503). The agent's address is
+//!   `Node.status.logAddress`, which the agent registers itself. An unknown Pod is 404;
+//!   an unscheduled Pod, a Node with no registered log address, and a failed fetch
+//!   (agent unreachable, logs already reclaimed) are distinct `Unavailable` messages.
 //! - `POST /v1/plan` with a [`PlanRequest`] body returns a [`PlanResponse`]: what the
 //!   controllers would do if the proposed objects were applied. Strictly read-only: it
 //!   writes nothing and adds no audit entry. The plan is computed by the [`Planner`] the
@@ -57,6 +64,7 @@
 //! | `PUT .../status` | all kinds | Pod, Node, Deployment | Pod, its own Node |
 //! | delete | all kinds | Pod | no |
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
+//! | `GET /v1/Pod/{name}/logs` | yes | no | no |
 //!
 //! The Node row follows what the control loop in `fleetr/src/server.rs` does today (list
 //! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update or the bind route, mark a Node not ready).
@@ -97,6 +105,7 @@ use rustls::{ClientConfig, ServerConfig};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -302,6 +311,7 @@ pub struct Server {
     core: Mutex<Core>,
     rev: watch::Sender<Revision>,
     planner: Mutex<Option<Arc<dyn Planner>>>,
+    log_fetcher: Mutex<Option<Arc<dyn LogFetcher>>>,
 }
 
 type Resp = Response<BoxBody<Bytes, Infallible>>;
@@ -387,6 +397,9 @@ fn authorize(
             forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
         }
         (&Method::POST, ["v1", "audit"]) => forbidden(format!("{who} may not read the audit log")),
+        (&Method::GET, ["v1", "Pod", name, "logs"]) => {
+            forbidden(format!("{who} may not read the logs of Pod {name}"))
+        }
         (&Method::POST, ["v1", "Pod", name, "bind"]) => {
             if role == Role::Node {
                 Ok(())
@@ -633,6 +646,7 @@ impl Server {
             core: Mutex::new(Core::Local(api)),
             rev: watch::Sender::new(rev),
             planner: Mutex::new(None),
+            log_fetcher: Mutex::new(None),
         })
     }
 
@@ -653,12 +667,63 @@ impl Server {
             })),
             rev: watch::Sender::new(rev),
             planner: Mutex::new(None),
+            log_fetcher: Mutex::new(None),
         })
     }
 
     /// Install the dry-run planner behind `POST /v1/plan`, replacing any earlier one.
     pub fn set_planner(&self, planner: Arc<dyn Planner>) {
         *self.planner.lock().unwrap_or_else(|e| e.into_inner()) = Some(planner);
+    }
+
+    /// Install the agent log fetcher behind `GET /v1/Pod/{name}/logs`, replacing any
+    /// earlier one.
+    pub fn set_log_fetcher(&self, fetcher: Arc<dyn LogFetcher>) {
+        *self.log_fetcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+    }
+
+    /// The container output of Pod `name`, fetched from its Node's agent. Read-only:
+    /// Pod and Node are read at one linearizable point and nothing is written.
+    async fn pod_logs(&self, name: &str) -> Result<PodLogs, ClientError> {
+        let fetcher = self
+            .log_fetcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                ClientError::Unavailable("no log fetcher installed on this server".into())
+            })?;
+        let at = self.read_point().await?;
+        let pod: Pod = self.read(|r| r.get(name, at)).map_err(ClientError::Api)?;
+        let Some(node_name) = pod.spec.node_name else {
+            return Err(ClientError::Unavailable(format!(
+                "Pod {name} is not scheduled yet: no Node holds its logs"
+            )));
+        };
+        let node: Node = match self.read(|r| r.get(&node_name, at)) {
+            Ok(n) => n,
+            Err(Error::NotFound) => {
+                return Err(ClientError::Unavailable(format!(
+                    "Pod {name} is bound to Node {node_name}, which does not exist"
+                )))
+            }
+            Err(e) => return Err(ClientError::Api(e)),
+        };
+        let Some(address) = node.status.log_address else {
+            return Err(ClientError::Unavailable(format!(
+                "Node {node_name} has not registered a log address: \
+                 its agent may be down or predate Pod log serving"
+            )));
+        };
+        let logs = fetcher
+            .fetch(&node_name, &address, name)
+            .await
+            .map_err(|e| {
+                ClientError::Unavailable(format!(
+                    "fetching logs of Pod {name} from Node {node_name} at {address}: {e}"
+                ))
+            })?;
+        Ok(PodLogs { logs })
     }
 
     /// Dry run: validate `req`, read one consistent snapshot and hand both to the planner.
@@ -1087,6 +1152,9 @@ impl Server {
                 Ok(json_resp(StatusCode::OK, &self.plan(&req).await?))
             }
             (&Method::GET, ["v1", "watch"]) => self.watch(&query),
+            (&Method::GET, ["v1", "Pod", name, "logs"]) => {
+                Ok(json_resp(StatusCode::OK, &self.pod_logs(name).await?))
+            }
             (&Method::POST, ["v1", "audit"]) => {
                 let f: AuditFilter =
                     serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
@@ -1300,6 +1368,27 @@ pub struct PlanResponse {
 /// and a snapshot by shared reference and has no store handle, so it cannot write.
 pub trait Planner: Send + Sync {
     fn plan(&self, snapshot: &Snapshot, proposed: &PlanRequest) -> Plan;
+}
+
+/// Body of a `GET /v1/Pod/{name}/logs` answer: the Pod's whole container output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodLogs {
+    pub logs: String,
+}
+
+/// The agent log fetcher the host installs with [`Server::set_log_fetcher`]: given the
+/// Node a Pod is bound to, the log address its agent registered in
+/// `Node.status.logAddress`, and the Pod name, return the Pod's container output.
+/// An `Err` message should say why in terms a `ctl logs` user can act on (agent
+/// unreachable, logs already reclaimed, ...); the route wraps it with the Pod, Node
+/// and address and answers `Unavailable`.
+pub trait LogFetcher: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        node: &'a str,
+        address: &'a str,
+        pod: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 }
 
 /// Body of `GET /healthz`.
@@ -1551,6 +1640,20 @@ impl Client {
         self.call(Method::POST, "/v1/plan", None, body).await
     }
 
+    /// The container output of Pod `pod`, served through the API from its Node's agent
+    /// (`GET /v1/Pod/{pod}/logs`).
+    pub async fn pod_logs(&self, pod: &str) -> Result<String, ClientError> {
+        let l: PodLogs = self
+            .call(
+                Method::GET,
+                &format!("/v1/Pod/{pod}/logs"),
+                None,
+                Vec::new(),
+            )
+            .await?;
+        Ok(l.logs)
+    }
+
     pub async fn audit(&self, f: &AuditFilter) -> Result<Vec<AuditEntry>, ClientError> {
         let body = serde_json::to_vec(f).map_err(|e| bad(e.to_string()))?;
         self.call(Method::POST, "/v1/audit", None, body).await
@@ -1644,6 +1747,9 @@ mod role_tests {
         assert!(ok("node-1", get, &["v1", "Volume"], "", ""));
         assert!(!ok("node-1", get, &["v1", "Pod"], "time=3", ""));
         assert!(ok("admin", get, &["v1", "Pod"], "time=3", ""));
+        assert!(ok("admin", get, &["v1", "Pod", "p", "logs"], "", ""));
+        assert!(!ok("agent-a", get, &["v1", "Pod", "p", "logs"], "", ""));
+        assert!(!ok("node-1", get, &["v1", "Pod", "p", "logs"], "", ""));
         let post = &Method::POST;
         assert!(ok(
             "agent-a",

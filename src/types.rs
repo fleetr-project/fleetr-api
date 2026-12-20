@@ -124,6 +124,12 @@ pub struct NodeSpec {
 pub struct NodeStatus {
     #[serde(default)]
     pub ready: bool,
+    /// Where the Node's agent serves Pod log segments (`IP:port`), registered by the
+    /// agent itself; `None` until it does. The API's Pod log route dials it through
+    /// the host-installed fetcher. Serialized as `null` when absent, like
+    /// `ObjectMeta::owner`, so the KCL schema probe sees the field as omittable.
+    #[serde(default)]
+    pub log_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +342,8 @@ pub enum Reason {
     InvalidPort,
     /// HTTP probe paths must start with `/`.
     InvalidPath(String),
+    /// Not a socket address (`IP:port`).
+    InvalidAddress(String),
     /// Selector label missing from (or different in) the Pod template.
     SelectorMismatch(String),
     SelfDependency,
@@ -581,6 +589,11 @@ impl Node {
         let mut e = Errors(Vec::new());
         validate_meta(&mut e, Kind::Node, &self.metadata);
         e.resources("spec.capacity", &self.spec.capacity);
+        if let Some(addr) = &self.status.log_address {
+            if addr.parse::<std::net::SocketAddr>().is_err() {
+                e.push("status.logAddress", Reason::InvalidAddress(addr.clone()));
+            }
+        }
         e.finish()
     }
 }
@@ -1196,7 +1209,10 @@ mod tests {
                 },
                 unschedulable: true,
             },
-            status: NodeStatus { ready: true },
+            status: NodeStatus {
+                ready: true,
+                log_address: None,
+            },
         };
         fn check<T>(v: &T)
         where
@@ -1216,6 +1232,31 @@ mod tests {
         check(&node);
     }
 
+    /// `logAddress` round-trips, is always serialized (null when absent, so the
+    /// KCL probe sees it), and must be a socket address when present. Fails if the
+    /// field is dropped, skip-serialized, or unvalidated.
+    #[test]
+    fn node_log_address_round_trips_and_must_be_a_socket_address() {
+        let mut n = Node {
+            metadata: meta("n1"),
+            ..Default::default()
+        };
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""logAddress":null"#), "{json}");
+        n.status.log_address = Some("127.0.0.1:7443".into());
+        assert!(n.validate().is_ok());
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""logAddress":"127.0.0.1:7443""#), "{json}");
+        assert_eq!(from_json::<Node>(&json).unwrap(), n);
+        for bad in ["", "agent-a", "127.0.0.1", "127.0.0.1:notaport"] {
+            n.status.log_address = Some(bad.into());
+            let err = n.validate().unwrap_err();
+            assert_eq!(err.len(), 1, "{bad}: {err:?}");
+            assert_eq!(err[0].path, "status.logAddress");
+            assert_eq!(err[0].reason, Reason::InvalidAddress(bad.into()));
+        }
+    }
+
     #[test]
     fn canonical_form_is_independent_of_input_order_and_defaults() {
         // Keys out of order, optional fields omitted.
@@ -1223,13 +1264,13 @@ mod tests {
                     "metadata":{"labels":{"z":"1","a":"2"},"name":"n1"}}"#;
         let b = r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,
                     "dependsOn":[]},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},
-                    "unschedulable":false},"status":{"ready":false}}"#;
+                    "unschedulable":false},"status":{"ready":false,"logAddress":null}}"#;
         let a: Node = from_json(a).unwrap();
         let b: Node = from_json(b).unwrap();
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null}}"#
         );
     }
 
@@ -1361,7 +1402,10 @@ mod tests {
                 },
                 unschedulable: true,
             },
-            status: NodeStatus { ready: true },
+            status: NodeStatus {
+                ready: true,
+                log_address: None,
+            },
         };
         assert_unknown_fields_rejected(
             &node,
