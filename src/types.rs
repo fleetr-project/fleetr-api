@@ -155,6 +155,14 @@ pub struct PodSpec {
     /// Names of VolumeClaims in the same namespace that this Pod mounts (no duplicates).
     #[serde(default)]
     pub volume_claims: Vec<String>,
+    /// Share the host network namespace instead of a per-Pod netns
+    /// (docs/networking.md in fleetr, decided by fleetr#120): no Pod IP,
+    /// no resolver injection, probes dial 127.0.0.1, and the Pod can bind
+    /// host ports — the documented risk this opt-in accepts. Default
+    /// `false`; the agent honours it once fleetr-runtime#29 flips Pods to
+    /// their own netns.
+    #[serde(default)]
+    pub host_network: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,6 +945,7 @@ mod tests {
                         node_name: None,
                         node_selector: labels(&[("disk", "ssd")]),
                         volume_claims: vec!["data".into()],
+                        host_network: false,
                     },
                 },
             },
@@ -1365,6 +1374,7 @@ mod tests {
                 node_name: Some("n".into()),
                 node_selector: labels(&[("disk", "ssd")]),
                 volume_claims: vec!["data".into()],
+                host_network: false,
             },
             status: PodStatus {
                 phase: PodPhase::Running,
@@ -1515,7 +1525,7 @@ mod tests {
 
     #[test]
     fn node_selector_json_round_trip() {
-        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"},"volumeClaims":[]}"#;
+        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"},"volumeClaims":[],"hostNetwork":false}"#;
         let spec: PodSpec = serde_json::from_str(json).unwrap();
         assert_eq!(
             spec.node_selector,
@@ -1529,6 +1539,25 @@ mod tests {
         assert!(serde_json::to_string(&bare)
             .unwrap()
             .contains(r#""nodeSelector":{}"#));
+    }
+
+    /// fleetr-runtime#28 companion: `hostNetwork` defaults to `false`
+    /// (per-Pod netns) and round-trips when opted in.
+    #[test]
+    fn host_network_defaults_false_and_round_trips() {
+        let bare: PodSpec = serde_json::from_str(r#"{"containers":[]}"#).unwrap();
+        assert!(!bare.host_network);
+        // Serialized even when false, like the other defaulted fields, so
+        // the generated KCL schema keeps it omittable.
+        assert!(serde_json::to_string(&bare)
+            .unwrap()
+            .contains(r#""hostNetwork":false"#));
+        let opted: PodSpec =
+            serde_json::from_str(r#"{"containers":[],"hostNetwork":true}"#).unwrap();
+        assert!(opted.host_network);
+        assert!(serde_json::to_string(&opted)
+            .unwrap()
+            .contains(r#""hostNetwork":true"#));
     }
 
     #[test]
