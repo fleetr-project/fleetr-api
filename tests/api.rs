@@ -1171,6 +1171,31 @@ mod ownership {
     }
 
     #[test]
+    fn pod_cidr_survives_create_and_spec_writes_but_in_process_status_sets_it() {
+        // Over HTTP only Admin/Node-role status writes may set `status.podCidr`
+        // (see the http/cluster_http ownership scenarios); the in-process Api is
+        // trusted, so its status write may. Create and spec writes never can.
+        let mut api = Api::new();
+        let mut forged = node("n");
+        forged.status.pod_cidr = Some("10.42.9.0/24".into());
+        let created = api.create(forged, who("mallory")).unwrap();
+        assert_eq!(created.status.pod_cidr, None);
+
+        let mut alloc = created.clone();
+        alloc.status.pod_cidr = Some("10.42.1.0/24".into());
+        let allocated = api.update_status(alloc, who("ctrl")).unwrap();
+        assert_eq!(allocated.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+
+        let mut spec = allocated.clone();
+        spec.spec.unschedulable = true;
+        spec.status.pod_cidr = Some("10.42.9.0/24".into());
+        let after = api.update(spec, who("mallory")).unwrap();
+        assert!(after.spec.unschedulable);
+        assert_eq!(after.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+        assert_eq!(api.get::<Node>("n", None).unwrap(), after);
+    }
+
+    #[test]
     fn node_name_changes_only_through_bind() {
         let mut api = Api::new();
         let n = api.create(node("n1"), who("admin")).unwrap();

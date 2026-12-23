@@ -24,8 +24,8 @@
 //!
 //! | Kind | spec (client) | status (agent/controller) | server-owned |
 //! |------|---------------|---------------------------|--------------|
-//! | Node | `spec` | `status.ready` | `resourceVersion`, `createRevision` |
-//! | Pod | `spec`, except `nodeName` | `status.{phase,ready}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
+//! | Node | `spec` | `status.{ready,logAddress}` | `resourceVersion`, `createRevision`, `status.podCidr` (Admin/Node-role status writes only) |
+//! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
 //! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision` |
 //! | Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
 //!
@@ -37,11 +37,19 @@
 //!   the stored values, else the write fails with [`Error::Invalid`] (`Reason::Immutable`).
 //! * **Status update** ([`Api::update_status`], `PUT /v1/{Kind}/{name}/status`) stores the
 //!   submitted `status` onto the stored object and keeps its spec and metadata; the
-//!   submitted spec is ignored. Spec-only kinds fail with [`Error::Rejected`].
+//!   submitted spec is ignored. Spec-only kinds fail with [`Error::Rejected`]. A
+//!   server-owned status field (a Node's `status.podCidr`, the slice the controller
+//!   allocated it) is the exception: unless the caller may set server-owned fields —
+//!   over HTTP only Admin/Node-role identities may, so an agent cannot forge or erase
+//!   its own slice — the stored value is carried over and the submitted one silently
+//!   ignored, like `createRevision` on writes.
 //! * Both update paths keep the CAS rule: `resourceVersion` must be the stored version, and
 //!   the carried-over fields are those of exactly that version.
 //!
-//! Who may call the status path is not decided here (see the authorization Issue).
+//! Who may call the status path is decided by the HTTP layer's role matrix; this layer
+//! only takes the resulting `may_set_server_owned` flag on the crate-internal update
+//! path. The public in-process [`Api::update`]/[`Api::update_status`] pass `true`:
+//! in-process callers are trusted, as with authorization generally.
 
 use crate::types::{
     from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, Reason,
@@ -65,6 +73,10 @@ pub trait Resource: Serialize + DeserializeOwned + Clone {
     fn reset_status(&mut self);
     /// Replace `status` with `other`'s; no-op for spec-only kinds.
     fn take_status_from(&mut self, other: &Self);
+    /// Restore the server-owned status fields (a Node's `status.podCidr`) from
+    /// `stored`, discarding whatever a status write submitted for them. Only a
+    /// caller that may set server-owned fields skips this; see the module docs.
+    fn carry_server_owned_status(&mut self, _stored: &Self) {}
     /// Fields other than `metadata.owner` that an update may not change from `stored`.
     fn immutable_changes(&self, stored: &Self) -> Vec<ValidationError>;
 }
@@ -85,7 +97,8 @@ macro_rules! resource {
         $s.status = $o.status.clone()
     };
     (@status $s:ident, take $o:ident, false) => {};
-    ($t:ty, $k:expr, $has_status:tt, |$new:ident, $old:ident| $imm:expr) => {
+    ($t:ty, $k:expr, $has_status:tt, |$new:ident, $old:ident| $imm:expr,
+     |$cnew:ident, $cold:ident| $carry:expr) => {
         impl Resource for $t {
             const KIND: Kind = $k;
             const HAS_STATUS: bool = $has_status;
@@ -108,27 +121,57 @@ macro_rules! resource {
                 let ($new, $old) = (self, stored);
                 $imm
             }
+            fn carry_server_owned_status(&mut self, stored: &Self) {
+                let ($cnew, $cold) = (self, stored);
+                $carry
+            }
         }
     };
 }
-resource!(Node, Kind::Node, true, |_n, _o| Vec::new());
-resource!(Pod, Kind::Pod, true, |n, o| {
-    if n.spec.node_name != o.spec.node_name {
-        vec![immutable("spec.nodeName")]
-    } else {
-        Vec::new()
-    }
+resource!(Node, Kind::Node, true, |_n, _o| Vec::new(), |n, o| {
+    n.status.pod_cidr = o.status.pod_cidr.clone()
 });
-resource!(Deployment, Kind::Deployment, true, |n, o| {
-    if n.spec.selector != o.spec.selector {
-        vec![immutable("spec.selector")]
-    } else {
-        Vec::new()
-    }
-});
-resource!(Lease, Kind::Lease, false, |_n, _o| Vec::new());
-resource!(Volume, Kind::Volume, false, |_n, _o| Vec::new());
-resource!(VolumeClaim, Kind::VolumeClaim, false, |_n, _o| Vec::new());
+resource!(
+    Pod,
+    Kind::Pod,
+    true,
+    |n, o| {
+        if n.spec.node_name != o.spec.node_name {
+            vec![immutable("spec.nodeName")]
+        } else {
+            Vec::new()
+        }
+    },
+    |_n, _o| {}
+);
+resource!(
+    Deployment,
+    Kind::Deployment,
+    true,
+    |n, o| {
+        if n.spec.selector != o.spec.selector {
+            vec![immutable("spec.selector")]
+        } else {
+            Vec::new()
+        }
+    },
+    |_n, _o| {}
+);
+resource!(Lease, Kind::Lease, false, |_n, _o| Vec::new(), |_n, _o| {});
+resource!(
+    Volume,
+    Kind::Volume,
+    false,
+    |_n, _o| Vec::new(),
+    |_n, _o| {}
+);
+resource!(
+    VolumeClaim,
+    Kind::VolumeClaim,
+    false,
+    |_n, _o| Vec::new(),
+    |_n, _o| {}
+);
 
 /// Which part of an object an update writes (see the module docs on field ownership).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,11 +181,16 @@ pub(crate) enum UpdateKind {
 }
 
 /// The object an update of kind `how` stores, given the `stored` object at the version the
-/// caller's `resourceVersion` names and the submitted `new`.
+/// caller's `resourceVersion` names and the submitted `new`. On a status update,
+/// `may_set_server_owned` says whether the caller may write server-owned status fields
+/// (a Node's `status.podCidr`); when it may not, the stored values are carried over and
+/// the submitted ones silently ignored. A spec update always carries the whole stored
+/// status, so the flag does not matter there.
 pub(crate) fn merge_update<T: Resource>(
     how: UpdateKind,
     stored: &T,
     mut new: T,
+    may_set_server_owned: bool,
 ) -> Result<T, Error> {
     match how {
         UpdateKind::Spec => {
@@ -162,6 +210,9 @@ pub(crate) fn merge_update<T: Resource>(
             }
             let mut out = stored.clone();
             out.take_status_from(&new);
+            if !may_set_server_owned {
+                out.carry_server_owned_status(stored);
+            }
             Ok(out)
         }
     }
@@ -413,20 +464,25 @@ impl<A: AuditSegment> Api<A> {
     /// Replace an object's spec; `obj.metadata.resourceVersion` must equal the stored
     /// version. The stored status is kept and immutable fields must not change (module docs).
     pub fn update<T: Resource>(&mut self, obj: T, audit: Audit) -> Result<T, Error> {
-        self.update_as(UpdateKind::Spec, obj, audit)
+        // In-process callers are trusted (module docs), so server-owned status
+        // fields may be set; the HTTP layer passes the caller's role instead.
+        self.update_as(UpdateKind::Spec, obj, audit, true)
     }
 
     /// Replace an object's status, keeping its stored spec and metadata. Same CAS rule as
-    /// [`Api::update`]; spec-only kinds fail with [`Error::Rejected`].
+    /// [`Api::update`]; spec-only kinds fail with [`Error::Rejected`]. In-process callers
+    /// are trusted, so this may set server-owned status fields (a Node's
+    /// `status.podCidr`); the HTTP layer restricts that to Admin/Node-role identities.
     pub fn update_status<T: Resource>(&mut self, obj: T, audit: Audit) -> Result<T, Error> {
-        self.update_as(UpdateKind::Status, obj, audit)
+        self.update_as(UpdateKind::Status, obj, audit, true)
     }
 
-    fn update_as<T: Resource>(
+    pub(crate) fn update_as<T: Resource>(
         &mut self,
         how: UpdateKind,
         mut obj: T,
         audit: Audit,
+        may_set_server_owned: bool,
     ) -> Result<T, Error> {
         let expected = obj.meta().resource_version;
         if expected == 0 {
@@ -442,7 +498,7 @@ impl<A: AuditSegment> Api<A> {
             // A stale `expected` is left to the store's CAS, which reports the conflict.
             if kv.mod_rev == expected {
                 let old: T = decode(&kv.value, kv.mod_rev, kv.create_rev)?;
-                obj = merge_update(how, &old, obj)?;
+                obj = merge_update(how, &old, obj, may_set_server_owned)?;
             }
         }
         self.write(obj, expected, audit).map_err(|e| match e {

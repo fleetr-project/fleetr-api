@@ -364,6 +364,88 @@ async fn field_ownership_holds_when_writes_forward_through_raft() {
     field_ownership_scenario(&c.client("admin", 1), &c.client("agent", 2)).await;
 }
 
+/// `status.podCidr` is server-owned: only Admin/Node-role status writes set it.
+/// The agent's own status writes land `ready`/`logAddress` but cannot set, change
+/// or clear the slice, and neither create nor a spec update can forge it. Fails
+/// if a status write replaces the whole status unchecked.
+async fn pod_cidr_ownership_scenario(admin: &Client, agent: &Client, controller: &Client) {
+    let node = |name: &str| Node {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Create discards a forged slice (and the rest of the status).
+    let mut forged = node("agent-a");
+    forged.status.ready = true;
+    forged.status.pod_cidr = Some("10.42.9.0/24".into());
+    let v1 = agent.create(&forged, Some("register")).await.unwrap();
+    assert!(!v1.status.ready);
+    assert_eq!(v1.status.pod_cidr, None);
+
+    // The agent reports ready/logAddress; its forged slice is ignored.
+    let mut st = v1.clone();
+    st.status.ready = true;
+    st.status.log_address = Some("127.0.0.1:7443".into());
+    st.status.pod_cidr = Some("10.42.9.0/24".into());
+    let v2 = agent.update_status(&st, Some("ready")).await.unwrap();
+    assert!(v2.status.ready);
+    assert_eq!(v2.status.log_address.as_deref(), Some("127.0.0.1:7443"));
+    assert_eq!(v2.status.pod_cidr, None, "agent cannot set its own slice");
+
+    // The controller (Node role) allocates the slice.
+    let mut alloc = v2.clone();
+    alloc.status.pod_cidr = Some("10.42.1.0/24".into());
+    let v3 = controller
+        .update_status(&alloc, Some("allocate"))
+        .await
+        .unwrap();
+    assert_eq!(v3.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+    assert!(v3.status.ready);
+
+    // The agent can neither change nor clear it; the rest of its write lands.
+    let mut change = v3.clone();
+    change.status.log_address = Some("127.0.0.1:7444".into());
+    change.status.pod_cidr = Some("10.42.9.0/24".into());
+    let v4 = agent.update_status(&change, Some("ready")).await.unwrap();
+    assert_eq!(v4.status.log_address.as_deref(), Some("127.0.0.1:7444"));
+    assert_eq!(v4.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+    let mut clear = v4.clone();
+    clear.status.pod_cidr = None;
+    let v5 = agent.update_status(&clear, Some("ready")).await.unwrap();
+    assert_eq!(v5.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+
+    // A spec update cannot forge it either; the spec change itself lands.
+    let mut spec = v5.clone();
+    spec.spec.unschedulable = true;
+    spec.status.pod_cidr = Some("10.42.9.0/24".into());
+    let v6 = agent.update(&spec, Some("drain")).await.unwrap();
+    assert!(v6.spec.unschedulable);
+    assert_eq!(v6.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+
+    // Admin may reassign it.
+    let mut reassign = v6.clone();
+    reassign.status.pod_cidr = Some("10.42.2.0/24".into());
+    let v7 = admin
+        .update_status(&reassign, Some("allocate"))
+        .await
+        .unwrap();
+    assert_eq!(v7.status.pod_cidr.as_deref(), Some("10.42.2.0/24"));
+    assert_eq!(admin.get::<Node>("agent-a", At::Latest).await.unwrap(), v7);
+}
+
+#[tokio::test]
+async fn pod_cidr_is_server_owned_when_writes_forward_through_raft() {
+    let c = start().await;
+    pod_cidr_ownership_scenario(
+        &c.client("admin", 1),
+        &c.client("agent-a", 2),
+        &c.client("node-1", 3),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn replicated_bind_is_atomic_and_conflicts_like_the_single_node_api() {
     let c = start().await;
