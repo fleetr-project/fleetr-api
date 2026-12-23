@@ -130,6 +130,15 @@ pub struct NodeStatus {
     /// `ObjectMeta::owner`, so the KCL schema probe sees the field as omittable.
     #[serde(default)]
     pub log_address: Option<String>,
+    /// The server-allocated slice of the cluster Pod CIDR this Node's Pods draw
+    /// their IPs from (docs/networking.md in fleetr, decided by fleetr#120), as an
+    /// IPv4 CIDR such as `10.42.1.0/24`; `None` until the controller allocates
+    /// one. Server-owned: only Admin/Node-role status writes may set it (see the
+    /// field-ownership docs in `api`); the agent reads it and writes the rest of
+    /// the status around it. Serialized as `null` when absent, like
+    /// `log_address`, so the KCL schema probe sees the field as omittable.
+    #[serde(default)]
+    pub pod_cidr: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +195,14 @@ pub struct PodStatus {
     /// (see fleetr-project/fleetr-api#24).
     #[serde(default)]
     pub container_statuses: Vec<ContainerStatus>,
+    /// The Pod's IPv4 address, allocated by the Node's agent from the Node's
+    /// `status.podCidr` slice and written back here (docs/networking.md in
+    /// fleetr, decided by fleetr#120); `None` until the agent assigns one, and
+    /// for `hostNetwork` Pods, which have no Pod IP. Serialized as `null` when
+    /// absent, like `NodeStatus::log_address`, so the KCL schema probe sees the
+    /// field as omittable.
+    #[serde(default)]
+    pub pod_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,7 +367,8 @@ pub enum Reason {
     InvalidPort,
     /// HTTP probe paths must start with `/`.
     InvalidPath(String),
-    /// Not a socket address (`IP:port`).
+    /// Not a valid address for the field: a socket address (`IP:port`), an IPv4
+    /// CIDR, or an IPv4 address.
     InvalidAddress(String),
     /// Selector label missing from (or different in) the Pod template.
     SelectorMismatch(String),
@@ -465,6 +483,28 @@ impl Errors {
             Err(self.0)
         }
     }
+}
+
+/// Parse an IPv4 CIDR such as `10.42.1.0/24` into its network address and prefix
+/// length. The host bits must be zero (the address is the network address, not a
+/// host inside it) and the prefix must be in `0..=32`; a narrower allowed range
+/// is the caller's to enforce. `None` for anything else: a missing or repeated
+/// `/`, a non-IPv4 address, or a prefix that is not a plain decimal number.
+pub fn parse_ipv4_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let (addr, prefix) = s.split_once('/')?;
+    let addr: std::net::Ipv4Addr = addr.parse().ok()?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix: u8 = prefix.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let host_mask = if prefix == 32 { 0 } else { u32::MAX >> prefix };
+    if u32::from(addr) & host_mask != 0 {
+        return None;
+    }
+    Some((addr, prefix))
 }
 
 /// 1-63 chars of `[a-z0-9-]`, starting and ending with an alphanumeric.
@@ -602,6 +642,14 @@ impl Node {
                 e.push("status.logAddress", Reason::InvalidAddress(addr.clone()));
             }
         }
+        if let Some(cidr) = &self.status.pod_cidr {
+            // A slice must hold at least a gateway and one Pod address besides
+            // the network and broadcast addresses, so /31 and /32 are refused.
+            match parse_ipv4_cidr(cidr) {
+                Some((_, prefix)) if prefix <= 30 => {}
+                _ => e.push("status.podCidr", Reason::InvalidAddress(cidr.clone())),
+            }
+        }
         e.finish()
     }
 }
@@ -700,6 +748,11 @@ impl Pod {
             e.name(p.clone(), &c.name);
             if !seen.insert(&c.name) {
                 e.push(p, Reason::Duplicate(c.name.clone()));
+            }
+        }
+        if let Some(ip) = &self.status.pod_ip {
+            if ip.parse::<std::net::Ipv4Addr>().is_err() {
+                e.push("status.podIp", Reason::InvalidAddress(ip.clone()));
             }
         }
         e.finish()
@@ -1207,6 +1260,7 @@ mod tests {
                     name: "a".into(),
                     restart_count: 3,
                 }],
+                pod_ip: Some("10.42.1.5".into()),
             },
         };
         let node = Node {
@@ -1221,6 +1275,7 @@ mod tests {
             status: NodeStatus {
                 ready: true,
                 log_address: None,
+                pod_cidr: Some("10.42.1.0/24".into()),
             },
         };
         fn check<T>(v: &T)
@@ -1266,6 +1321,110 @@ mod tests {
         }
     }
 
+    /// `podCidr`/`podIp` round-trip, are always serialized (null when absent, so
+    /// the KCL probe sees them), load as `None` from JSON written before the
+    /// fields existed, and are validated as an IPv4 CIDR (host bits zero, prefix
+    /// at most /30) and an IPv4 address. Fails if a field is dropped,
+    /// skip-serialized, not defaulted, or unvalidated.
+    #[test]
+    fn pod_cidr_and_pod_ip_round_trip_and_are_validated() {
+        let mut n = Node {
+            metadata: meta("n1"),
+            ..Default::default()
+        };
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""podCidr":null"#), "{json}");
+        n.status.pod_cidr = Some("10.42.1.0/24".into());
+        assert!(n.validate().is_ok());
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""podCidr":"10.42.1.0/24""#), "{json}");
+        assert_eq!(from_json::<Node>(&json).unwrap(), n);
+        for ok in ["0.0.0.0/0", "10.42.0.0/16", "10.42.1.4/30"] {
+            n.status.pod_cidr = Some(ok.into());
+            assert!(n.validate().is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "10.42.1.0",
+            "10.42.1.0/",
+            "10.42.1.0/24/1",
+            "10.42.1.0/33",
+            "10.42.1.0/-1",
+            "fd00::/64",
+            "10.42.1.5/24", // host bits set
+            "10.42.1.4/31", // too small for a slice
+            "10.42.1.4/32",
+        ] {
+            n.status.pod_cidr = Some(bad.into());
+            let err = n.validate().unwrap_err();
+            assert_eq!(err.len(), 1, "{bad}: {err:?}");
+            assert_eq!(err[0].path, "status.podCidr");
+            assert_eq!(err[0].reason, Reason::InvalidAddress(bad.into()));
+        }
+
+        let mut p = pod_with_claims(&[]);
+        let json = to_canonical_json(&p);
+        assert!(json.contains(r#""podIp":null"#), "{json}");
+        p.status.pod_ip = Some("10.42.1.5".into());
+        assert!(p.validate().is_ok());
+        let json = to_canonical_json(&p);
+        assert!(json.contains(r#""podIp":"10.42.1.5""#), "{json}");
+        assert_eq!(from_json::<Pod>(&json).unwrap(), p);
+        for bad in ["", "10.42.1.5/24", "10.42.1.256", "fd00::1", "pod-1"] {
+            p.status.pod_ip = Some(bad.into());
+            let err = p.validate().unwrap_err();
+            assert_eq!(err.len(), 1, "{bad}: {err:?}");
+            assert_eq!(err[0].path, "status.podIp");
+            assert_eq!(err[0].reason, Reason::InvalidAddress(bad.into()));
+        }
+
+        // JSON from before the fields existed loads with both unset.
+        let old_node: Node = from_json(
+            r#"{"metadata":{"name":"n1"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}},"status":{"ready":true,"logAddress":"127.0.0.1:7443"}}"#,
+        )
+        .unwrap();
+        assert_eq!(old_node.status.pod_cidr, None);
+        let old_pod: Pod = from_json(
+            r#"{"metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i"}]},"status":{"phase":"Running","ready":true,"containerStatuses":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(old_pod.status.pod_ip, None);
+    }
+
+    #[test]
+    fn parse_ipv4_cidr_accepts_only_network_addresses() {
+        use std::net::Ipv4Addr;
+        assert_eq!(
+            parse_ipv4_cidr("10.42.1.0/24"),
+            Some((Ipv4Addr::new(10, 42, 1, 0), 24))
+        );
+        // /31 and /32 parse here; the caller decides the allowed range.
+        assert_eq!(
+            parse_ipv4_cidr("10.42.1.4/31"),
+            Some((Ipv4Addr::new(10, 42, 1, 4), 31))
+        );
+        assert_eq!(
+            parse_ipv4_cidr("10.42.1.5/32"),
+            Some((Ipv4Addr::new(10, 42, 1, 5), 32))
+        );
+        assert_eq!(
+            parse_ipv4_cidr("0.0.0.0/0"),
+            Some((Ipv4Addr::UNSPECIFIED, 0))
+        );
+        for bad in [
+            "10.42.1.5/24",
+            "10.42.1.0/33",
+            "10.42.1.0/+24",
+            "10.42.1.0/ 24",
+            "10.42.1.0/24 ",
+            "/24",
+            "10.42.1.0/",
+            "10.42.1.0",
+        ] {
+            assert_eq!(parse_ipv4_cidr(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn canonical_form_is_independent_of_input_order_and_defaults() {
         // Keys out of order, optional fields omitted.
@@ -1273,13 +1432,13 @@ mod tests {
                     "metadata":{"labels":{"z":"1","a":"2"},"name":"n1"}}"#;
         let b = r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,
                     "dependsOn":[]},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},
-                    "unschedulable":false},"status":{"ready":false,"logAddress":null}}"#;
+                    "unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null}}"#;
         let a: Node = from_json(a).unwrap();
         let b: Node = from_json(b).unwrap();
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null}}"#
         );
     }
 
@@ -1383,6 +1542,7 @@ mod tests {
                     name: "a".into(),
                     restart_count: 3,
                 }],
+                pod_ip: Some("10.42.1.5".into()),
             },
         };
         pod.metadata.depends_on = vec![dep(Kind::Node, "n")];
@@ -1415,6 +1575,7 @@ mod tests {
             status: NodeStatus {
                 ready: true,
                 log_address: None,
+                pod_cidr: Some("10.42.1.0/24".into()),
             },
         };
         assert_unknown_fields_rejected(

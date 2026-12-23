@@ -66,6 +66,12 @@
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
 //! | `GET /v1/Pod/{name}/logs` | yes | no | no |
 //!
+//! One field is narrower than its row: a Node's `status.podCidr` (the Pod CIDR slice the
+//! controller allocated it) is server-owned, so only Admin/Node-role status writes may set
+//! it. An Agent's status write to its own Node still lands `ready`/`logAddress`, but its
+//! submitted `podCidr` is ignored and the stored slice carried over (see the field-ownership
+//! docs in `api`), so an agent can neither forge nor erase its slice.
+//!
 //! The Node row follows what the control loop in `fleetr/src/server.rs` does today (list
 //! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update or the bind route, mark a Node not ready).
 //! The Agent row follows `fleetr/src/agent.rs`: it reads its Node and lists Pods, registers
@@ -913,14 +919,16 @@ impl Server {
         obj: T,
         audit: Audit,
     ) -> Result<T, ClientError> {
+        // Server-owned status fields (a Node's `status.podCidr`) may be set only by
+        // Admin/Node-role identities; the audit actor is the certificate identity.
+        // The controller runs as `node-<id>`, so it can assign slices; an agent's
+        // submitted value is carried over from the stored object instead.
+        let may_set_server_owned = matches!(role_of(&audit.actor), Some(Role::Admin | Role::Node));
         if !self.is_replicated() {
             return self
                 .with_api(|a| {
                     a.set_time(now_ms());
-                    match how {
-                        UpdateKind::Spec => a.update(obj, audit),
-                        UpdateKind::Status => a.update_status(obj, audit),
-                    }
+                    a.update_as(how, obj, audit, may_set_server_owned)
                 })
                 .map_err(ClientError::Api);
         }
@@ -937,7 +945,8 @@ impl Server {
             return Err(ClientError::Api(Error::Conflict { actual }));
         }
         let create_rev = stored.meta().create_revision;
-        let merged = merge_update(how, &stored, obj).map_err(ClientError::Api)?;
+        let merged =
+            merge_update(how, &stored, obj, may_set_server_owned).map_err(ClientError::Api)?;
         let json = to_canonical_json(&merged);
         let write = Write::put(merged, audit, now_ms()).map_err(ClientError::Api)?;
         let rev = self.replicated_write(write).await.map_err(|e| match e {
