@@ -2,8 +2,9 @@
 
 use fleetr_api::api::{Api, Audit, Error, EventType, Resource};
 use fleetr_api::types::{
-    from_json, to_canonical_json, AccessMode, Container, Kind, Lease, LeaseSpec, Node, ObjectMeta,
-    OwnerRef, Pod, PodSpec, Reason, Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
+    from_json, to_canonical_json, AccessMode, Container, Endpoint, Kind, Lease, LeaseSpec, Node,
+    ObjectMeta, OwnerRef, Pod, PodSpec, Protocol, Reason, Service, ServicePort, ServiceSpec,
+    Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
 };
 use fleetr_store::{AuditQuery, AuditRecord, AuditSegment, Command, FileAudit, Store};
 use std::collections::BTreeMap;
@@ -1193,6 +1194,59 @@ mod ownership {
         assert!(after.spec.unschedulable);
         assert_eq!(after.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
         assert_eq!(api.get::<Node>("n", None).unwrap(), after);
+    }
+
+    #[test]
+    fn cluster_ip_survives_create_and_spec_writes_but_in_process_status_sets_it() {
+        // Like `status.podCidr`: over HTTP only Admin/Node-role status writes
+        // may set `status.clusterIp`; create and spec writes never can, so a
+        // client-supplied cluster IP is never honoured. Endpoints ride the
+        // same status write.
+        let mut api = Api::new();
+        let mut forged = Service {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                ..Default::default()
+            },
+            spec: ServiceSpec {
+                selector: BTreeMap::from([("app".into(), "web".into())]),
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 80,
+                    target_port: 8080,
+                    protocol: Protocol::Tcp,
+                }],
+            },
+            ..Default::default()
+        };
+        forged.status.cluster_ip = Some("10.96.9.9".into());
+        let created = api.create(forged, who("mallory")).unwrap();
+        assert_eq!(created.status.cluster_ip, None);
+        assert!(created.status.endpoints.is_empty());
+
+        let mut alloc = created.clone();
+        alloc.status.cluster_ip = Some("10.96.0.1".into());
+        alloc.status.endpoints = vec![Endpoint {
+            pod: "web-0".into(),
+            ip: "10.244.1.5".into(),
+            node: Some("n1".into()),
+        }];
+        let allocated = api.update_status(alloc, who("ctrl")).unwrap();
+        assert_eq!(allocated.status.cluster_ip.as_deref(), Some("10.96.0.1"));
+        assert_eq!(allocated.status.endpoints.len(), 1);
+
+        let mut spec = allocated.clone();
+        spec.spec.ports[0].port = 8080;
+        spec.status.cluster_ip = Some("10.96.9.9".into());
+        spec.status.endpoints.clear();
+        let after = api.update(spec, who("mallory")).unwrap();
+        assert_eq!(after.spec.ports[0].port, 8080);
+        assert_eq!(after.status.cluster_ip.as_deref(), Some("10.96.0.1"));
+        assert_eq!(after.status.endpoints.len(), 1);
+        assert_eq!(api.get::<Service>("web", None).unwrap(), after);
+        // Watch/list see the new kind under its own key.
+        let (items, _) = api.list::<Service>(None).unwrap();
+        assert_eq!(items, vec![after]);
     }
 
     #[test]
