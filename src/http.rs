@@ -4,7 +4,7 @@
 //! issued by the fleetr built-in CA (see `fleetr_pki::server_config`); the certificate's
 //! subject common name becomes the audit actor of the client's writes.
 //!
-//! Routes (JSON bodies; `Kind` is `Node`, `Pod`, `Deployment`, `Service`, `Lease`, `Volume` or `VolumeClaim`):
+//! Routes (JSON bodies; `Kind` is `Node`, `Pod`, `Deployment`, `Service`, `Ingress`, `Lease`, `Volume` or `VolumeClaim`):
 //! - `POST /v1/{Kind}` create, `PUT /v1/{Kind}/{name}` update,
 //!   `DELETE /v1/{Kind}/{name}[?rv=N]` delete. Header `x-fleetr-reason` is the audit reason.
 //! - `POST /v1/Pod/{name}/bind` with a [`BindRequest`] body
@@ -57,7 +57,7 @@
 //!
 //! | | Admin | Node | Agent |
 //! |---|---|---|---|
-//! | read (get/list, latest) | all kinds | all kinds | Node, Pod, Deployment, Service, Lease |
+//! | read (get/list, latest) | all kinds | all kinds | Node, Pod, Deployment, Service, Ingress, Lease |
 //! | `?rev=` / `?time=` reads, watch, audit, plan | yes | no | no |
 //! | create | all kinds | Pod | its own Node and Lease (name = identity) |
 //! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
@@ -71,8 +71,8 @@
 //! Admin/Node-role status writes may set them. An Agent's status write to its own Node
 //! still lands `ready`/`logAddress`, but its submitted `podCidr` is ignored and the stored
 //! slice carried over (see the field-ownership docs in `api`), so an agent can neither
-//! forge nor erase its slice or a cluster IP. An Agent reads Services (the proxy and DNS
-//! children route and resolve from them) but never writes one.
+//! forge nor erase its slice or a cluster IP. An Agent reads Services and Ingresses (the
+//! proxy, DNS and Ingress children route and resolve from them) but never writes one.
 //!
 //! The Node row follows what the control loop in `fleetr/src/server.rs` does today (list
 //! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update or the bind route, mark a Node not ready).
@@ -101,7 +101,7 @@
 use crate::api::{merge_update, Api, Audit, Error, Event, Reader, Resource, UpdateKind, Watch};
 use crate::cluster::{Envelope, Host, Out, ReqId, Write};
 use crate::types::{
-    to_canonical_json, Deployment, Kind, Lease, Node, Pod, Service, Volume, VolumeClaim,
+    to_canonical_json, Deployment, Ingress, Kind, Lease, Node, Pod, Service, Volume, VolumeClaim,
 };
 use bytes::Bytes;
 use fleetr_store::{AuditOp, AuditQuery, Revision, Store};
@@ -451,7 +451,12 @@ fn authorize(
                 role == Role::Node
                     || matches!(
                         kind,
-                        Kind::Node | Kind::Pod | Kind::Deployment | Kind::Service | Kind::Lease
+                        Kind::Node
+                            | Kind::Pod
+                            | Kind::Deployment
+                            | Kind::Service
+                            | Kind::Ingress
+                            | Kind::Lease
                     )
             } else if m == Method::POST && name.is_none() {
                 match role {
@@ -532,6 +537,7 @@ macro_rules! by_kind {
             Kind::Pod => $f::<Pod>($($arg),*).await,
             Kind::Deployment => $f::<Deployment>($($arg),*).await,
             Kind::Service => $f::<Service>($($arg),*).await,
+            Kind::Ingress => $f::<Ingress>($($arg),*).await,
             Kind::Lease => $f::<Lease>($($arg),*).await,
             Kind::Volume => $f::<Volume>($($arg),*).await,
             Kind::VolumeClaim => $f::<VolumeClaim>($($arg),*).await,
@@ -1762,6 +1768,16 @@ mod role_tests {
         // Agents read Services (proxy/DNS) but never write one; the Node-role
         // controller writes Service status (cluster IP + endpoints).
         assert!(ok("agent-a", get, &["v1", "Service"], "", ""));
+        // Agents read Ingresses (the Ingress controller routes from them)
+        // but never write one.
+        assert!(ok("agent-a", get, &["v1", "Ingress"], "", ""));
+        assert!(!ok(
+            "agent-a",
+            &Method::DELETE,
+            &["v1", "Ingress", "shop"],
+            "",
+            ""
+        ));
         assert!(!ok(
             "agent-a",
             &Method::PUT,

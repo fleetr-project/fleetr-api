@@ -28,7 +28,7 @@
 //! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
 //! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision` |
 //! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `status.clusterIp` (Admin/Node-role status writes only) |
-//! | Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
+//! | Ingress, Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
 //!
 //! * **Create** discards any submitted `status` (it is reset to its default). It does not
 //!   fail, so a manifest that round-trips a status from `get` still applies.
@@ -53,8 +53,8 @@
 //! in-process callers are trusted, as with authorization generally.
 
 use crate::types::{
-    from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, Reason, Service,
-    ValidationError, Volume, VolumeClaim,
+    from_json, to_canonical_json, Deployment, Ingress, Kind, Lease, Node, ObjectMeta, Pod, Reason,
+    Service, ValidationError, Volume, VolumeClaim,
 };
 use fleetr_store::{
     AuditOp, AuditQuery, AuditRecord, AuditSegment, AuditedStore, Command, Error as StoreError,
@@ -162,6 +162,13 @@ resource!(
 resource!(Service, Kind::Service, true, |_n, _o| Vec::new(), |n, o| {
     n.status.cluster_ip = o.status.cluster_ip.clone()
 });
+resource!(
+    Ingress,
+    Kind::Ingress,
+    false,
+    |_n, _o| Vec::new(),
+    |_n, _o| {}
+);
 resource!(Lease, Kind::Lease, false, |_n, _o| Vec::new(), |_n, _o| {});
 resource!(
     Volume,
@@ -356,6 +363,7 @@ pub(crate) fn split_key(k: &[u8]) -> Option<(Kind, String)> {
         Kind::Pod,
         Kind::Deployment,
         Kind::Service,
+        Kind::Ingress,
         Kind::Lease,
         Kind::Volume,
         Kind::VolumeClaim,
@@ -378,6 +386,7 @@ fn canonical_at(
         Kind::Pod => to_canonical_json(&decode::<Pod>(value, rev, create_rev)?),
         Kind::Deployment => to_canonical_json(&decode::<Deployment>(value, rev, create_rev)?),
         Kind::Service => to_canonical_json(&decode::<Service>(value, rev, create_rev)?),
+        Kind::Ingress => to_canonical_json(&decode::<Ingress>(value, rev, create_rev)?),
         Kind::Lease => to_canonical_json(&decode::<Lease>(value, rev, create_rev)?),
         Kind::Volume => to_canonical_json(&decode::<Volume>(value, rev, create_rev)?),
         Kind::VolumeClaim => to_canonical_json(&decode::<VolumeClaim>(value, rev, create_rev)?),
@@ -886,6 +895,7 @@ pub(crate) fn check_write(key: &[u8], value: Option<&[u8]>) -> Result<(), Error>
         Kind::Pod => check_stored::<Pod>(&name, value),
         Kind::Deployment => check_stored::<Deployment>(&name, value),
         Kind::Service => check_stored::<Service>(&name, value),
+        Kind::Ingress => check_stored::<Ingress>(&name, value),
         Kind::Lease => check_stored::<Lease>(&name, value),
         Kind::Volume => check_stored::<Volume>(&name, value),
         Kind::VolumeClaim => check_stored::<VolumeClaim>(&name, value),
