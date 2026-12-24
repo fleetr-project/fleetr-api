@@ -1,5 +1,5 @@
 //! Resource types shared by every fleetr crate: Node, Pod, Deployment, Service,
-//! Lease, Volume, VolumeClaim.
+//! Ingress, Lease, Volume, VolumeClaim.
 //!
 //! The JSON produced by [`to_canonical_json`] is the canonical form: field
 //! order is fixed by the struct definitions, maps are sorted (`BTreeMap`),
@@ -20,6 +20,7 @@ pub enum Kind {
     Pod,
     Deployment,
     Service,
+    Ingress,
     Lease,
     Volume,
     VolumeClaim,
@@ -371,6 +372,95 @@ impl Service {
     }
 }
 
+/// One host/path-prefix route of an [`Ingress`] to a backend Service port
+/// (docs/networking.md in fleetr, decided by fleetr#120). An empty `host`
+/// matches any host; a non-empty host matches exactly (case-insensitively,
+/// port ignored). `path` is a prefix matched on path-element boundaries:
+/// `/api` matches `/api` and `/api/users`, not `/apix`; `/` matches all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressRule {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ingress_path")]
+    pub path: String,
+    /// Name of the backend Service.
+    pub backend_service: String,
+    /// Port on the backend Service's cluster IP (a `ServicePort::port`,
+    /// not the target port); 0 (including omitted) is invalid.
+    #[serde(default)]
+    pub backend_port: u16,
+}
+
+fn default_ingress_path() -> String {
+    "/".to_string()
+}
+
+impl Default for IngressRule {
+    fn default() -> Self {
+        IngressRule {
+            host: String::new(),
+            path: default_ingress_path(),
+            backend_service: String::new(),
+            backend_port: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressSpec {
+    pub rules: Vec<IngressRule>,
+}
+
+/// External HTTP routing to Services by host and path prefix. Spec-only:
+/// the per-agent Ingress controller (fleetr#123) holds no status to report
+/// in this phase, so there is no `status` field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ingress {
+    pub metadata: ObjectMeta,
+    pub spec: IngressSpec,
+}
+
+impl IngressRule {
+    /// Whether this rule matches request `host` (already stripped of any
+    /// port; compared case-insensitively) and `path` (no query string).
+    /// Pure; the controller picks the best match across rules.
+    pub fn matches(&self, host: &str, path: &str) -> bool {
+        (self.host.is_empty() || self.host.eq_ignore_ascii_case(host))
+            && path_prefix_matches(&self.path, path)
+    }
+}
+
+/// Path-prefix match on element boundaries: `/` matches everything,
+/// `/api` matches `/api` and `/api/...` but not `/apix`, and a rule path
+/// with a trailing slash (`/api/`) matches only below it.
+pub fn path_prefix_matches(prefix: &str, path: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| prefix.ends_with('/') || rest.starts_with('/'))
+}
+
+/// Whether `s` is a valid Ingress rule host: dot-separated DNS labels,
+/// total at most 253 chars, no wildcard in this phase.
+pub fn is_hostname(s: &str) -> bool {
+    // Like `is_dns_label` per label, but uppercase is allowed: hostnames
+    // are case-insensitive and matching folds case.
+    let label = |l: &str| {
+        let b = l.as_bytes();
+        (1..=63).contains(&b.len())
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    };
+    !s.is_empty() && s.len() <= 253 && s.split('.').all(label)
+}
+
 /// The lowest free cluster IP in `service_cidr` given the addresses already
 /// allocated (`used`, read back from the stored Services, which is all the
 /// allocator state there is: a restart re-lists and recomputes the same
@@ -509,6 +599,8 @@ pub const MAX_BYTES: u64 = 1 << 50;
 pub const MAX_SERVICE_PORTS: usize = 64;
 /// Endpoints in one Service status: far above any selector's Pod count here.
 pub const MAX_ENDPOINTS: usize = 1024;
+/// Rules on one Ingress.
+pub const MAX_INGRESS_RULES: usize = 64;
 
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +615,8 @@ pub enum Reason {
     UnsupportedProtocol,
     /// HTTP probe paths must start with `/`.
     InvalidPath(String),
+    /// Not a valid Ingress rule host (dot-separated DNS labels, no wildcard).
+    InvalidHost(String),
     /// Not a valid address for the field: a socket address (`IP:port`), an IPv4
     /// CIDR, or an IPv4 address.
     InvalidAddress(String),
@@ -1001,6 +1095,46 @@ impl Service {
             }
             if let Some(n) = &ep.node {
                 e.name(format!("{ep_path}.node"), n);
+            }
+        }
+        e.finish()
+    }
+}
+
+impl Ingress {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    /// Whether the backend Service exists is not checked here: a rule may be
+    /// applied before its Service, and the controller answers 503 until the
+    /// backend has ready local endpoints.
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Ingress, &self.metadata);
+        let s = &self.spec;
+        if s.rules.is_empty() {
+            e.push("spec.rules", Reason::Empty);
+        }
+        e.cap_len("spec.rules", s.rules.len(), MAX_INGRESS_RULES);
+        let mut seen = BTreeSet::new();
+        for (i, r) in s.rules.iter().enumerate() {
+            let rp = format!("spec.rules[{i}]");
+            if !r.host.is_empty() && !is_hostname(&r.host) {
+                e.push(format!("{rp}.host"), Reason::InvalidHost(r.host.clone()));
+            }
+            if !r.path.starts_with('/')
+                || r.path.bytes().any(|b| b <= b' ' || b == b'?' || b == b'#')
+            {
+                e.push(format!("{rp}.path"), Reason::InvalidPath(r.path.clone()));
+            }
+            e.cap_str(format!("{rp}.path"), &r.path);
+            e.name(format!("{rp}.backendService"), &r.backend_service);
+            if r.backend_port == 0 {
+                e.push(format!("{rp}.backendPort"), Reason::InvalidPort);
+            }
+            // One route per (host, path): a second rule for the same pair
+            // could never win deterministically, so it is a manifest error,
+            // not a tie the controller breaks.
+            if !seen.insert((r.host.to_ascii_lowercase(), r.path.clone())) {
+                e.push(rp, Reason::Duplicate(format!("{}/{}", r.host, r.path)));
             }
         }
         e.finish()
@@ -1489,6 +1623,143 @@ mod tests {
             reasons(udp.validate()),
             vec![("spec.ports[0].protocol".into(), Reason::UnsupportedProtocol)]
         );
+    }
+
+    fn ingress(name: &str) -> Ingress {
+        Ingress {
+            metadata: meta(name),
+            spec: IngressSpec {
+                rules: vec![
+                    IngressRule {
+                        host: "shop.example.com".into(),
+                        path: "/".into(),
+                        backend_service: "web".into(),
+                        backend_port: 80,
+                    },
+                    IngressRule {
+                        host: "shop.example.com".into(),
+                        path: "/api".into(),
+                        backend_service: "api".into(),
+                        backend_port: 8080,
+                    },
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn ingress_validation_reports_each_field() {
+        assert_eq!(ingress("shop").validate(), Ok(()));
+        // An empty host (any host) and the default path are valid.
+        let mut ing = ingress("shop");
+        ing.spec.rules = vec![IngressRule {
+            backend_service: "web".into(),
+            backend_port: 80,
+            ..Default::default()
+        }];
+        assert_eq!(ing.validate(), Ok(()));
+
+        let mut ing = ingress("shop");
+        ing.spec.rules.clear();
+        assert_eq!(
+            reasons(ing.validate()),
+            vec![("spec.rules".into(), Reason::Empty)]
+        );
+
+        let mut ing = ingress("shop");
+        ing.spec.rules = vec![
+            IngressRule {
+                host: "*.example.com".into(),
+                path: "api".into(),
+                backend_service: "Bad_Name".into(),
+                backend_port: 0,
+            },
+            IngressRule {
+                host: "SHOP.example.com".into(),
+                path: "/api".into(),
+                backend_service: "api".into(),
+                backend_port: 80,
+            },
+            // Same (host, path) as the previous rule once case is folded:
+            // a duplicate route, never a tie to break.
+            IngressRule {
+                host: "shop.example.com".into(),
+                path: "/api".into(),
+                backend_service: "other".into(),
+                backend_port: 80,
+            },
+        ];
+        assert_eq!(
+            reasons(ing.validate()),
+            vec![
+                (
+                    "spec.rules[0].host".into(),
+                    Reason::InvalidHost("*.example.com".into())
+                ),
+                (
+                    "spec.rules[0].path".into(),
+                    Reason::InvalidPath("api".into())
+                ),
+                (
+                    "spec.rules[0].backendService".into(),
+                    Reason::InvalidName("Bad_Name".into())
+                ),
+                ("spec.rules[0].backendPort".into(), Reason::InvalidPort),
+                (
+                    "spec.rules[2]".into(),
+                    Reason::Duplicate("shop.example.com//api".into())
+                ),
+            ]
+        );
+        // A query or fragment in a rule path can never match a request path.
+        let mut ing = ingress("shop");
+        ing.spec.rules[0].path = "/api?x=1".into();
+        assert_eq!(
+            reasons(ing.validate()),
+            vec![(
+                "spec.rules[0].path".into(),
+                Reason::InvalidPath("/api?x=1".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn ingress_json_round_trips_and_defaults_path() {
+        let ing: Ingress = from_json(
+            r#"{"metadata":{"name":"shop"},"spec":{"rules":[{"host":"shop.example.com","backendService":"web","backendPort":80}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(ing.spec.rules[0].path, "/");
+        let json = to_canonical_json(&ing);
+        assert_eq!(from_json::<Ingress>(&json).unwrap(), ing);
+        assert_eq!(
+            to_canonical_json(&from_json::<Ingress>(&json).unwrap()),
+            json
+        );
+        assert_unknown_fields_rejected(&ing, &["", "/metadata", "/spec", "/spec/rules/0"]);
+    }
+
+    #[test]
+    fn ingress_rule_matching_is_host_exact_and_path_elementwise() {
+        let rule = |host: &str, path: &str| IngressRule {
+            host: host.into(),
+            path: path.into(),
+            backend_service: "web".into(),
+            backend_port: 80,
+        };
+        assert!(rule("shop.example.com", "/api").matches("SHOP.example.com", "/api"));
+        assert!(rule("shop.example.com", "/api").matches("shop.example.com", "/api/users"));
+        // Element boundary: a plain string-prefix match would wrongly
+        // route /apix to the /api backend.
+        assert!(!rule("shop.example.com", "/api").matches("shop.example.com", "/apix"));
+        assert!(!rule("shop.example.com", "/api").matches("other.example.com", "/api"));
+        assert!(rule("", "/").matches("anything.example.com", "/deep/path"));
+        assert!(rule("", "/api/").matches("h", "/api/users"));
+        assert!(!rule("", "/api/").matches("h", "/api"));
+        assert!(is_hostname("a.b-c.example.com"));
+        assert!(!is_hostname("-bad.example.com"));
+        assert!(!is_hostname("bad..example.com"));
+        assert!(!is_hostname(""));
     }
 
     fn endpoint_pod(name: &str, app: &str, ready: bool, ip: Option<&str>) -> Pod {
