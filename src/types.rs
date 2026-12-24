@@ -1,5 +1,5 @@
-//! Resource types shared by every fleetr crate: Node, Pod, Deployment, Lease,
-//! Volume, VolumeClaim.
+//! Resource types shared by every fleetr crate: Node, Pod, Deployment, Service,
+//! Lease, Volume, VolumeClaim.
 //!
 //! The JSON produced by [`to_canonical_json`] is the canonical form: field
 //! order is fixed by the struct definitions, maps are sorted (`BTreeMap`),
@@ -19,6 +19,7 @@ pub enum Kind {
     Node,
     Pod,
     Deployment,
+    Service,
     Lease,
     Volume,
     VolumeClaim,
@@ -261,6 +262,155 @@ pub struct Deployment {
     pub status: DeploymentStatus,
 }
 
+/// Transport protocol of a [`ServicePort`]. Only TCP is implemented in this
+/// phase (docs/networking.md in fleetr, decided by fleetr#120): `Udp` exists
+/// so validation can reject it with a field path instead of a parse error,
+/// rather than accepting a Service that silently does nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+/// One port a Service listens on, forwarded to `target_port` on its endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServicePort {
+    pub name: String,
+    /// The port on the cluster IP; 0 is invalid.
+    #[serde(default)]
+    pub port: u16,
+    /// The port on each endpoint Pod; 0 (including omitted) is invalid, so a
+    /// manifest must name it explicitly.
+    #[serde(default)]
+    pub target_port: u16,
+    #[serde(default)]
+    pub protocol: Protocol,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceSpec {
+    /// Pods whose labels contain all of these are this Service's endpoints.
+    pub selector: BTreeMap<String, String>,
+    pub ports: Vec<ServicePort>,
+}
+
+/// One ready Pod behind a Service, as computed by the controller into
+/// [`ServiceStatus::endpoints`]. `node` is where the Pod is bound (`None`
+/// only for a status written before the Pod was bound); the proxy child
+/// (fleetr#121) routes only to endpoints on its own Node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Endpoint {
+    pub pod: String,
+    /// The Pod's IPv4 address (`PodStatus::pod_ip` when observed).
+    pub ip: String,
+    #[serde(default)]
+    pub node: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceStatus {
+    /// The server-allocated cluster IP from the Service CIDR
+    /// (docs/networking.md in fleetr, decided by fleetr#120); `None` until
+    /// the controller allocates one. Server-owned like
+    /// `NodeStatus::pod_cidr`: only Admin/Node-role status writes may set
+    /// it, and a client-supplied value is never honoured (create resets the
+    /// status, spec writes carry the stored status). Serialized as `null`
+    /// when absent, like `NodeStatus::log_address`, so the KCL schema probe
+    /// sees the field as omittable. There are no headless Services in this
+    /// phase: every Service gets a cluster IP.
+    #[serde(default)]
+    pub cluster_ip: Option<String>,
+    /// Ready Pods matching the selector that have a Pod IP, by Pod name;
+    /// recomputed by the controller on every pass. Always serialized (no
+    /// `skip_serializing_if`) so the generated KCL schema keeps the field
+    /// optional (see fleetr-project/fleetr-api#24).
+    #[serde(default)]
+    pub endpoints: Vec<Endpoint>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Service {
+    pub metadata: ObjectMeta,
+    pub spec: ServiceSpec,
+    #[serde(default)]
+    pub status: ServiceStatus,
+}
+
+impl Service {
+    /// The endpoint set for this Service over `pods`: Pods that are ready,
+    /// carry every selector label, and have a Pod IP to dial (a
+    /// `hostNetwork` Pod has none and is not an endpoint in this phase),
+    /// sorted by Pod name so the status is deterministic. Pure; the
+    /// controller writes the result into `status.endpoints`.
+    pub fn endpoints_for(&self, pods: &[Pod]) -> Vec<Endpoint> {
+        let mut out: Vec<Endpoint> = pods
+            .iter()
+            .filter(|p| p.status.ready)
+            .filter(|p| {
+                self.spec
+                    .selector
+                    .iter()
+                    .all(|(k, v)| p.metadata.labels.get(k) == Some(v))
+            })
+            .filter_map(|p| {
+                p.status.pod_ip.as_ref().map(|ip| Endpoint {
+                    pod: p.metadata.name.clone(),
+                    ip: ip.clone(),
+                    node: p.spec.node_name.clone(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.pod.cmp(&b.pod));
+        out
+    }
+}
+
+/// The lowest free cluster IP in `service_cidr` given the addresses already
+/// allocated (`used`, read back from the stored Services, which is all the
+/// allocator state there is: a restart re-lists and recomputes the same
+/// set, so an allocated address is never reissued while its Service
+/// exists, and deleting the Service releases it). The range's first and
+/// last addresses are never allocated (docs/networking.md: `.0` and
+/// `.255.255` of the default `10.96.0.0/16`). `None` when the CIDR is not a
+/// valid IPv4 network of prefix at most /30, or the range is exhausted.
+pub fn lowest_free_cluster_ip(
+    service_cidr: &str,
+    used: &BTreeSet<std::net::Ipv4Addr>,
+) -> Option<std::net::Ipv4Addr> {
+    let (network, prefix) = parse_ipv4_cidr(service_cidr)?;
+    if prefix > 30 {
+        return None;
+    }
+    let host_mask = u32::MAX >> prefix;
+    let first = u32::from(network) + 1;
+    let last = (u32::from(network) | host_mask) - 1;
+    let mut candidate = first;
+    while candidate <= last && used.contains(&std::net::Ipv4Addr::from(candidate)) {
+        candidate += 1;
+    }
+    (candidate <= last).then(|| std::net::Ipv4Addr::from(candidate))
+}
+
+/// Whether two IPv4 CIDRs share any address; `None` when either does not
+/// parse as a network address. The server refuses to start when the Pod
+/// CIDR and the Service CIDR overlap (docs/networking.md).
+pub fn cidrs_overlap(a: &str, b: &str) -> Option<bool> {
+    let range = |s: &str| {
+        let (network, prefix) = parse_ipv4_cidr(s)?;
+        let start = u64::from(u32::from(network));
+        let end = start + (1u64 << (32 - prefix)) - 1;
+        Some((start, end))
+    };
+    let (a, b) = (range(a)?, range(b)?);
+    Some(a.0 <= b.1 && b.0 <= a.1)
+}
+
 /// Liveness of the Node with the same name. The Node's agent renews it by writing a new
 /// `renew_time_ms`; the writer chooses the value (wall-clock ms since the Unix epoch), and the
 /// write's audit entry records who renewed it.
@@ -355,6 +505,10 @@ pub const MAX_STRING_LEN: usize = 4096;
 pub const MAX_CPU_MILLIS: u64 = 1_000_000;
 /// Memory, volume and claim sizes in bytes: 1 PiB, above any single node or volume here.
 pub const MAX_BYTES: u64 = 1 << 50;
+/// Ports on one Service.
+pub const MAX_SERVICE_PORTS: usize = 64;
+/// Endpoints in one Service status: far above any selector's Pod count here.
+pub const MAX_ENDPOINTS: usize = 1024;
 
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +519,8 @@ pub enum Reason {
     Duplicate(String),
     Negative(i64),
     InvalidPort,
+    /// A protocol this phase does not implement (`Udp` on a Service port).
+    UnsupportedProtocol,
     /// HTTP probe paths must start with `/`.
     InvalidPath(String),
     /// Not a valid address for the field: a socket address (`IP:port`), an IPv4
@@ -785,6 +941,72 @@ impl Deployment {
     }
 }
 
+impl Service {
+    /// Check this object on its own (cross-object references: [`validate_dependencies`]).
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Service, &self.metadata);
+        let s = &self.spec;
+        if s.selector.is_empty() {
+            e.push("spec.selector", Reason::Empty);
+        }
+        validate_labels(&mut e, "spec.selector", &s.selector);
+        if s.ports.is_empty() {
+            e.push("spec.ports", Reason::Empty);
+        }
+        e.cap_len("spec.ports", s.ports.len(), MAX_SERVICE_PORTS);
+        let mut names = BTreeSet::new();
+        let mut ports = BTreeSet::new();
+        for (i, p) in s.ports.iter().enumerate() {
+            let pp = format!("spec.ports[{i}]");
+            e.name(format!("{pp}.name"), &p.name);
+            if !names.insert(&p.name) {
+                e.push(format!("{pp}.name"), Reason::Duplicate(p.name.clone()));
+            }
+            if p.port == 0 {
+                e.push(format!("{pp}.port"), Reason::InvalidPort);
+            }
+            if !ports.insert(p.port) {
+                e.push(format!("{pp}.port"), Reason::Duplicate(p.port.to_string()));
+            }
+            if p.target_port == 0 {
+                e.push(format!("{pp}.targetPort"), Reason::InvalidPort);
+            }
+            if p.protocol == Protocol::Udp {
+                e.push(format!("{pp}.protocol"), Reason::UnsupportedProtocol);
+            }
+        }
+        if let Some(ip) = &self.status.cluster_ip {
+            if ip.parse::<std::net::Ipv4Addr>().is_err() {
+                e.push("status.clusterIp", Reason::InvalidAddress(ip.clone()));
+            }
+        }
+        e.cap_len(
+            "status.endpoints",
+            self.status.endpoints.len(),
+            MAX_ENDPOINTS,
+        );
+        let mut pods = BTreeSet::new();
+        for (i, ep) in self.status.endpoints.iter().enumerate() {
+            let ep_path = format!("status.endpoints[{i}]");
+            e.name(format!("{ep_path}.pod"), &ep.pod);
+            if !pods.insert(&ep.pod) {
+                e.push(format!("{ep_path}.pod"), Reason::Duplicate(ep.pod.clone()));
+            }
+            if ep.ip.parse::<std::net::Ipv4Addr>().is_err() {
+                e.push(
+                    format!("{ep_path}.ip"),
+                    Reason::InvalidAddress(ep.ip.clone()),
+                );
+            }
+            if let Some(n) = &ep.node {
+                e.name(format!("{ep_path}.node"), n);
+            }
+        }
+        e.finish()
+    }
+}
+
 /// Check `dependsOn` across a set of objects (e.g. one applied manifest
 /// plus what is already stored): every reference must name an object in
 /// the set, and the graph must be acyclic.
@@ -1131,6 +1353,239 @@ mod tests {
                 )
             ]
         );
+    }
+
+    fn service(name: &str) -> Service {
+        Service {
+            metadata: meta(name),
+            spec: ServiceSpec {
+                selector: labels(&[("app", name)]),
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 80,
+                    target_port: 8080,
+                    protocol: Protocol::Tcp,
+                }],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn service_validation_reports_each_field() {
+        assert_eq!(service("web").validate(), Ok(()));
+
+        let mut s = service("web");
+        s.spec.selector.clear();
+        s.spec.ports.clear();
+        assert_eq!(
+            reasons(s.validate()),
+            vec![
+                ("spec.selector".into(), Reason::Empty),
+                ("spec.ports".into(), Reason::Empty),
+            ]
+        );
+
+        let mut s = service("web");
+        s.spec.ports = vec![
+            ServicePort {
+                name: "Bad_Name".into(),
+                port: 0,
+                target_port: 0,
+                protocol: Protocol::Udp,
+            },
+            ServicePort {
+                name: "http".into(),
+                port: 80,
+                target_port: 8080,
+                protocol: Protocol::Tcp,
+            },
+            ServicePort {
+                name: "http".into(),
+                port: 80,
+                target_port: 9090,
+                protocol: Protocol::Tcp,
+            },
+        ];
+        assert_eq!(
+            reasons(s.validate()),
+            vec![
+                (
+                    "spec.ports[0].name".into(),
+                    Reason::InvalidName("Bad_Name".into())
+                ),
+                ("spec.ports[0].port".into(), Reason::InvalidPort),
+                ("spec.ports[0].targetPort".into(), Reason::InvalidPort),
+                ("spec.ports[0].protocol".into(), Reason::UnsupportedProtocol),
+                (
+                    "spec.ports[2].name".into(),
+                    Reason::Duplicate("http".into())
+                ),
+                ("spec.ports[2].port".into(), Reason::Duplicate("80".into())),
+            ]
+        );
+
+        let mut s = service("web");
+        s.status.cluster_ip = Some("10.96.0.1/16".into());
+        s.status.endpoints = vec![
+            Endpoint {
+                pod: "web-0".into(),
+                ip: "not-an-ip".into(),
+                node: Some("Bad_Node".into()),
+            },
+            Endpoint {
+                pod: "web-0".into(),
+                ip: "10.244.1.5".into(),
+                node: None,
+            },
+        ];
+        assert_eq!(
+            reasons(s.validate()),
+            vec![
+                (
+                    "status.clusterIp".into(),
+                    Reason::InvalidAddress("10.96.0.1/16".into())
+                ),
+                (
+                    "status.endpoints[0].ip".into(),
+                    Reason::InvalidAddress("not-an-ip".into())
+                ),
+                (
+                    "status.endpoints[0].node".into(),
+                    Reason::InvalidName("Bad_Node".into())
+                ),
+                (
+                    "status.endpoints[1].pod".into(),
+                    Reason::Duplicate("web-0".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn service_json_round_trips_and_defaults_protocol_to_tcp() {
+        let s: Service = from_json(
+            r#"{"metadata":{"name":"web"},"spec":{"selector":{"app":"web"},"ports":[{"name":"http","port":80,"targetPort":8080}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.spec.ports[0].protocol, Protocol::Tcp);
+        assert_eq!(s.status.cluster_ip, None);
+        let json = to_canonical_json(&s);
+        // Always serialized (null / [] when absent) so the KCL probe sees them.
+        assert!(json.contains(r#""clusterIp":null"#), "{json}");
+        assert!(json.contains(r#""endpoints":[]"#), "{json}");
+        assert_eq!(from_json::<Service>(&json).unwrap(), s);
+        assert_eq!(
+            to_canonical_json(&from_json::<Service>(&json).unwrap()),
+            json
+        );
+        assert_unknown_fields_rejected(&s, &["", "/metadata", "/spec", "/status"]);
+        // UDP parses (so validation can name the field) but never validates.
+        let udp: Service = from_json(
+            r#"{"metadata":{"name":"dns"},"spec":{"selector":{"app":"dns"},"ports":[{"name":"dns","port":53,"targetPort":53,"protocol":"Udp"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reasons(udp.validate()),
+            vec![("spec.ports[0].protocol".into(), Reason::UnsupportedProtocol)]
+        );
+    }
+
+    fn endpoint_pod(name: &str, app: &str, ready: bool, ip: Option<&str>) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                labels: labels(&[("app", app)]),
+                ..Default::default()
+            },
+            spec: PodSpec {
+                containers: vec![container("main")],
+                node_name: Some("n1".into()),
+                ..Default::default()
+            },
+            status: PodStatus {
+                phase: PodPhase::Running,
+                ready,
+                container_statuses: vec![],
+                pod_ip: ip.map(str::to_string),
+            },
+        }
+    }
+
+    #[test]
+    fn service_endpoints_follow_ready_selector_and_pod_ip() {
+        let s = service("web");
+        let pods = vec![
+            endpoint_pod("web-1", "web", true, Some("10.244.1.6")),
+            endpoint_pod("web-0", "web", true, Some("10.244.1.5")),
+            endpoint_pod("web-2", "web", false, Some("10.244.1.7")), // not ready
+            endpoint_pod("db-0", "db", true, Some("10.244.1.8")),    // other app
+            endpoint_pod("web-3", "web", true, None),                // no Pod IP
+        ];
+        let eps = s.endpoints_for(&pods);
+        assert_eq!(
+            eps.iter().map(|e| e.pod.as_str()).collect::<Vec<_>>(),
+            vec!["web-0", "web-1"],
+            "ready, selector-matching, dialable Pods only, by name"
+        );
+        assert_eq!(eps[0].ip, "10.244.1.5");
+        assert_eq!(eps[0].node.as_deref(), Some("n1"));
+        // Deleting a Pod (or it going unready) removes exactly its endpoint.
+        let pods: Vec<Pod> = pods
+            .into_iter()
+            .filter(|p| p.metadata.name != "web-0")
+            .collect();
+        assert_eq!(
+            s.endpoints_for(&pods)
+                .iter()
+                .map(|e| e.pod.as_str())
+                .collect::<Vec<_>>(),
+            vec!["web-1"]
+        );
+    }
+
+    #[test]
+    fn cluster_ip_allocation_is_lowest_free_and_stable_across_restart() {
+        use std::net::Ipv4Addr;
+        let used: BTreeSet<Ipv4Addr> = ["10.96.0.1", "10.96.0.2", "10.96.0.4"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        // .0 is never allocated; the lowest gap wins, deterministically, so a
+        // controller restart that re-lists the same Services allocates the
+        // same next address and never reissues a live one.
+        assert_eq!(
+            lowest_free_cluster_ip("10.96.0.0/16", &used),
+            Some(Ipv4Addr::new(10, 96, 0, 3))
+        );
+        assert_eq!(
+            lowest_free_cluster_ip("10.96.0.0/16", &BTreeSet::new()),
+            Some(Ipv4Addr::new(10, 96, 0, 1))
+        );
+        // A /30 has exactly two allocatable addresses; the last is reserved.
+        let both: BTreeSet<Ipv4Addr> = ["10.96.0.1", "10.96.0.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(lowest_free_cluster_ip("10.96.0.0/30", &both), None);
+        assert_eq!(
+            lowest_free_cluster_ip("10.96.0.0/30", &BTreeSet::new()),
+            Some(Ipv4Addr::new(10, 96, 0, 1))
+        );
+        for bad in ["10.96.0.0/31", "10.96.0.1/32", "10.96.0.1/16", "nope", ""] {
+            assert_eq!(lowest_free_cluster_ip(bad, &BTreeSet::new()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn cidrs_overlap_detects_shared_addresses() {
+        assert_eq!(cidrs_overlap("10.244.0.0/16", "10.96.0.0/16"), Some(false));
+        assert_eq!(cidrs_overlap("10.244.0.0/16", "10.244.1.0/24"), Some(true));
+        assert_eq!(cidrs_overlap("10.0.0.0/8", "10.96.0.0/16"), Some(true));
+        assert_eq!(cidrs_overlap("10.96.0.0/16", "10.96.0.0/16"), Some(true));
+        assert_eq!(cidrs_overlap("0.0.0.0/0", "10.96.0.0/16"), Some(true));
+        assert_eq!(cidrs_overlap("10.96.0.1/16", "10.96.0.0/16"), None);
+        assert_eq!(cidrs_overlap("10.96.0.0/16", "junk"), None);
     }
 
     #[test]

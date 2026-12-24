@@ -27,6 +27,7 @@
 //! | Node | `spec` | `status.{ready,logAddress}` | `resourceVersion`, `createRevision`, `status.podCidr` (Admin/Node-role status writes only) |
 //! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
 //! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision` |
+//! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `status.clusterIp` (Admin/Node-role status writes only) |
 //! | Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
 //!
 //! * **Create** discards any submitted `status` (it is reset to its default). It does not
@@ -38,10 +39,10 @@
 //! * **Status update** ([`Api::update_status`], `PUT /v1/{Kind}/{name}/status`) stores the
 //!   submitted `status` onto the stored object and keeps its spec and metadata; the
 //!   submitted spec is ignored. Spec-only kinds fail with [`Error::Rejected`]. A
-//!   server-owned status field (a Node's `status.podCidr`, the slice the controller
-//!   allocated it) is the exception: unless the caller may set server-owned fields —
+//!   server-owned status field (a Node's `status.podCidr` or a Service's `status.clusterIp`, the
+//!   addresses the controller allocated) is the exception: unless the caller may set server-owned fields —
 //!   over HTTP only Admin/Node-role identities may, so an agent cannot forge or erase
-//!   its own slice — the stored value is carried over and the submitted one silently
+//!   its own slice or a cluster IP — the stored value is carried over and the submitted one silently
 //!   ignored, like `createRevision` on writes.
 //! * Both update paths keep the CAS rule: `resourceVersion` must be the stored version, and
 //!   the carried-over fields are those of exactly that version.
@@ -52,7 +53,7 @@
 //! in-process callers are trusted, as with authorization generally.
 
 use crate::types::{
-    from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, Reason,
+    from_json, to_canonical_json, Deployment, Kind, Lease, Node, ObjectMeta, Pod, Reason, Service,
     ValidationError, Volume, VolumeClaim,
 };
 use fleetr_store::{
@@ -73,7 +74,8 @@ pub trait Resource: Serialize + DeserializeOwned + Clone {
     fn reset_status(&mut self);
     /// Replace `status` with `other`'s; no-op for spec-only kinds.
     fn take_status_from(&mut self, other: &Self);
-    /// Restore the server-owned status fields (a Node's `status.podCidr`) from
+    /// Restore the server-owned status fields (a Node's `status.podCidr`, a
+    /// Service's `status.clusterIp`) from
     /// `stored`, discarding whatever a status write submitted for them. Only a
     /// caller that may set server-owned fields skips this; see the module docs.
     fn carry_server_owned_status(&mut self, _stored: &Self) {}
@@ -157,6 +159,9 @@ resource!(
     },
     |_n, _o| {}
 );
+resource!(Service, Kind::Service, true, |_n, _o| Vec::new(), |n, o| {
+    n.status.cluster_ip = o.status.cluster_ip.clone()
+});
 resource!(Lease, Kind::Lease, false, |_n, _o| Vec::new(), |_n, _o| {});
 resource!(
     Volume,
@@ -183,7 +188,7 @@ pub(crate) enum UpdateKind {
 /// The object an update of kind `how` stores, given the `stored` object at the version the
 /// caller's `resourceVersion` names and the submitted `new`. On a status update,
 /// `may_set_server_owned` says whether the caller may write server-owned status fields
-/// (a Node's `status.podCidr`); when it may not, the stored values are carried over and
+/// (a Node's `status.podCidr`, a Service's `status.clusterIp`); when it may not, the stored values are carried over and
 /// the submitted ones silently ignored. A spec update always carries the whole stored
 /// status, so the flag does not matter there.
 pub(crate) fn merge_update<T: Resource>(
@@ -350,6 +355,7 @@ pub(crate) fn split_key(k: &[u8]) -> Option<(Kind, String)> {
         Kind::Node,
         Kind::Pod,
         Kind::Deployment,
+        Kind::Service,
         Kind::Lease,
         Kind::Volume,
         Kind::VolumeClaim,
@@ -371,6 +377,7 @@ fn canonical_at(
         Kind::Node => to_canonical_json(&decode::<Node>(value, rev, create_rev)?),
         Kind::Pod => to_canonical_json(&decode::<Pod>(value, rev, create_rev)?),
         Kind::Deployment => to_canonical_json(&decode::<Deployment>(value, rev, create_rev)?),
+        Kind::Service => to_canonical_json(&decode::<Service>(value, rev, create_rev)?),
         Kind::Lease => to_canonical_json(&decode::<Lease>(value, rev, create_rev)?),
         Kind::Volume => to_canonical_json(&decode::<Volume>(value, rev, create_rev)?),
         Kind::VolumeClaim => to_canonical_json(&decode::<VolumeClaim>(value, rev, create_rev)?),
@@ -472,7 +479,8 @@ impl<A: AuditSegment> Api<A> {
     /// Replace an object's status, keeping its stored spec and metadata. Same CAS rule as
     /// [`Api::update`]; spec-only kinds fail with [`Error::Rejected`]. In-process callers
     /// are trusted, so this may set server-owned status fields (a Node's
-    /// `status.podCidr`); the HTTP layer restricts that to Admin/Node-role identities.
+    /// `status.podCidr`, a Service's `status.clusterIp`); the HTTP layer
+    /// restricts that to Admin/Node-role identities.
     pub fn update_status<T: Resource>(&mut self, obj: T, audit: Audit) -> Result<T, Error> {
         self.update_as(UpdateKind::Status, obj, audit, true)
     }
@@ -877,6 +885,7 @@ pub(crate) fn check_write(key: &[u8], value: Option<&[u8]>) -> Result<(), Error>
         Kind::Node => check_stored::<Node>(&name, value),
         Kind::Pod => check_stored::<Pod>(&name, value),
         Kind::Deployment => check_stored::<Deployment>(&name, value),
+        Kind::Service => check_stored::<Service>(&name, value),
         Kind::Lease => check_stored::<Lease>(&name, value),
         Kind::Volume => check_stored::<Volume>(&name, value),
         Kind::VolumeClaim => check_stored::<VolumeClaim>(&name, value),
