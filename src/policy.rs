@@ -218,10 +218,15 @@ impl Serialize for Scope {
 impl<'de> Deserialize<'de> for Scope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct NamesRepr {
+            names: Vec<String>,
+        }
+        #[derive(Deserialize)]
         #[serde(untagged)]
         enum Repr {
             Word(String),
-            Names { names: Vec<String> },
+            Names(NamesRepr),
         }
         match Repr::deserialize(deserializer)? {
             Repr::Word(word) => match word.as_str() {
@@ -231,7 +236,7 @@ impl<'de> Deserialize<'de> for Scope {
                     "unknown scope {other:?}: expected \"all\", \"self\", or {{\"names\": [..]}}"
                 ))),
             },
-            Repr::Names { names } => Ok(Scope::Names(names)),
+            Repr::Names(NamesRepr { names }) => Ok(Scope::Names(names)),
         }
     }
 }
@@ -1462,6 +1467,7 @@ mod tests {
             r#"{"verbs":["get"],"kinds":["Pod"],"scope":"everything"}"#,
             r#"{"verbs":["get"],"kinds":["Pod"],"scope":{"labels":["a=b"]}}"#,
             r#"{"verbs":["get"],"kinds":["Pod"],"scope":"all","extra":1}"#,
+            r#"{"verbs":["get"],"kinds":["Pod"],"scope":{"names":["web"],"extra":1}}"#,
         ] {
             assert!(
                 serde_json::from_str::<Rule>(json).is_err(),
