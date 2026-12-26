@@ -20,12 +20,17 @@
 //!   both take `?rev=N` or `?time=MS` (ms since the Unix epoch) for time travel.
 //! - `GET /v1/watch?from=N[&kind=Kind]` streams one JSON [`WatchLine`] per line.
 //! - `POST /v1/audit` with an [`AuditFilter`] body returns `[AuditEntry]`.
-//! - `GET /v1/Pod/{name}/logs` returns `{"logs": "..."}`: the Pod's container output,
-//!   fetched from the agent of the Node the Pod is bound to. The fetch itself is the
-//!   host-installed [`LogFetcher`] ([`Server::set_log_fetcher`]; this crate cannot dial
-//!   agents); without one the route answers `Unavailable` (503). The agent's address is
-//!   `Node.status.logAddress`, which the agent registers itself. An unknown Pod is 404;
-//!   an unscheduled Pod, a Node with no registered log address, and a failed fetch
+//! - `GET /v1/Pod/{name}/logs[?since_ms=N][&until_ms=N][&label=k%3Dv]...` returns
+//!   `{"logs": "..."}`: the Pod's container output, fetched from the agent of the Node
+//!   the Pod is bound to. The fetch itself is the host-installed [`LogFetcher`]
+//!   ([`Server::set_log_fetcher`]; this crate cannot dial agents); without one the route
+//!   answers `Unavailable` (503). The agent's address is `Node.status.logAddress`, which
+//!   the agent registers itself. Without query parameters an unknown Pod is 404; with a
+//!   [`LogQuery`] (time range and/or label selector, fleetr#145) an unknown Pod is a
+//!   historical query: every Node with a registered log address is asked for its stored
+//!   logs of that Pod and the matches are concatenated in Node-name order, empty when
+//!   nothing matches (a deleted Pod's stored logs stay reachable this way). An
+//!   unscheduled Pod, a Node with no registered log address, and a failed fetch
 //!   (agent unreachable, logs already reclaimed) are distinct `Unavailable` messages.
 //! - `POST /v1/plan` with a [`PlanRequest`] body returns a [`PlanResponse`]: what the
 //!   controllers would do if the proposed objects were applied. Strictly read-only: it
@@ -1143,7 +1148,8 @@ impl Server {
 
     /// The container output of Pod `name`, fetched from its Node's agent. Read-only:
     /// Pod and Node are read at one linearizable point and nothing is written.
-    async fn pod_logs(&self, name: &str) -> Result<PodLogs, ClientError> {
+    async fn pod_logs(&self, name: &str, query: &LogQuery) -> Result<PodLogs, ClientError> {
+        query.validate()?;
         let fetcher = self
             .log_fetcher
             .lock()
@@ -1153,7 +1159,16 @@ impl Server {
                 ClientError::Unavailable("no log fetcher installed on this server".into())
             })?;
         let at = self.read_point().await?;
-        let pod: Pod = self.read(|r| r.get(name, at)).map_err(ClientError::Api)?;
+        let pod: Pod = match self.read(|r| r.get(name, at)) {
+            Ok(pod) => pod,
+            // A historical query for a Pod that no longer exists (deleted,
+            // its stored logs still on the Node that ran it): ask every
+            // Node with a log address and concatenate the matches.
+            Err(Error::NotFound) if !query.is_empty() => {
+                return self.stored_logs(name, query, &fetcher, at).await;
+            }
+            Err(e) => return Err(ClientError::Api(e)),
+        };
         let Some(node_name) = pod.spec.node_name else {
             return Err(ClientError::Unavailable(format!(
                 "Pod {name} is not scheduled yet: no Node holds its logs"
@@ -1175,13 +1190,49 @@ impl Server {
             )));
         };
         let logs = fetcher
-            .fetch(&node_name, &address, name)
+            .fetch(&node_name, &address, name, query)
             .await
             .map_err(|e| {
                 ClientError::Unavailable(format!(
                     "fetching logs of Pod {name} from Node {node_name} at {address}: {e}"
                 ))
             })?;
+        Ok(PodLogs { logs })
+    }
+
+    /// Stored logs of a Pod that is not in the store (fleetr#145): fan out
+    /// to every Node with a registered log address, in Node-name order, and
+    /// concatenate the matches. No match anywhere is an empty answer, not
+    /// an error; a failed fetch is `Unavailable`, because that Node might
+    /// hold the only copy and silently returning a partial answer would
+    /// look like the whole history.
+    async fn stored_logs(
+        &self,
+        name: &str,
+        query: &LogQuery,
+        fetcher: &Arc<dyn LogFetcher>,
+        at: Option<Revision>,
+    ) -> Result<PodLogs, ClientError> {
+        let (mut nodes, _) = self
+            .read(|r| r.list::<Node>(at))
+            .map_err(ClientError::Api)?;
+        nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        let mut logs = String::new();
+        for node in nodes {
+            let Some(address) = node.status.log_address else {
+                continue;
+            };
+            let part = fetcher
+                .fetch(&node.metadata.name, &address, name, query)
+                .await
+                .map_err(|e| {
+                    ClientError::Unavailable(format!(
+                        "fetching stored logs of Pod {name} from Node {} at {address}: {e}",
+                        node.metadata.name
+                    ))
+                })?;
+            logs.push_str(&part);
+        }
         Ok(PodLogs { logs })
     }
 
@@ -1719,7 +1770,11 @@ impl Server {
             }
             (&Method::GET, ["v1", "watch"]) => self.watch(actor, &query),
             (&Method::GET, ["v1", "Pod", name, "logs"]) => {
-                Ok(json_resp(StatusCode::OK, &self.pod_logs(name).await?))
+                let log_query = parse_log_query(&query)?;
+                Ok(json_resp(
+                    StatusCode::OK,
+                    &self.pod_logs(name, &log_query).await?,
+                ))
             }
             (&Method::POST, ["v1", "audit"]) => {
                 let f: AuditFilter =
@@ -1969,6 +2024,124 @@ pub trait Planner: Send + Sync {
     fn plan(&self, snapshot: &Snapshot, proposed: &PlanRequest) -> Plan;
 }
 
+/// A historical log query (fleetr#145): an inclusive time window over stored
+/// record timestamps (epoch milliseconds; either bound may be open) and a
+/// label selector (every pair must match the labels snapshotted with the
+/// stored segment). The empty query is the plain live fetch. On the route it
+/// travels as `since_ms`, `until_ms` and repeatable percent-encoded
+/// `label=key=value` parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuery {
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl LogQuery {
+    pub fn is_empty(&self) -> bool {
+        self.since_ms.is_none() && self.until_ms.is_none() && self.labels.is_empty()
+    }
+
+    /// Reject an inverted window and label keys that cannot be a selector.
+    pub fn validate(&self) -> Result<(), ClientError> {
+        if let (Some(since), Some(until)) = (self.since_ms, self.until_ms) {
+            if since > until {
+                return Err(bad(format!(
+                    "log query since_ms {since} is after until_ms {until}"
+                )));
+            }
+        }
+        for key in self.labels.keys() {
+            if key.is_empty() || key.contains('=') {
+                return Err(bad(format!("bad log query label key {key:?}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse the logs route's query string into a [`LogQuery`]; unknown
+/// parameters are rejected rather than silently ignored, so a typo cannot
+/// turn a historical query into a plain live fetch.
+fn parse_log_query(query: &str) -> Result<LogQuery, ClientError> {
+    let mut out = LogQuery::default();
+    for kv in query.split('&').filter(|kv| !kv.is_empty()) {
+        let (name, value) = kv
+            .split_once('=')
+            .ok_or_else(|| bad(format!("bad log query parameter {kv:?}")))?;
+        match name {
+            "since_ms" | "until_ms" => {
+                let slot = if name == "since_ms" {
+                    &mut out.since_ms
+                } else {
+                    &mut out.until_ms
+                };
+                if slot.is_some() {
+                    return Err(bad(format!("duplicate log query parameter {name}")));
+                }
+                *slot = Some(
+                    value
+                        .parse()
+                        .map_err(|_| bad(format!("bad {name}: {value}")))?,
+                );
+            }
+            "label" => {
+                let pair = percent_decode(value)?;
+                let (key, val) = pair.split_once('=').ok_or_else(|| {
+                    bad(format!("bad label selector {pair:?}: expected key=value"))
+                })?;
+                if out
+                    .labels
+                    .insert(key.to_string(), val.to_string())
+                    .is_some()
+                {
+                    return Err(bad(format!("duplicate log query label key {key:?}")));
+                }
+            }
+            other => return Err(bad(format!("unknown log query parameter {other:?}"))),
+        }
+    }
+    out.validate()?;
+    Ok(out)
+}
+
+/// Percent-encode everything outside the unreserved set, for a `label=`
+/// query value (label keys/values may carry `/`, `=` or spaces).
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> Result<String, ClientError> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s
+                .get(i + 1..i + 3)
+                .ok_or_else(|| bad(format!("bad percent-encoding in {s:?}")))?;
+            out.push(
+                u8::from_str_radix(hex, 16)
+                    .map_err(|_| bad(format!("bad percent-encoding in {s:?}")))?,
+            );
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| bad(format!("log query parameter is not UTF-8: {s:?}")))
+}
+
 /// Body of a `GET /v1/Pod/{name}/logs` answer: the Pod's whole container output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PodLogs {
@@ -1977,16 +2150,20 @@ pub struct PodLogs {
 
 /// The agent log fetcher the host installs with [`Server::set_log_fetcher`]: given the
 /// Node a Pod is bound to, the log address its agent registered in
-/// `Node.status.logAddress`, and the Pod name, return the Pod's container output.
-/// An `Err` message should say why in terms a `ctl logs` user can act on (agent
-/// unreachable, logs already reclaimed, ...); the route wraps it with the Pod, Node
-/// and address and answers `Unavailable`.
+/// `Node.status.logAddress`, the Pod name and the [`LogQuery`], return the Pod's
+/// container output. A non-empty query reads the agent's stored logs and answers
+/// `Ok("")` when nothing matches, never an error for a Pod the agent does not hold:
+/// the deleted-Pod fan-out asks every Node and concatenates the matches. An `Err`
+/// message should say why in terms a `ctl logs` user can act on (agent unreachable,
+/// logs already reclaimed, ...); the route wraps it with the Pod, Node and address
+/// and answers `Unavailable`.
 pub trait LogFetcher: Send + Sync {
     fn fetch<'a>(
         &'a self,
         node: &'a str,
         address: &'a str,
         pod: &'a str,
+        query: &'a LogQuery,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 }
 
@@ -2242,10 +2419,35 @@ impl Client {
     /// The container output of Pod `pod`, served through the API from its Node's agent
     /// (`GET /v1/Pod/{pod}/logs`).
     pub async fn pod_logs(&self, pod: &str) -> Result<String, ClientError> {
+        self.pod_logs_query(pod, &LogQuery::default()).await
+    }
+
+    /// [`Client::pod_logs`] with a historical [`LogQuery`] (fleetr#145): a
+    /// deleted Pod's stored logs answer too, empty when nothing matches.
+    pub async fn pod_logs_query(&self, pod: &str, query: &LogQuery) -> Result<String, ClientError> {
+        query.validate()?;
+        let mut params: Vec<String> = Vec::new();
+        if let Some(since) = query.since_ms {
+            params.push(format!("since_ms={since}"));
+        }
+        if let Some(until) = query.until_ms {
+            params.push(format!("until_ms={until}"));
+        }
+        for (key, value) in &query.labels {
+            params.push(format!(
+                "label={}",
+                percent_encode(&format!("{key}={value}"))
+            ));
+        }
+        let suffix = if params.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", params.join("&"))
+        };
         let l: PodLogs = self
             .call(
                 Method::GET,
-                &format!("/v1/Pod/{pod}/logs"),
+                &format!("/v1/Pod/{pod}/logs{suffix}"),
                 None,
                 Vec::new(),
             )
@@ -2406,5 +2608,36 @@ mod role_tests {
             "",
             r#"{"metadata":{"name":"agent-a"}}"#
         ));
+    }
+}
+
+#[cfg(test)]
+mod log_query_tests {
+    use super::*;
+
+    #[test]
+    fn parse_log_query_rejects_typos_duplicates_and_bad_selectors() {
+        assert_eq!(parse_log_query("").unwrap(), LogQuery::default());
+        // A typo'd parameter must not silently become a plain live fetch.
+        for bad_query in [
+            "since=1000",
+            "since_ms=1000&since_ms=2000",
+            "since_ms=soon",
+            "label=app",
+            "label=%zz",
+            "label=app=web&label=app=db",
+            "since_ms=2000&until_ms=1000",
+            "label==web",
+        ] {
+            let err = parse_log_query(bad_query).unwrap_err();
+            assert!(
+                matches!(err, ClientError::BadRequest(_)),
+                "{bad_query}: {err:?}"
+            );
+        }
+        let parsed = parse_log_query("until_ms=2000&label=app%3Dweb&since_ms=1000").unwrap();
+        assert_eq!(parsed.since_ms, Some(1000));
+        assert_eq!(parsed.until_ms, Some(2000));
+        assert_eq!(parsed.labels["app"], "web");
     }
 }
