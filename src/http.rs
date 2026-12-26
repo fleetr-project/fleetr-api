@@ -102,7 +102,12 @@
 //! denies every non-`admin` identity fail-closed, watches are re-checked
 //! when the snapshot changes, and forwarded writes are re-evaluated
 //! authoritatively at the leader (see `cluster`), including the
-//! server-owned status field decision. The host installs mode and
+//! server-owned status field decision. On a replicated server the HTTP
+//! check of a write verb is advisory only (design doc section 3): a
+//! stale snapshot here must neither resurrect a revoked write nor deny a
+//! just-granted one, so would-deny writes are recorded and forwarded for
+//! the leader to decide; reads, watch, logs, plan and audit still deny
+//! locally. The host installs mode and
 //! snapshot with [`Server::set_rbac`]; the default snapshot is the seeded
 //! policy of design doc section 5.
 //!
@@ -849,8 +854,9 @@ impl Server {
         self.rbac.lock().unwrap_or_else(|e| e.into_inner()).mode
     }
 
-    /// Would-deny decisions recorded in log-only mode at this member and,
-    /// on a replicated server, at its leader side.
+    /// Would-deny decisions recorded in log-only mode (and for advisory
+    /// write checks on a replicated server in enforce mode) at this
+    /// member and, on a replicated server, at its leader side.
     pub fn rbac_would_deny(&self) -> Vec<String> {
         let mut out = self
             .rbac
@@ -1356,18 +1362,30 @@ impl Server {
             (rbac.mode, rbac.snapshot.clone())
         };
         if let Decision::Deny(denial) = evaluate(&snapshot, &request) {
-            match mode {
-                RbacMode::Enforce => return forbidden(denial.to_string()),
-                RbacMode::LogOnly => {
-                    let line = format!("would deny: {denial}");
-                    eprintln!("rbac: {line}");
-                    let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
-                    if rbac.would_deny.len() >= 1024 {
-                        rbac.would_deny.remove(0);
-                    }
-                    rbac.would_deny.push(line);
-                }
+            // Design doc section 3: on a replicated server a write's HTTP
+            // check is advisory only. This snapshot can be stale in both
+            // directions, so it must neither resurrect a revoked write
+            // nor deny a just-granted one; the leader re-evaluates in
+            // `Member::propose` and its denial returns through
+            // `replicated_write` in the same 403 shape. Reads, watch,
+            // logs, plan and audit keep denying locally, and a
+            // non-replicated server keeps denying writes locally.
+            let advisory_write = mode == RbacMode::Enforce
+                && self.is_replicated()
+                && matches!(
+                    request.verb,
+                    Verb::Create | Verb::Update | Verb::Delete | Verb::Status | Verb::Bind
+                );
+            if mode == RbacMode::Enforce && !advisory_write {
+                return forbidden(denial.to_string());
             }
+            let line = format!("would deny: {denial}");
+            eprintln!("rbac: {line}");
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            if rbac.would_deny.len() >= 1024 {
+                rbac.would_deny.remove(0);
+            }
+            rbac.would_deny.push(line);
         }
         match mode {
             RbacMode::Enforce => Ok(()),
