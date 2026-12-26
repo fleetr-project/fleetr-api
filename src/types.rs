@@ -674,7 +674,8 @@ pub enum Reason {
     SelfDependency,
     /// A field that cannot change after create was changed by an update.
     Immutable,
-    /// `dependsOn` cannot reference a Lease (it has no readiness), and a Lease cannot carry `dependsOn`.
+    /// `dependsOn` cannot reference a Lease, Role, or Binding (none has readiness),
+    /// and a Lease cannot carry `dependsOn`.
     UnsupportedDependency,
     UnknownReference {
         kind: Kind,
@@ -832,7 +833,7 @@ fn validate_meta(e: &mut Errors, kind: Kind, m: &ObjectMeta) {
         if d.kind == kind && d.name == m.name {
             e.push(path.clone(), Reason::SelfDependency);
         }
-        if d.kind == Kind::Lease {
+        if matches!(d.kind, Kind::Lease | Kind::Role | Kind::Binding) {
             e.push(path, Reason::UnsupportedDependency);
         }
     }
