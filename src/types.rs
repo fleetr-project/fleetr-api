@@ -151,6 +151,51 @@ pub struct NodeStatus {
     /// omittable -- deliberately not `Option<Ipv4Addr>`.
     #[serde(default)]
     pub address: Option<String>,
+    /// The agent's latest per-Service connection-activity report
+    /// (docs/scale-to-zero.md section 2 in fleetr, fleetr#141): the
+    /// idle signal the controller aggregates for scale-to-zero.
+    /// Written by the Node's own agent on its tick; `None` until the
+    /// first report (an agent that never reports fails awake, never
+    /// idle). Serialized as `null` when absent, like `log_address`,
+    /// so the KCL schema probe sees the field as omittable.
+    #[serde(default)]
+    pub service_activity: Option<ServiceActivityReport>,
+}
+
+/// One agent's per-Service connection activity, as published in its
+/// Node's status (docs/scale-to-zero.md section 2 in fleetr). The
+/// three times are distinct facts and conflating them is a bug:
+/// `reported_at_ms` is this report's heartbeat (freshness is judged
+/// on it alone), each Service's `last_connection_ms` is its last
+/// accepted connection (`0` = reporting, never connected), and
+/// `observed_since_ms` is when this agent started reporting that
+/// Service. A Service absent from `services` means "not reporting",
+/// which is different from `last_connection_ms: 0`. Times are
+/// wall-clock milliseconds on the agent's clock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceActivityReport {
+    #[serde(default)]
+    pub reported_at_ms: u64,
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceActivity>,
+}
+
+/// Activity for one Service in a [`ServiceActivityReport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceActivity {
+    /// Last accepted connection, or `0` for "reporting this Service
+    /// and never saw a connection to it". While a connection is
+    /// open the agent keeps advancing this, so a long-lived
+    /// connection is activity however quiet.
+    #[serde(default)]
+    pub last_connection_ms: u64,
+    /// When this agent started reporting this Service (agent start,
+    /// or the Service first appearing). Resets on agent restart, so
+    /// absence of connections is only proven from here.
+    #[serde(default)]
+    pub observed_since_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,6 +743,9 @@ pub const MAX_SERVICE_PORTS: usize = 64;
 pub const MAX_ENDPOINTS: usize = 1024;
 /// Rules on one Ingress.
 pub const MAX_INGRESS_RULES: usize = 64;
+/// Services in one Node activity report: one entry per Service the
+/// agent proxies, so the bound is on cluster Service count.
+pub const MAX_ACTIVITY_SERVICES: usize = 4096;
 
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -996,6 +1044,16 @@ impl Node {
         if let Some(addr) = &self.status.address {
             if addr.parse::<std::net::Ipv4Addr>().is_err() {
                 e.push("status.address", Reason::InvalidAddress(addr.clone()));
+            }
+        }
+        if let Some(report) = &self.status.service_activity {
+            e.cap_len(
+                "status.serviceActivity.services",
+                report.services.len(),
+                MAX_ACTIVITY_SERVICES,
+            );
+            for name in report.services.keys() {
+                e.name(format!("status.serviceActivity.services.{name}"), name);
             }
         }
         if let Some(cidr) = &self.status.pod_cidr {
@@ -2206,6 +2264,17 @@ mod tests {
                 log_address: None,
                 pod_cidr: Some("10.42.1.0/24".into()),
                 address: None,
+                service_activity: Some(ServiceActivityReport {
+                    reported_at_ms: 1_700_000_000_000,
+                    services: [(
+                        "web".to_string(),
+                        ServiceActivity {
+                            last_connection_ms: 1_699_999_999_000,
+                            observed_since_ms: 1_699_999_000_000,
+                        },
+                    )]
+                    .into(),
+                }),
             },
         };
         fn check<T>(v: &T)
@@ -2286,6 +2355,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.status.address, None);
+    }
+
+    /// `serviceActivity` (fleetr#141) round-trips with its three
+    /// distinct times, is always serialized (null when absent, so
+    /// the KCL probe sees it), loads as `None` from JSON written
+    /// before the field existed, and rejects non-name Service keys
+    /// and an over-cap report. Fails if the field is dropped,
+    /// skip-serialized, not defaulted, or unvalidated.
+    #[test]
+    fn node_service_activity_round_trips_and_is_validated() {
+        let mut n = Node {
+            metadata: meta("n1"),
+            ..Default::default()
+        };
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""serviceActivity":null"#), "{json}");
+        n.status.service_activity = Some(ServiceActivityReport {
+            reported_at_ms: 10_000,
+            services: [
+                (
+                    "web".to_string(),
+                    ServiceActivity {
+                        last_connection_ms: 0,
+                        observed_since_ms: 1_000,
+                    },
+                ),
+                (
+                    "api".to_string(),
+                    ServiceActivity {
+                        last_connection_ms: 9_500,
+                        observed_since_ms: 2_000,
+                    },
+                ),
+            ]
+            .into(),
+        });
+        assert!(n.validate().is_ok());
+        let json = to_canonical_json(&n);
+        assert!(
+            json.contains(
+                r#""serviceActivity":{"reportedAtMs":10000,"services":{"api":{"lastConnectionMs":9500,"observedSinceMs":2000},"web":{"lastConnectionMs":0,"observedSinceMs":1000}}}"#
+            ),
+            "{json}"
+        );
+        assert_eq!(from_json::<Node>(&json).unwrap(), n);
+        let old: Node = from_json(
+            r#"{"metadata":{"name":"n1"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}},"status":{"ready":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.status.service_activity, None);
+        // A Service key that is not a name is refused, with its path.
+        n.status
+            .service_activity
+            .as_mut()
+            .unwrap()
+            .services
+            .insert("Not A Name".into(), ServiceActivity::default());
+        let err = n.validate().unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].path, "status.serviceActivity.services.Not A Name");
+        // Over the cap is refused even when every key is a valid name.
+        n.status.service_activity = Some(ServiceActivityReport {
+            reported_at_ms: 1,
+            services: (0..=MAX_ACTIVITY_SERVICES)
+                .map(|i| (format!("svc-{i}"), ServiceActivity::default()))
+                .collect(),
+        });
+        let err = n.validate().unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].path, "status.serviceActivity.services");
     }
 
     /// `podCidr`/`podIp` round-trip, are always serialized (null when absent, so
@@ -2405,7 +2544,7 @@ mod tests {
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null,"serviceActivity":null}}"#
         );
     }
 
@@ -2544,11 +2683,23 @@ mod tests {
                 log_address: None,
                 pod_cidr: Some("10.42.1.0/24".into()),
                 address: None,
+                service_activity: Some(ServiceActivityReport {
+                    reported_at_ms: 1,
+                    services: [("web".to_string(), ServiceActivity::default())].into(),
+                }),
             },
         };
         assert_unknown_fields_rejected(
             &node,
-            &["", "/metadata", "/spec", "/spec/capacity", "/status"],
+            &[
+                "",
+                "/metadata",
+                "/spec",
+                "/spec/capacity",
+                "/status",
+                "/status/serviceActivity",
+                "/status/serviceActivity/services/web",
+            ],
         );
 
         let mut dep_obj = deployment("d");
