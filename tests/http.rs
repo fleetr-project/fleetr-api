@@ -359,7 +359,7 @@ async fn lease_routes_work_over_mtls() {
     assert_eq!(audit.len(), 2);
     assert!(audit.iter().all(|a| a.actor == "admin"));
     let mut w = agent.watch(Some(Kind::Lease), 0).await.unwrap();
-    assert_eq!(next(&mut w).await.kind, Kind::Lease);
+    assert_eq!(next(&mut w).await.kind, Some(Kind::Lease));
 }
 
 const SHORT: Duration = Duration::from_millis(300);
@@ -440,7 +440,7 @@ async fn request_timeout_does_not_kill_an_idle_watch() {
     // Stay idle for twice the request timeout, then write: the stream must still deliver.
     tokio::time::sleep(SHORT * 2).await;
     agent.create(&pod("web", "img"), Some("t")).await.unwrap();
-    assert_eq!(next(&mut w).await.kind, Kind::Pod);
+    assert_eq!(next(&mut w).await.kind, Some(Kind::Pod));
 }
 
 #[tokio::test]

@@ -49,14 +49,17 @@ use crate::api::{
     check_audit, check_write, key, seed_ops, split_key, Audit, Error, Reader as ApiReader, Resource,
 };
 use crate::policy::{
-    escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind,
-    PolicySnapshot, PolicyWrite, Request as PolicyRequest, Verb,
+    escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision,
+    DenialCoalescer, DenialRecord, PolicyKind, PolicySnapshot, PolicyWrite,
+    Request as PolicyRequest, Verb,
 };
 use crate::types::Kind;
 use crate::types::{from_json, to_canonical_json, Binding, Node, Pod, Role as RoleObj, Service};
 use fleetr_raft::{Index, Input, Message, NodeId, Role, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
-use fleetr_store::{AuditQuery, AuditSegment, Command, MemAudit, Revision, Store, TxnOp};
+use fleetr_store::{
+    AuditQuery, AuditSegment, Command, DenialAudit, MemAudit, Revision, Store, TxnOp,
+};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -275,6 +278,12 @@ pub enum Body {
         req: ReqId,
         index: Option<Index>,
     },
+    /// Denying member -> leader: record this coalesced RBAC denial in audit
+    /// (fleetr#139). A system write, not subject to RBAC; no reply.
+    DenialAudit {
+        record: DenialRecord,
+        at_ms: u64,
+    },
 }
 
 /// Why bytes are not an [`Envelope`].
@@ -314,6 +323,8 @@ const T_READ_AT: u8 = 4;
 /// Forward carrying the write's RBAC verb; the older `T_FORWARD` form
 /// (no verb byte) still decodes, with the verb derived.
 const T_FORWARD_VERB: u8 = 5;
+/// A coalesced denial audit record for the leader to propose (fleetr#139).
+const T_DENIAL_AUDIT: u8 = 6;
 
 fn put_u64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_be_bytes());
@@ -342,6 +353,23 @@ fn verb_of(tag: u8) -> Result<Verb, DecodeError> {
     Verb::ALL
         .get(tag as usize)
         .copied()
+        .ok_or(DecodeError::BadTag(tag))
+}
+
+fn kind_tag(kind: Option<PolicyKind>) -> u8 {
+    kind.map_or(0, |k| {
+        PolicyKind::ALL.iter().position(|x| *x == k).unwrap() as u8 + 1
+    })
+}
+
+fn kind_of(tag: u8) -> Result<Option<PolicyKind>, DecodeError> {
+    if tag == 0 {
+        return Ok(None);
+    }
+    PolicyKind::ALL
+        .get(tag as usize - 1)
+        .copied()
+        .map(Some)
         .ok_or(DecodeError::BadTag(tag))
 }
 
@@ -468,6 +496,7 @@ impl Envelope {
             Body::Written { .. } => T_WRITTEN,
             Body::ReadIndex { .. } => T_READ_INDEX,
             Body::ReadAt { .. } => T_READ_AT,
+            Body::DenialAudit { .. } => T_DENIAL_AUDIT,
         });
         put_u64(&mut b, self.from);
         put_u64(&mut b, self.to);
@@ -501,6 +530,22 @@ impl Envelope {
                         put_u64(&mut b, *i);
                     }
                 }
+            }
+            Body::DenialAudit { record, at_ms } => {
+                put_bytes(&mut b, record.identity.as_bytes());
+                b.push(verb_tag(record.verb));
+                b.push(kind_tag(record.kind));
+                put_opt(&mut b, record.name.as_deref().map(str::as_bytes));
+                put_bytes(&mut b, record.reason.as_bytes());
+                match record.policy_revision {
+                    None => b.push(0),
+                    Some(rev) => {
+                        b.push(1);
+                        put_u64(&mut b, rev);
+                    }
+                }
+                put_u64(&mut b, record.count);
+                put_u64(&mut b, *at_ms);
             }
         }
         b
@@ -538,6 +583,22 @@ impl Envelope {
                 };
                 Body::ReadAt { req, index }
             }
+            T_DENIAL_AUDIT => Body::DenialAudit {
+                record: DenialRecord {
+                    identity: r.string()?,
+                    verb: verb_of(r.u8()?)?,
+                    kind: kind_of(r.u8()?)?,
+                    name: r.opt_string()?,
+                    reason: r.string()?,
+                    policy_revision: match r.u8()? {
+                        0 => None,
+                        1 => Some(r.u64()?),
+                        t => return Err(DecodeError::BadTag(t)),
+                    },
+                    count: r.u64()?,
+                },
+                at_ms: r.u64()?,
+            },
             t => return Err(DecodeError::BadTag(t)),
         };
         if !r.0.is_empty() {
@@ -610,6 +671,25 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     /// Would-deny decisions recorded in log-only mode (newest last,
     /// capped); the host surfaces them for comparison with the matrix.
     would_deny: Vec<String>,
+    /// Coalescer for write denials decided here as leader (fleetr#139);
+    /// flushed on tick into denial audit proposals.
+    denial_coalescer: DenialCoalescer,
+    /// The coalescer's clock: the newest denied write's stamp, advanced by
+    /// the assumed 50 ms tick (see [`WRITE_EXPIRY_TICKS`]).
+    denial_now_ms: u64,
+    /// Coalesced denial records waiting for a known leader to forward to.
+    pending_denials: Vec<(DenialRecord, u64)>,
+}
+
+/// A leader write denial: the 403 message plus the fields the denial audit
+/// record carries (fleetr#139).
+struct WriteDenial {
+    message: String,
+    identity: String,
+    verb: Verb,
+    kind: Option<PolicyKind>,
+    name: Option<String>,
+    reason: String,
 }
 
 impl<W: Wal, A: AuditSegment> Member<W, A> {
@@ -635,6 +715,9 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             policy_from_store: false,
             seed_proposed: false,
             would_deny: Vec::new(),
+            denial_coalescer: DenialCoalescer::new(),
+            denial_now_ms: 0,
+            pending_denials: Vec::new(),
         }
     }
 
@@ -777,13 +860,96 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         Ok((req, out))
     }
 
+    /// Record a coalesced denial decided at this member (a read denial at
+    /// the serving member; write denials are recorded by the leader in
+    /// `propose`). Proposes it when leader, forwards it to the known leader
+    /// otherwise, and queues it while no leader is known. Best-effort: a
+    /// forwarded record whose leader stepped down is dropped (the coalescer
+    /// cap already makes denial audit lossy under flood; shortcut: add an
+    /// ack/retry if denial audit must survive leader churn).
+    pub fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
+        let mut out = Out::default();
+        if self.pending_denials.len() >= crate::policy::DENIAL_CAP_PER_WINDOW {
+            return Ok(out);
+        }
+        self.pending_denials.push((record, at_ms));
+        self.route_denials(&mut out)?;
+        Ok(out)
+    }
+
+    /// Denials dropped by this member's coalescer cap (leader write
+    /// denials) since startup.
+    pub fn denial_dropped(&self) -> u64 {
+        self.denial_coalescer.dropped()
+    }
+
+    /// Send queued denial records to the leader, or propose them here.
+    fn route_denials(&mut self, out: &mut Out) -> io::Result<()> {
+        let Some(leader) = self.replica.node().leader() else {
+            return Ok(());
+        };
+        let pending = std::mem::take(&mut self.pending_denials);
+        for (record, at_ms) in pending {
+            if leader == self.id() {
+                self.propose_denial(&record, at_ms, out)?;
+            } else {
+                let body = Body::DenialAudit { record, at_ms };
+                out.messages.push(self.envelope(leader, body));
+            }
+        }
+        Ok(())
+    }
+
+    /// Leader side: propose a denial audit record. Never recorded into a
+    /// fresh store (revision 0): seeding depends on never having been
+    /// written, and a startup denial must not block it.
+    fn propose_denial(
+        &mut self,
+        record: &DenialRecord,
+        at_ms: u64,
+        out: &mut Out,
+    ) -> io::Result<()> {
+        if self.replica.node().role() != Role::Leader
+            || self.store().current_revision() == 0
+            || record.identity.is_empty()
+            || record.count == 0
+        {
+            return Ok(());
+        }
+        let cmd = Command::Stamped {
+            at_ms,
+            cmd: Box::new(Command::Denial {
+                actor: record.identity.clone(),
+                denial: DenialAudit {
+                    verb: record.verb.as_str().to_string(),
+                    kind: record.kind.map(|k| k.as_str().to_string()),
+                    name: record.name.clone(),
+                    reason: record.reason.clone(),
+                    policy_revision: record.policy_revision,
+                    count: record.count,
+                },
+            }),
+        };
+        let ready = self.replica.propose(&cmd)?;
+        self.absorb(ready, out);
+        Ok(())
+    }
+
     pub fn tick(&mut self) -> io::Result<Out> {
         self.tick += 1;
         let mut out = Out::default();
         let ready = self.replica.step(Input::Tick)?;
         self.absorb(ready, &mut out);
         self.expire_writes(&mut out);
+        // Flush coalesced leader write denials whose window expired; the
+        // tick is assumed 50 ms (see WRITE_EXPIRY_TICKS).
+        self.denial_now_ms = self.denial_now_ms.saturating_add(50);
+        for record in self.denial_coalescer.flush(self.denial_now_ms) {
+            let at_ms = self.denial_now_ms;
+            self.pending_denials.push((record, at_ms));
+        }
         self.route(&mut out)?;
+        self.route_denials(&mut out)?;
         Ok(out)
     }
 
@@ -861,6 +1027,11 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             Body::Written { req, result } => self.written(req, result, &mut out),
             Body::ReadIndex { req } => self.read_index(from, req, &mut out)?,
             Body::ReadAt { req, index } => self.read_at(req, index, &mut out),
+            Body::DenialAudit { record, at_ms } => {
+                // Trusted peer channel, like forwarded writes: the denying
+                // member already coalesced and capped this record.
+                self.propose_denial(&record, at_ms, &mut out)?;
+            }
         }
         Ok(out)
     }
@@ -966,15 +1137,35 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             if let Some(denial) = self.write_denial(&write) {
                 match self.rbac_mode {
                     RbacMode::Enforce => {
+                        // Audit the denial (fleetr#139), coalesced here at
+                        // the denying leader; the record lands when its
+                        // window expires (tick) or a later denial flushes it.
+                        self.denial_now_ms = self.denial_now_ms.max(write.at_ms);
+                        let policy_revision = self.policy.revision();
+                        for record in self.denial_coalescer.observe(
+                            DenialRecord {
+                                identity: denial.identity.clone(),
+                                verb: denial.verb,
+                                kind: denial.kind,
+                                name: denial.name.clone(),
+                                reason: denial.reason.clone(),
+                                policy_revision,
+                                count: 1,
+                            },
+                            write.at_ms,
+                        ) {
+                            self.pending_denials.push((record, write.at_ms));
+                        }
+                        self.route_denials(out)?;
                         let body = Body::Written {
                             req,
-                            result: Err(Error::Forbidden(denial)),
+                            result: Err(Error::Forbidden(denial.message)),
                         };
                         self.reply(origin, body, out);
                         return Ok(());
                     }
                     RbacMode::LogOnly => {
-                        self.record_would_deny(format!("would deny (leader): {denial}"))
+                        self.record_would_deny(format!("would deny (leader): {}", denial.message))
                     }
                 }
             }
@@ -1011,7 +1202,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// origin identity is the audit actor, taken from the client
     /// certificate at the origin and trusted here because the envelope
     /// arrives over the authenticated peer channel (docs/rbac.md §3).
-    fn write_denial(&self, write: &Write) -> Option<String> {
+    fn write_denial(&self, write: &Write) -> Option<WriteDenial> {
         let (kind, name) = split_key(&write.key)?;
         let mut request = PolicyRequest::kinded(
             write.audit.actor.clone(),
@@ -1032,7 +1223,16 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         }
         match evaluate(&self.policy, &request) {
             Decision::Allow => {}
-            Decision::Deny(denial) => return Some(denial.to_string()),
+            Decision::Deny(denial) => {
+                return Some(WriteDenial {
+                    message: denial.to_string(),
+                    identity: denial.identity,
+                    verb: denial.verb,
+                    kind: denial.kind,
+                    name: denial.name,
+                    reason: denial.reason.as_str().to_string(),
+                })
+            }
         }
         // Escalation guard (docs/rbac.md §1): a Role/Binding create or
         // update may not grant what the writer does not hold, decided
@@ -1044,7 +1244,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         let value = write.value.as_deref()?;
         let text = std::str::from_utf8(value).ok()?;
         let actor = &write.audit.actor;
-        match kind {
+        let message = match kind {
             Kind::Role => {
                 let proposed = from_json::<RoleObj>(text).ok()?.to_policy_role();
                 let stored = ApiReader::new(self.store())
@@ -1076,7 +1276,15 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                 )
             }
             _ => None,
-        }
+        }?;
+        Some(WriteDenial {
+            message,
+            identity: actor.clone(),
+            verb: write.verb,
+            kind: Some(PolicyKind::from(kind)),
+            name: Some(name),
+            reason: "escalation guard".to_string(),
+        })
     }
 
     /// Carry the stored server-owned status field over a write that may
@@ -1316,6 +1524,8 @@ enum Applied {
 /// `Server` type serves any member.
 pub trait Host: Send {
     fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)>;
+    /// Record a coalesced denial decided at this member (fleetr#139).
+    fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out>;
     fn read(&mut self) -> io::Result<(ReqId, Out)>;
     fn tick(&mut self) -> io::Result<Out>;
     fn receive(&mut self, env: Envelope) -> io::Result<Out>;
@@ -1335,6 +1545,9 @@ pub trait Host: Send {
 impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
     fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)> {
         Member::submit(self, write)
+    }
+    fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
+        Member::submit_denial(self, record, at_ms)
     }
     fn read(&mut self) -> io::Result<(ReqId, Out)> {
         Member::read(self)
@@ -1687,6 +1900,30 @@ mod tests {
             Body::ReadAt {
                 req: (5, 8),
                 index: None,
+            },
+            Body::DenialAudit {
+                record: DenialRecord {
+                    identity: "mallory".into(),
+                    verb: Verb::Delete,
+                    kind: Some(PolicyKind::Deployment),
+                    name: Some("web".into()),
+                    reason: "no matching rule".into(),
+                    policy_revision: Some(9),
+                    count: 3,
+                },
+                at_ms: 1_700,
+            },
+            Body::DenialAudit {
+                record: DenialRecord {
+                    identity: "mallory".into(),
+                    verb: Verb::Audit,
+                    kind: None,
+                    name: None,
+                    reason: "policy snapshot not ready".into(),
+                    policy_revision: None,
+                    count: 1,
+                },
+                at_ms: 1_800,
             },
         ];
         for body in bodies {

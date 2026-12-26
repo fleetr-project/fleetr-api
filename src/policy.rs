@@ -533,6 +533,146 @@ impl Decision {
     }
 }
 
+/// One coalesced denial, ready to record as a dedicated audit record
+/// (docs/rbac.md section 4): identity, verb, kind, name, reason, the policy
+/// revision that decided, and how many denials collapsed into it. `name` is
+/// the first name seen in the window; later names in the same
+/// (identity, verb, kind) burst are counted, not named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenialRecord {
+    pub identity: String,
+    pub verb: Verb,
+    pub kind: Option<PolicyKind>,
+    pub name: Option<String>,
+    pub reason: String,
+    pub policy_revision: Option<u64>,
+    pub count: u64,
+}
+
+/// Coalescing window for denial audit records (docs/rbac.md section 4).
+pub const DENIAL_WINDOW_MS: u64 = 60_000;
+/// Most denial records one member emits per window; beyond it denials are
+/// dropped and counted in [`DenialCoalescer::dropped`], so a misconfigured
+/// or hostile client cannot flood the Raft log.
+pub const DENIAL_CAP_PER_WINDOW: usize = 64;
+/// Most distinct (identity, verb, kind) bursts tracked at once.
+pub const DENIAL_MAX_PENDING: usize = 256;
+
+struct PendingDenial {
+    record: DenialRecord,
+    window_start_ms: u64,
+}
+
+/// Pure denial coalescer (sans-IO: the caller supplies the clock). Denials
+/// coalesce per (identity, verb, kind) over [`DENIAL_WINDOW_MS`]; a burst
+/// becomes one [`DenialRecord`] with a count when its window expires, which
+/// the caller observes through [`DenialCoalescer::observe`] (returns the
+/// records that expired before this denial) and
+/// [`DenialCoalescer::flush`] (call on a tick). Emission is capped per
+/// window; dropped records are counted, never silently lost from the count.
+#[derive(Default)]
+pub struct DenialCoalescer {
+    pending: std::collections::BTreeMap<(String, Verb, Option<PolicyKind>), PendingDenial>,
+    /// Start of the current emission-cap window and records emitted in it.
+    cap_window_start_ms: u64,
+    emitted_in_window: usize,
+    dropped: u64,
+}
+
+impl DenialCoalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Denials (or coalesced records) dropped by the cap or the pending
+    /// bound since startup.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Note one denial at `now_ms` (`record.count` is how many denials it
+    /// already represents, usually 1); returns records whose window expired
+    /// before it and are ready to emit.
+    pub fn observe(&mut self, record: DenialRecord, now_ms: u64) -> Vec<DenialRecord> {
+        let ready = self.flush(now_ms);
+        let key = (record.identity.clone(), record.verb, record.kind);
+        match self.pending.get_mut(&key) {
+            Some(p) => p.record.count += record.count,
+            None => {
+                if self.pending.len() >= DENIAL_MAX_PENDING {
+                    self.dropped += record.count;
+                } else {
+                    self.pending.insert(
+                        key,
+                        PendingDenial {
+                            record,
+                            window_start_ms: now_ms,
+                        },
+                    );
+                }
+            }
+        }
+        ready
+    }
+
+    /// Note a structured [`Denial`] at `now_ms`.
+    pub fn observe_denial(
+        &mut self,
+        denial: &Denial,
+        policy_revision: Option<u64>,
+        now_ms: u64,
+    ) -> Vec<DenialRecord> {
+        self.observe(
+            DenialRecord {
+                identity: denial.identity.clone(),
+                verb: denial.verb,
+                kind: denial.kind,
+                name: denial.name.clone(),
+                reason: denial.reason.as_str().to_string(),
+                policy_revision,
+                count: 1,
+            },
+            now_ms,
+        )
+    }
+
+    /// Every pending record, window or not: the shutdown flush, so a
+    /// stopping member does not lose the last window's denials. Bypasses
+    /// the emission cap (pending is already bounded).
+    pub fn flush_all(&mut self) -> Vec<DenialRecord> {
+        std::mem::take(&mut self.pending)
+            .into_values()
+            .map(|p| p.record)
+            .collect()
+    }
+
+    /// Records whose coalescing window has expired by `now_ms`, subject to
+    /// the per-window emission cap.
+    pub fn flush(&mut self, now_ms: u64) -> Vec<DenialRecord> {
+        if now_ms >= self.cap_window_start_ms + DENIAL_WINDOW_MS {
+            self.cap_window_start_ms = now_ms;
+            self.emitted_in_window = 0;
+        }
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now_ms >= p.window_start_ms + DENIAL_WINDOW_MS)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut ready = Vec::new();
+        for key in expired {
+            let p = self.pending.remove(&key).expect("key from pending");
+            if self.emitted_in_window >= DENIAL_CAP_PER_WINDOW {
+                self.dropped += p.record.count;
+            } else {
+                self.emitted_in_window += 1;
+                ready.push(p.record);
+            }
+        }
+        ready
+    }
+}
+
 /// The built-in break-glass identity.
 pub const ADMIN_IDENTITY: &str = "admin";
 
@@ -2122,5 +2262,88 @@ mod tests {
                 assert!(allowed(&ready(grown), &request), "monotonicity {request:?}");
             }
         }
+    }
+
+    #[test]
+    fn denial_coalescer_collapses_a_burst_into_one_counted_record() {
+        let mut c = DenialCoalescer::new();
+        for i in 0..5 {
+            let ready = c.observe(
+                DenialRecord {
+                    identity: "mallory".into(),
+                    verb: Verb::Delete,
+                    kind: Some(PolicyKind::Deployment),
+                    name: Some("web".into()),
+                    reason: "no matching rule".into(),
+                    policy_revision: Some(9),
+                    count: 1,
+                },
+                1_000 + i,
+            );
+            assert!(ready.is_empty(), "nothing emits inside the window");
+        }
+        // A different verb is a different burst.
+        c.observe(
+            DenialRecord {
+                identity: "mallory".into(),
+                verb: Verb::Get,
+                kind: Some(PolicyKind::Pod),
+                name: Some("web-0".into()),
+                reason: "no matching rule".into(),
+                policy_revision: Some(9),
+                count: 1,
+            },
+            2_000,
+        );
+        assert!(c.flush(1_000 + DENIAL_WINDOW_MS - 1).is_empty());
+        let ready = c.flush(1_000 + DENIAL_WINDOW_MS);
+        assert_eq!(ready.len(), 1, "only the expired burst emits: {ready:?}");
+        assert_eq!(ready[0].identity, "mallory");
+        assert_eq!(ready[0].verb, Verb::Delete);
+        assert_eq!(ready[0].kind, Some(PolicyKind::Deployment));
+        assert_eq!(ready[0].name.as_deref(), Some("web"));
+        assert_eq!(ready[0].reason, "no matching rule");
+        assert_eq!(ready[0].policy_revision, Some(9));
+        assert_eq!(ready[0].count, 5);
+        let ready = c.flush(2_000 + DENIAL_WINDOW_MS);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].count, 1);
+        assert_eq!(c.dropped(), 0);
+    }
+
+    #[test]
+    fn denial_coalescer_caps_emission_per_window_and_counts_drops() {
+        let mut c = DenialCoalescer::new();
+        for i in 0..(DENIAL_CAP_PER_WINDOW + 3) {
+            c.observe(
+                DenialRecord {
+                    identity: format!("id-{i}"),
+                    verb: Verb::Get,
+                    kind: Some(PolicyKind::Pod),
+                    name: None,
+                    reason: "no matching rule".into(),
+                    policy_revision: Some(1),
+                    count: 1,
+                },
+                0,
+            );
+        }
+        let ready = c.flush(DENIAL_WINDOW_MS);
+        assert_eq!(ready.len(), DENIAL_CAP_PER_WINDOW);
+        assert_eq!(c.dropped(), 3);
+        // The next window emits again.
+        c.observe(
+            DenialRecord {
+                identity: "mallory".into(),
+                verb: Verb::Get,
+                kind: Some(PolicyKind::Pod),
+                name: None,
+                reason: "no matching rule".into(),
+                policy_revision: Some(1),
+                count: 1,
+            },
+            DENIAL_WINDOW_MS,
+        );
+        assert_eq!(c.flush(2 * DENIAL_WINDOW_MS).len(), 1);
     }
 }

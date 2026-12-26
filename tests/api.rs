@@ -558,7 +558,7 @@ fn randomized_watch_never_loses_events() {
                 // Every write is one revision, so an all-kinds watch sees every revision.
                 assert_eq!(e.rev, last_seen + 1, "seed {seed}: gap or duplicate");
                 last_seen = e.rev;
-                let k = (e.kind, e.name.clone());
+                let k = (e.kind.expect("watch events are kinded"), e.name.clone());
                 match e.event_type {
                     EventType::Put => {
                         view.insert(k, e.object.unwrap());
@@ -569,6 +569,7 @@ fn randomized_watch_never_loses_events() {
                             "seed {seed}: delete of unseen {k:?}"
                         );
                     }
+                    EventType::Denied => panic!("watch polls never deliver denials"),
                 }
             }
             assert_eq!(last_seen, api.current_revision(), "seed {seed}");
@@ -632,7 +633,7 @@ fn lease_is_its_own_kind_and_renewal_is_a_cas_write_with_an_audit_actor() {
     assert_eq!(seen.len(), 2);
     assert!(seen
         .iter()
-        .all(|e| e.kind == Kind::Lease && e.audit.actor == "agent-n1"));
+        .all(|e| e.kind == Some(Kind::Lease) && e.audit.actor == "agent-n1"));
     assert_eq!(
         api.get::<Node>("n1", None)
             .unwrap()
@@ -829,9 +830,14 @@ fn volume_and_claim_round_trip_through_create_get_and_watch() {
     let mut w = api.watch(Some(Kind::Volume), 0).unwrap();
     let seen = api.poll(&mut w).unwrap();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].kind, Kind::Volume);
+    assert_eq!(seen[0].kind, Some(Kind::Volume));
     let mut w = api.watch(None, 0).unwrap();
-    let kinds: Vec<Kind> = api.poll(&mut w).unwrap().iter().map(|e| e.kind).collect();
+    let kinds: Vec<Kind> = api
+        .poll(&mut w)
+        .unwrap()
+        .iter()
+        .map(|e| e.kind.expect("watch events are kinded"))
+        .collect();
     assert_eq!(kinds, vec![Kind::Volume, Kind::VolumeClaim]);
 
     // Update, then time travel to the old spec.

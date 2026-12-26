@@ -147,7 +147,7 @@ fn role_binding_crud_watch_audit_and_time_travel() {
     // Watch delivers the Role write; audit records it; time travel reads it.
     let events = api.poll(&mut watch).unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, Kind::Role);
+    assert_eq!(events[0].kind, Some(Kind::Role));
     assert_eq!(events[0].event_type, EventType::Put);
     let records = api.audit(&AuditQuery {
         key_prefix: b"Role/".to_vec(),
