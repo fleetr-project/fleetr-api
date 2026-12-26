@@ -647,6 +647,9 @@ pub enum Reason {
         max: u64,
         actual: u64,
     },
+    /// An RBAC policy rule/binding shape the design rejects (see
+    /// `crate::policy`); the string says which shape and why.
+    InvalidPolicy(String),
     /// A list whose length must match another field.
     LengthMismatch {
         expected: u64,
