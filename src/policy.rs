@@ -116,10 +116,10 @@ impl fmt::Display for Verb {
     }
 }
 
-/// A kind a rule can name: every API kind plus the policy kinds `Role` and
-/// `Binding`, which are not resource [`Kind`]s yet (fleetr-api#80 stores
-/// them). A future kind is denied to everyone except `admin` until a rule
-/// can name it: default-deny covers kinds that do not exist yet.
+/// A kind a rule can name: every API kind, including the policy kinds
+/// `Role` and `Binding` (stored resources since fleetr-api#80). A future
+/// kind is denied to everyone except `admin` until a rule can name it:
+/// default-deny covers kinds that do not exist yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PolicyKind {
     Node,
@@ -184,6 +184,8 @@ impl From<Kind> for PolicyKind {
             Kind::Lease => PolicyKind::Lease,
             Kind::Volume => PolicyKind::Volume,
             Kind::VolumeClaim => PolicyKind::VolumeClaim,
+            Kind::Role => PolicyKind::Role,
+            Kind::Binding => PolicyKind::Binding,
         }
     }
 }
@@ -695,8 +697,9 @@ impl Policy {
 /// cluster-admin). Enforcement (fleetr-api#79) uses this as the default
 /// snapshot while it is gated log-only, so would-deny comparisons run
 /// against the policy a fresh cluster will seed; storing and seeding
-/// these objects exactly once is fleetr-api#80, and turning enforcement
-/// on at startup is fleetr#138. Unknown identities get nothing.
+/// these objects exactly once landed in fleetr-api#80
+/// (`crate::api::seeded_objects`), and turning enforcement on at startup
+/// is fleetr#138. Unknown identities get nothing.
 pub fn seeded_policy() -> Policy {
     use PolicyKind as K;
     use Verb as V;
@@ -811,6 +814,69 @@ pub fn rules_contained(held: &[Rule], proposed: &[Rule]) -> bool {
     proposed
         .iter()
         .all(|rule| rule.validate().is_ok() && rule_contained(held, rule))
+}
+
+/// One `Role`/`Binding` create or update, for the escalation guard.
+/// `stored` is the object being replaced (`None` on create). Deletes need
+/// no guard: they cannot widen access (docs/rbac.md §1).
+#[derive(Debug, Clone, Copy)]
+pub enum PolicyWrite<'a> {
+    Role {
+        proposed: &'a PolicyRole,
+        stored: Option<&'a PolicyRole>,
+    },
+    Binding {
+        proposed: &'a PolicyBinding,
+        stored: Option<&'a PolicyBinding>,
+    },
+}
+
+/// Escalation guard (docs/rbac.md §1, fleetr-api#80): a non-`admin`
+/// identity may not grant what it does not itself hold, checked against
+/// the resulting state, not the delta. Returns the denial message, or
+/// `None` when the write may proceed. `admin` (built-in `cluster-admin`)
+/// is exempt. A shrink-only update — resulting rules covered by the
+/// previously stored Role, or a Binding keeping its subject and naming a
+/// subset of its stored roles — needs no containment check, because it
+/// cannot widen anyone's access. Binding a role requires every rule in
+/// that role, as stored in `policy`, to be contained in the writer's
+/// effective grants; a role name that does not resolve grants nothing.
+pub fn escalation_denial(policy: &Policy, identity: &str, write: PolicyWrite) -> Option<String> {
+    if identity == ADMIN_IDENTITY {
+        return None;
+    }
+    let held: Vec<Rule> = policy
+        .effective_rules(identity)
+        .into_iter()
+        .cloned()
+        .collect();
+    let contained = |rules: &[Rule]| rules_contained(&held, rules);
+    let (kind, name, ok) = match write {
+        PolicyWrite::Role { proposed, stored } => {
+            let shrink = stored.is_some_and(|s| rules_contained(&s.rules, &proposed.rules));
+            ("Role", &proposed.name, shrink || contained(&proposed.rules))
+        }
+        PolicyWrite::Binding { proposed, stored } => {
+            let shrink = stored.is_some_and(|s| {
+                s.subject == proposed.subject && proposed.roles.iter().all(|r| s.roles.contains(r))
+            });
+            let rules: Vec<Rule> = proposed
+                .roles
+                .iter()
+                .filter_map(|name| policy.roles.iter().find(|r| &r.name == name))
+                .flat_map(|role| role.rules.iter().cloned())
+                .collect();
+            ("Binding", &proposed.name, shrink || contained(&rules))
+        }
+    };
+    if ok {
+        None
+    } else {
+        Some(format!(
+            "forbidden: identity {identity:?} may not grant permissions it does not hold \
+             via {kind}/{name} (escalation guard)"
+        ))
+    }
 }
 
 fn rule_contained(held: &[Rule], proposed: &Rule) -> bool {

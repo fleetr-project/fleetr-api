@@ -95,8 +95,10 @@
 //! point. The default mode is log-only ([`RbacMode::LogOnly`]): the matrix
 //! above stays authoritative and would-deny decisions are recorded
 //! ([`Server::rbac_would_deny`]) for comparison, so existing clusters keep
-//! working until Role/Binding resources and seeding land
-//! (fleetr-api#80) and startup turns enforcement on (fleetr#138). In
+//! working until startup seeds policy and turns enforcement on
+//! (fleetr#138); Role/Binding resources, seeding, store-backed snapshots
+//! ([`Server::set_rbac_from_store`]), and the escalation guard landed in
+//! fleetr-api#80. In
 //! [`RbacMode::Enforce`] the policy decision replaces the matrix: denials
 //! are 403 with the design doc's stable message, an unready snapshot
 //! denies every non-`admin` identity fail-closed, watches are re-checked
@@ -107,9 +109,12 @@
 //! stale snapshot here must neither resurrect a revoked write nor deny a
 //! just-granted one, so would-deny writes are recorded and forwarded for
 //! the leader to decide; reads, watch, logs, plan and audit still deny
-//! locally. The host installs mode and
-//! snapshot with [`Server::set_rbac`]; the default snapshot is the seeded
-//! policy of design doc section 5.
+//! locally. The host installs mode and snapshot with
+//! [`Server::set_rbac`], or store-backed evaluation with
+//! [`Server::set_rbac_from_store`]; the default snapshot is the seeded
+//! policy of design doc section 5. Role/Binding writes additionally pass
+//! the escalation guard (design doc section 1): locally here, at the
+//! leader on a replicated server.
 //!
 //! Two modes. [`Server::new`] serves one local [`Api`]. [`Server::replicated`] serves a
 //! cluster [`Member`](crate::cluster::Member): writes go through `Member::submit` and the
@@ -122,13 +127,14 @@
 use crate::api::{merge_update, Api, Audit, Error, Event, Reader, Resource, UpdateKind, Watch};
 use crate::cluster::{Envelope, Host, Out, ReqId, Write};
 use crate::policy::{
-    evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind, PolicySnapshot,
-    Request as PolicyRequest, Verb,
+    escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind,
+    PolicySnapshot, PolicyWrite, Request as PolicyRequest, Verb,
 };
 
 pub use crate::cluster::RbacMode;
 use crate::types::{
-    to_canonical_json, Deployment, Ingress, Kind, Lease, Node, Pod, Service, Volume, VolumeClaim,
+    to_canonical_json, Binding as BindingObj, Deployment, Ingress, Kind, Lease, Node, Pod,
+    Role as RoleObj, Service, Volume, VolumeClaim,
 };
 use bytes::Bytes;
 use fleetr_store::{AuditOp, AuditQuery, Revision, Store};
@@ -356,6 +362,10 @@ struct RbacState {
     mode: RbacMode,
     snapshot: PolicySnapshot,
     would_deny: Vec<String>,
+    /// Refresh `snapshot` from the stored Role/Binding objects before
+    /// evaluating (fleetr-api#80); off when the host installs a snapshot
+    /// with [`Server::set_rbac`].
+    from_store: bool,
 }
 
 impl Default for RbacState {
@@ -367,6 +377,7 @@ impl Default for RbacState {
                 policy: seeded_policy(),
             },
             would_deny: Vec::new(),
+            from_store: false,
         }
     }
 }
@@ -664,6 +675,8 @@ macro_rules! by_kind {
             Kind::Lease => $f::<Lease>($($arg),*).await,
             Kind::Volume => $f::<Volume>($($arg),*).await,
             Kind::VolumeClaim => $f::<VolumeClaim>($($arg),*).await,
+            Kind::Role => $f::<RoleObj>($($arg),*).await,
+            Kind::Binding => $f::<BindingObj>($($arg),*).await,
         }
     };
 }
@@ -842,12 +855,134 @@ impl Server {
             let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
             rbac.mode = mode;
             rbac.snapshot = snapshot.clone();
+            rbac.from_store = false;
         }
         if let Core::Replicated(r) = &mut *self.lock() {
             r.host.set_rbac(mode, snapshot);
         }
         let revision = self.lock().store().current_revision();
         self.rev.send_replace(revision);
+    }
+
+    /// Evaluate against the stored `Role`/`Binding` objects
+    /// (fleetr-api#80): the snapshot is refreshed from the local store
+    /// before each evaluation, so a binding change takes effect without
+    /// restart — reads may lag a leader by watch delivery on a follower,
+    /// writes are re-evaluated authoritatively at the leader against its
+    /// applied revision (docs/rbac.md §3). A snapshot that fails to
+    /// build (corrupt or over-cap policy) fails closed as unready, which
+    /// `admin` can still repair through. Startup wiring (seeding,
+    /// enforcement gate) is fleetr#138.
+    pub fn set_rbac_from_store(&self, mode: RbacMode) {
+        {
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            rbac.mode = mode;
+            rbac.snapshot = PolicySnapshot::Unready;
+            rbac.from_store = true;
+        }
+        if let Core::Replicated(r) = &mut *self.lock() {
+            r.host.set_rbac_from_store(mode);
+        }
+        self.refresh_rbac();
+        let revision = self.lock().store().current_revision();
+        self.rev.send_replace(revision);
+    }
+
+    /// Refresh the store-backed snapshot if the store has moved past it.
+    fn refresh_rbac(&self) {
+        let (from_store, revision) = {
+            let rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            (rbac.from_store, rbac.snapshot.revision())
+        };
+        if !from_store {
+            return;
+        }
+        let current = self.lock().store().current_revision();
+        if revision == Some(current) {
+            return;
+        }
+        let snapshot = self
+            .read(|r| r.policy_snapshot(None))
+            .unwrap_or(PolicySnapshot::Unready);
+        let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+        // A concurrent set_rbac may have replaced the mode meanwhile.
+        if rbac.from_store {
+            rbac.snapshot = snapshot;
+        }
+    }
+
+    /// Escalation guard for a local `Role`/`Binding` create or update
+    /// (docs/rbac.md §1): in enforce mode a grant the writer does not
+    /// hold is 403; in log-only mode it is recorded as would-deny and
+    /// the matrix decides. On a replicated server the leader decides
+    /// (see `cluster`), so this is a no-op there. Other kinds pass.
+    fn check_escalation<T: Resource>(&self, obj: &T, audit: &Audit) -> Result<(), ClientError> {
+        if !matches!(T::KIND, Kind::Role | Kind::Binding) || self.is_replicated() {
+            return Ok(());
+        }
+        self.refresh_rbac();
+        let (mode, snapshot) = {
+            let rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            (rbac.mode, rbac.snapshot.clone())
+        };
+        let PolicySnapshot::Ready { policy, .. } = &snapshot else {
+            // Unready already denies every non-admin write in enforce
+            // mode; admin is guard-exempt.
+            return Ok(());
+        };
+        let json = to_canonical_json(obj);
+        let denial = match T::KIND {
+            Kind::Role => {
+                let Ok(proposed) = crate::types::from_json::<RoleObj>(&json) else {
+                    return Ok(());
+                };
+                let proposed = proposed.to_policy_role();
+                let stored = self
+                    .read(|r| r.get::<RoleObj>(&proposed.name, None))
+                    .ok()
+                    .map(|r| r.to_policy_role());
+                escalation_denial(
+                    policy,
+                    &audit.actor,
+                    PolicyWrite::Role {
+                        proposed: &proposed,
+                        stored: stored.as_ref(),
+                    },
+                )
+            }
+            _ => {
+                let Ok(proposed) = crate::types::from_json::<BindingObj>(&json) else {
+                    return Ok(());
+                };
+                let proposed = proposed.to_policy_binding();
+                let stored = self
+                    .read(|r| r.get::<BindingObj>(&proposed.name, None))
+                    .ok()
+                    .map(|b| b.to_policy_binding());
+                escalation_denial(
+                    policy,
+                    &audit.actor,
+                    PolicyWrite::Binding {
+                        proposed: &proposed,
+                        stored: stored.as_ref(),
+                    },
+                )
+            }
+        };
+        match (mode, denial) {
+            (_, None) => Ok(()),
+            (RbacMode::Enforce, Some(denial)) => forbidden(denial),
+            (RbacMode::LogOnly, Some(denial)) => {
+                let line = format!("would deny: {denial}");
+                eprintln!("rbac: {line}");
+                let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+                if rbac.would_deny.len() >= 1024 {
+                    rbac.would_deny.remove(0);
+                }
+                rbac.would_deny.push(line);
+                Ok(())
+            }
+        }
     }
 
     pub fn rbac_mode(&self) -> RbacMode {
@@ -1069,6 +1204,7 @@ impl Server {
     }
 
     async fn create<T: Resource>(&self, mut obj: T, audit: Audit) -> Result<T, ClientError> {
+        self.check_escalation(&obj, &audit)?;
         obj.reset_status();
         if !self.is_replicated() {
             return self
@@ -1114,6 +1250,9 @@ impl Server {
             UpdateKind::Spec => Verb::Update,
             UpdateKind::Status => Verb::Status,
         };
+        if verb == Verb::Update {
+            self.check_escalation(&obj, &audit)?;
+        }
         let (mode, snapshot) = {
             let rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
             (rbac.mode, rbac.snapshot.clone())
@@ -1350,6 +1489,7 @@ impl Server {
         if actor.is_empty() {
             return forbidden("the client certificate has no identity".into());
         }
+        self.refresh_rbac();
         let Some(request) = policy_request(actor, method, segs, query, body, |name| {
             self.read(|r| r.get::<Pod>(name, None))
                 .ok()
@@ -1524,6 +1664,7 @@ impl Server {
             loop {
                 // Re-check on every wake: a snapshot change that revokes
                 // this watch terminates it with a Forbidden line.
+                self.refresh_rbac();
                 {
                     let (mode, snapshot) = {
                         let state = rbac.lock().unwrap_or_else(|e| e.into_inner());

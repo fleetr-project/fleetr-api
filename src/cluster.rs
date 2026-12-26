@@ -45,13 +45,15 @@
 //! and returns the store revision it may read at. A deposed or partitioned leader cannot
 //! gather the quorum, so it cannot serve a stale linearizable read.
 
-use crate::api::{check_audit, check_write, key, split_key, Audit, Error, Resource};
+use crate::api::{
+    check_audit, check_write, key, seed_ops, split_key, Audit, Error, Reader as ApiReader, Resource,
+};
 use crate::policy::{
-    evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind, PolicySnapshot,
-    Request as PolicyRequest, Verb,
+    escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind,
+    PolicySnapshot, PolicyWrite, Request as PolicyRequest, Verb,
 };
 use crate::types::Kind;
-use crate::types::{from_json, to_canonical_json, Node, Pod, Service};
+use crate::types::{from_json, to_canonical_json, Binding, Node, Pod, Role as RoleObj, Service};
 use fleetr_raft::{Index, Input, Message, NodeId, Role, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
 use fleetr_store::{AuditQuery, AuditSegment, Command, MemAudit, Revision, Store, TxnOp};
@@ -82,8 +84,9 @@ pub const MAX_PENDING_WRITES: usize = 1024;
 /// denies or only records would-deny decisions. The default is
 /// [`RbacMode::LogOnly`]: the hard-coded HTTP matrix stays authoritative
 /// and the new evaluation is compared against real traffic, so existing
-/// clusters keep working before Role/Binding resources and seeding land
-/// (fleetr-api#80) and startup turns enforcement on (fleetr#138).
+/// clusters keep working until startup seeds policy and turns
+/// enforcement on (fleetr#138); Role/Binding resources, seeding, and the
+/// escalation guard landed in fleetr-api#80.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RbacMode {
     #[default]
@@ -596,6 +599,14 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     /// RBAC mode + policy snapshot for leader-side write re-evaluation.
     rbac_mode: RbacMode,
     policy: PolicySnapshot,
+    /// Refresh `policy` from the stored Role/Binding objects before
+    /// evaluating a write (fleetr-api#80); off when the host installs a
+    /// snapshot with [`Member::set_rbac`].
+    policy_from_store: bool,
+    /// A seeding proposal is in flight; cleared once the store is written
+    /// or leadership is lost, so a later leader may retry on a still-fresh
+    /// store (docs/rbac.md §5).
+    seed_proposed: bool,
     /// Would-deny decisions recorded in log-only mode (newest last,
     /// capped); the host surfaces them for comparison with the matrix.
     would_deny: Vec<String>,
@@ -621,19 +632,89 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                 revision: 0,
                 policy: seeded_policy(),
             },
+            policy_from_store: false,
+            seed_proposed: false,
             would_deny: Vec::new(),
         }
     }
 
     /// Set the RBAC mode and the policy snapshot this member evaluates
     /// forwarded writes against when it is leader. The host owns snapshot
-    /// freshness (watch-fed, refreshed to the applied revision before a
-    /// write is evaluated) once Role/Binding resources exist
-    /// (fleetr-api#80 / fleetr#138); until then the default is log-only
-    /// against the seeded policy.
+    /// freshness in this mode; [`Member::set_rbac_from_store`] instead
+    /// refreshes from the stored Role/Binding objects (fleetr-api#80).
+    /// The default is log-only against the seeded policy.
     pub fn set_rbac(&mut self, mode: RbacMode, policy: PolicySnapshot) {
         self.rbac_mode = mode;
         self.policy = policy;
+        self.policy_from_store = false;
+    }
+
+    /// Evaluate against the stored `Role`/`Binding` objects
+    /// (fleetr-api#80): the snapshot is refreshed from the local store at
+    /// its applied revision before a leader evaluates a write, so a
+    /// binding change takes effect without restart and an acknowledged
+    /// revocation cannot still allow a write (docs/rbac.md §3). Starts
+    /// [`PolicySnapshot::Unready`] until the first refresh; a snapshot
+    /// that fails to build (corrupt or over-cap policy) also fails
+    /// closed as unready, which `admin` can still repair through.
+    pub fn set_rbac_from_store(&mut self, mode: RbacMode) {
+        self.rbac_mode = mode;
+        self.policy = PolicySnapshot::Unready;
+        self.policy_from_store = true;
+        self.refresh_policy();
+    }
+
+    /// Refresh the store-backed snapshot if the store has moved past it.
+    fn refresh_policy(&mut self) {
+        if !self.policy_from_store {
+            return;
+        }
+        let current = self.store().current_revision();
+        if self.policy.revision() == Some(current) {
+            return;
+        }
+        self.policy = ApiReader::new(self.store())
+            .policy_snapshot(None)
+            .unwrap_or(PolicySnapshot::Unready);
+    }
+
+    /// Propose seeding the default Roles/Bindings (docs/rbac.md §5) if
+    /// this member is leader and the store is fresh (revision 0, never
+    /// written): one atomic transaction, exactly once, never resurrected
+    /// after an operator deletes the seeded policy. A non-leader, a
+    /// written store, and a seed already in flight propose nothing and
+    /// return an empty [`Out`], so the host may call this every tick
+    /// during cluster formation; if the proposal does not commit, the
+    /// next leader retries against the still-fresh store. There is no
+    /// completion reply: the seed has landed once the store revision
+    /// moves past 0. Startup wiring (when to call, enforcement gate) is
+    /// fleetr#138.
+    pub fn seed_policy_if_empty(&mut self, audit: &Audit, at_ms: u64) -> io::Result<Out> {
+        let mut out = Out::default();
+        if self.replica.node().role() != Role::Leader {
+            self.seed_proposed = false;
+            return Ok(out);
+        }
+        if self.seed_proposed || self.store().current_revision() != 0 {
+            return Ok(out);
+        }
+        if check_audit(audit).is_err() {
+            return Ok(out);
+        }
+        let cmd = Command::Audited {
+            actor: audit.actor.clone(),
+            reason: audit.reason.clone(),
+            cmd: Box::new(Command::Stamped {
+                at_ms,
+                cmd: Box::new(Command::Txn { ops: seed_ops() }),
+            }),
+        };
+        let ready = self.replica.propose(&cmd)?;
+        if ready.proposed.is_some() {
+            self.seed_proposed = true;
+        }
+        self.absorb(ready, &mut out);
+        Ok(out)
     }
 
     pub fn rbac_mode(&self) -> RbacMode {
@@ -878,6 +959,10 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         // drops the forward and the origin retries, as before.
         let mut write = write;
         if self.replica.node().role() == Role::Leader {
+            // The leader evaluates against policy at its applied revision:
+            // refresh the store-backed snapshot first, so an acknowledged
+            // grant or revocation is always seen (docs/rbac.md §3).
+            self.refresh_policy();
             if let Some(denial) = self.write_denial(&write) {
                 match self.rbac_mode {
                     RbacMode::Enforce => {
@@ -932,7 +1017,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             write.audit.actor.clone(),
             write.verb,
             PolicyKind::from(kind),
-            Some(name),
+            Some(name.clone()),
         );
         if kind == Kind::Pod && write.verb == Verb::Status {
             // `self` status scope follows the stored Pod's binding.
@@ -946,8 +1031,51 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             request = request.with_pod_node_name(node_name);
         }
         match evaluate(&self.policy, &request) {
-            Decision::Allow => None,
-            Decision::Deny(denial) => Some(denial.to_string()),
+            Decision::Allow => {}
+            Decision::Deny(denial) => return Some(denial.to_string()),
+        }
+        // Escalation guard (docs/rbac.md §1): a Role/Binding create or
+        // update may not grant what the writer does not hold, decided
+        // here at the leader against the same refreshed snapshot. Deletes
+        // cannot widen access and need no guard.
+        let PolicySnapshot::Ready { policy, .. } = &self.policy else {
+            return None;
+        };
+        let value = write.value.as_deref()?;
+        let text = std::str::from_utf8(value).ok()?;
+        let actor = &write.audit.actor;
+        match kind {
+            Kind::Role => {
+                let proposed = from_json::<RoleObj>(text).ok()?.to_policy_role();
+                let stored = ApiReader::new(self.store())
+                    .get::<RoleObj>(&name, None)
+                    .ok()
+                    .map(|r| r.to_policy_role());
+                escalation_denial(
+                    policy,
+                    actor,
+                    PolicyWrite::Role {
+                        proposed: &proposed,
+                        stored: stored.as_ref(),
+                    },
+                )
+            }
+            Kind::Binding => {
+                let proposed = from_json::<Binding>(text).ok()?.to_policy_binding();
+                let stored = ApiReader::new(self.store())
+                    .get::<Binding>(&name, None)
+                    .ok()
+                    .map(|b| b.to_policy_binding());
+                escalation_denial(
+                    policy,
+                    actor,
+                    PolicyWrite::Binding {
+                        proposed: &proposed,
+                        stored: stored.as_ref(),
+                    },
+                )
+            }
+            _ => None,
         }
     }
 
@@ -1196,6 +1324,8 @@ pub trait Host: Send {
     fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord>;
     /// Set RBAC mode + snapshot for leader-side write re-evaluation.
     fn set_rbac(&mut self, _mode: RbacMode, _policy: PolicySnapshot) {}
+    /// Evaluate against the stored Role/Binding objects (fleetr-api#80).
+    fn set_rbac_from_store(&mut self, _mode: RbacMode) {}
     /// Would-deny decisions recorded in log-only mode.
     fn would_deny(&self) -> Vec<String> {
         Vec::new()
@@ -1223,6 +1353,9 @@ impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
     }
     fn set_rbac(&mut self, mode: RbacMode, policy: PolicySnapshot) {
         Member::set_rbac(self, mode, policy)
+    }
+    fn set_rbac_from_store(&mut self, mode: RbacMode) {
+        Member::set_rbac_from_store(self, mode)
     }
     fn would_deny(&self) -> Vec<String> {
         self.would_deny.clone()
