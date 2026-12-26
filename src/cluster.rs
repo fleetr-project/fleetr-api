@@ -51,7 +51,7 @@ use crate::api::{
 use crate::policy::{
     escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision,
     DenialCoalescer, DenialRecord, PolicyKind, PolicySnapshot, PolicyWrite,
-    Request as PolicyRequest, Verb,
+    Request as PolicyRequest, Verb, DENIAL_CAP_PER_WINDOW, DENIAL_WINDOW_MS,
 };
 use crate::types::Kind;
 use crate::types::{from_json, to_canonical_json, Binding, Node, Pod, Role as RoleObj, Service};
@@ -641,6 +641,17 @@ struct Proposal {
     write: Write,
 }
 
+/// Most peers whose denial-audit rate the leader tracks at once; a record
+/// from a further peer in the same window is dropped and counted, so the
+/// tracking map itself stays bounded however many sender ids arrive.
+const MAX_DENIAL_PEERS: usize = 64;
+
+/// One peer's denial-audit allowance in the current window (fleetr-api#89).
+struct PeerDenialWindow {
+    window_start_ms: u64,
+    accepted: usize,
+}
+
 /// One API member: a store replica plus request routing. See the module docs.
 pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     replica: Replica<W, A>,
@@ -678,7 +689,19 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     /// the assumed 50 ms tick (see [`WRITE_EXPIRY_TICKS`]).
     denial_now_ms: u64,
     /// Coalesced denial records waiting for a known leader to forward to.
+    /// Bounded by [`DENIAL_CAP_PER_WINDOW`] on every push path
+    /// (fleetr-api#89); overflow is dropped and counted.
     pending_denials: Vec<(DenialRecord, u64)>,
+    /// Denials dropped by the pending-queue bound and by the leader-side
+    /// peer cap, on top of the coalescer's own drops.
+    denial_overflow_dropped: u64,
+    /// Leader side: denial-audit records accepted per peer in the current
+    /// window, so one peer cannot flood the Raft log (fleetr-api#89).
+    peer_denial_windows: BTreeMap<NodeId, PeerDenialWindow>,
+    /// The peer cap's clock: advanced only by [`Member::tick`] (assumed
+    /// 50 ms), never by a timestamp a peer supplies, so a forged `at_ms`
+    /// cannot reset a peer's window early.
+    peer_denial_now_ms: u64,
 }
 
 /// A leader write denial: the 403 message plus the fields the denial audit
@@ -718,6 +741,9 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             denial_coalescer: DenialCoalescer::new(),
             denial_now_ms: 0,
             pending_denials: Vec::new(),
+            denial_overflow_dropped: 0,
+            peer_denial_windows: BTreeMap::new(),
+            peer_denial_now_ms: 0,
         }
     }
 
@@ -869,18 +895,66 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// ack/retry if denial audit must survive leader churn).
     pub fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
         let mut out = Out::default();
-        if self.pending_denials.len() >= crate::policy::DENIAL_CAP_PER_WINDOW {
-            return Ok(out);
-        }
-        self.pending_denials.push((record, at_ms));
+        self.queue_denial(record, at_ms);
         self.route_denials(&mut out)?;
         Ok(out)
     }
 
-    /// Denials dropped by this member's coalescer cap (leader write
-    /// denials) since startup.
+    /// Queue one coalesced denial record for the leader, bounded: while no
+    /// leader is known the queue holds at most [`DENIAL_CAP_PER_WINDOW`]
+    /// records however many windows flush into it, and overflow is dropped
+    /// and counted in [`Member::denial_dropped`] (fleetr-api#89). Every
+    /// push into `pending_denials` goes through here.
+    fn queue_denial(&mut self, record: DenialRecord, at_ms: u64) {
+        if self.pending_denials.len() >= DENIAL_CAP_PER_WINDOW {
+            self.count_denial_drop(&record);
+            return;
+        }
+        self.pending_denials.push((record, at_ms));
+    }
+
+    fn count_denial_drop(&mut self, record: &DenialRecord) {
+        self.denial_overflow_dropped = self
+            .denial_overflow_dropped
+            .saturating_add(record.count.max(1));
+    }
+
+    /// Denials dropped since startup: by this member's coalescer cap
+    /// (leader write denials), by the pending-queue bound, and by the
+    /// leader-side peer cap on `DenialAudit` messages (fleetr-api#89).
     pub fn denial_dropped(&self) -> u64 {
-        self.denial_coalescer.dropped()
+        self.denial_coalescer
+            .dropped()
+            .saturating_add(self.denial_overflow_dropped)
+    }
+
+    /// Leader side: whether one more denial-audit record from `from` fits
+    /// that peer's allowance of [`DENIAL_CAP_PER_WINDOW`] records per
+    /// [`DENIAL_WINDOW_MS`] — the same cap an honest member's coalescer
+    /// already emits under, so honest peers are unaffected and a buggy or
+    /// hostile one cannot flood the Raft log (fleetr-api#89). The window
+    /// runs on this member's tick clock, not the record's `at_ms`.
+    fn accept_peer_denial(&mut self, from: NodeId) -> bool {
+        let now = self.peer_denial_now_ms;
+        self.peer_denial_windows
+            .retain(|_, w| now < w.window_start_ms.saturating_add(DENIAL_WINDOW_MS));
+        if !self.peer_denial_windows.contains_key(&from)
+            && self.peer_denial_windows.len() >= MAX_DENIAL_PEERS
+        {
+            return false;
+        }
+        let window = self
+            .peer_denial_windows
+            .entry(from)
+            .or_insert(PeerDenialWindow {
+                window_start_ms: now,
+                accepted: 0,
+            });
+        if window.accepted >= DENIAL_CAP_PER_WINDOW {
+            return false;
+        }
+        window.accepted += 1;
+        true
     }
 
     /// Send queued denial records to the leader, or propose them here.
@@ -900,6 +974,15 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         Ok(())
     }
 
+    /// Whether a denial record would be proposed here at all (leader, a
+    /// store seeding no longer depends on, a well-formed record).
+    fn denial_proposable(&self, record: &DenialRecord) -> bool {
+        self.replica.node().role() == Role::Leader
+            && self.store().current_revision() != 0
+            && !record.identity.is_empty()
+            && record.count != 0
+    }
+
     /// Leader side: propose a denial audit record. Never recorded into a
     /// fresh store (revision 0): seeding depends on never having been
     /// written, and a startup denial must not block it.
@@ -909,11 +992,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         at_ms: u64,
         out: &mut Out,
     ) -> io::Result<()> {
-        if self.replica.node().role() != Role::Leader
-            || self.store().current_revision() == 0
-            || record.identity.is_empty()
-            || record.count == 0
-        {
+        if !self.denial_proposable(record) {
             return Ok(());
         }
         let cmd = Command::Stamped {
@@ -944,9 +1023,10 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         // Flush coalesced leader write denials whose window expired; the
         // tick is assumed 50 ms (see WRITE_EXPIRY_TICKS).
         self.denial_now_ms = self.denial_now_ms.saturating_add(50);
+        self.peer_denial_now_ms = self.peer_denial_now_ms.saturating_add(50);
         for record in self.denial_coalescer.flush(self.denial_now_ms) {
             let at_ms = self.denial_now_ms;
-            self.pending_denials.push((record, at_ms));
+            self.queue_denial(record, at_ms);
         }
         self.route(&mut out)?;
         self.route_denials(&mut out)?;
@@ -1028,9 +1108,20 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             Body::ReadIndex { req } => self.read_index(from, req, &mut out)?,
             Body::ReadAt { req, index } => self.read_at(req, index, &mut out),
             Body::DenialAudit { record, at_ms } => {
-                // Trusted peer channel, like forwarded writes: the denying
-                // member already coalesced and capped this record.
-                self.propose_denial(&record, at_ms, &mut out)?;
+                // The peer channel is authenticated, but the coalescer cap
+                // only binds an honest denying member: bound what one peer
+                // can make this leader propose, counting the drops, so a
+                // buggy or hostile member cannot flood the Raft log with
+                // denial records (fleetr-api#89). A record that would not
+                // be proposed anyway (not leader, fresh store, malformed)
+                // consumes no allowance.
+                if self.denial_proposable(&record) {
+                    if self.accept_peer_denial(from) {
+                        self.propose_denial(&record, at_ms, &mut out)?;
+                    } else {
+                        self.count_denial_drop(&record);
+                    }
+                }
             }
         }
         Ok(out)
@@ -1154,7 +1245,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                             },
                             write.at_ms,
                         ) {
-                            self.pending_denials.push((record, write.at_ms));
+                            self.queue_denial(record, write.at_ms);
                         }
                         self.route_denials(out)?;
                         let body = Body::Written {
@@ -2138,5 +2229,124 @@ mod tests {
         assert!(m.replica().node().log().is_empty());
         let out = m.compact_log().unwrap();
         assert!(out.messages.is_empty());
+    }
+
+    fn denial_record(identity: &str) -> DenialRecord {
+        DenialRecord {
+            identity: identity.into(),
+            verb: Verb::Delete,
+            kind: Some(PolicyKind::Deployment),
+            name: Some("web".into()),
+            reason: "no matching rule".into(),
+            policy_revision: Some(1),
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn peer_denial_audit_is_capped_per_peer_per_window_and_drops_are_counted() {
+        let cfg = Config {
+            id: 1,
+            voters: vec![1],
+            election_ticks: 3,
+            heartbeat_ticks: 1,
+            seed: 1,
+        };
+        let mut m = Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 0);
+        while m.replica().node().role() != Role::Leader {
+            m.tick().unwrap();
+        }
+        // A written store, so denial records are proposable at all.
+        let (_, out) = m.submit(w(0, "x")).unwrap();
+        assert_eq!(out.writes[0].1, Ok(1));
+
+        // One peer floods past the cap, stamping each record a whole
+        // window later than the last: the untrusted `at_ms` must not reset
+        // its allowance, only the leader's tick clock may.
+        let excess = 5;
+        for i in 0..DENIAL_CAP_PER_WINDOW + excess {
+            let env = Envelope {
+                from: 2,
+                to: 1,
+                body: Body::DenialAudit {
+                    record: denial_record("mallory"),
+                    at_ms: i as u64 * DENIAL_WINDOW_MS,
+                },
+            };
+            m.receive(env).unwrap();
+        }
+        assert_eq!(
+            m.store().current_revision(),
+            1 + DENIAL_CAP_PER_WINDOW as u64,
+            "only the cap's worth of peer records reached the log"
+        );
+        assert_eq!(m.denial_dropped(), excess as u64, "drops are counted");
+
+        // The cap is per peer: another member's honest record still lands.
+        let env = Envelope {
+            from: 3,
+            to: 1,
+            body: Body::DenialAudit {
+                record: denial_record("alice"),
+                at_ms: 0,
+            },
+        };
+        m.receive(env).unwrap();
+        assert_eq!(
+            m.store().current_revision(),
+            2 + DENIAL_CAP_PER_WINDOW as u64
+        );
+        assert_eq!(m.denial_dropped(), excess as u64);
+
+        // After a window of ticks the first peer may emit again.
+        for _ in 0..DENIAL_WINDOW_MS / 50 {
+            m.tick().unwrap();
+        }
+        let env = Envelope {
+            from: 2,
+            to: 1,
+            body: Body::DenialAudit {
+                record: denial_record("mallory"),
+                at_ms: 0,
+            },
+        };
+        m.receive(env).unwrap();
+        assert_eq!(
+            m.store().current_revision(),
+            3 + DENIAL_CAP_PER_WINDOW as u64
+        );
+        assert_eq!(m.denial_dropped(), excess as u64);
+    }
+
+    #[test]
+    fn pending_denials_stay_bounded_across_ticks_with_no_leader_known() {
+        let mut m = isolated();
+        assert_eq!(m.replica().node().leader(), None, "test premise");
+        // Fill the queue through the host path; overflow drops are counted.
+        for _ in 0..DENIAL_CAP_PER_WINDOW + 3 {
+            m.submit_denial(denial_record("mallory"), 0).unwrap();
+        }
+        assert_eq!(m.pending_denials.len(), DENIAL_CAP_PER_WINDOW);
+        assert_eq!(m.denial_dropped(), 3);
+
+        // A later coalescer window flushes into the still-full queue on
+        // tick: the queue must not grow past the cap, and those records
+        // are counted as dropped too.
+        let flushed = 10;
+        for i in 0..flushed {
+            let ready = m
+                .denial_coalescer
+                .observe(denial_record(&format!("user-{i}")), 0);
+            assert!(ready.is_empty(), "nothing expired yet");
+        }
+        for _ in 0..DENIAL_WINDOW_MS / 50 {
+            m.tick().unwrap();
+            assert!(
+                m.pending_denials.len() <= DENIAL_CAP_PER_WINDOW,
+                "pending denials grew past the cap with no leader known"
+            );
+        }
+        assert_eq!(m.pending_denials.len(), DENIAL_CAP_PER_WINDOW);
+        assert_eq!(m.denial_dropped(), 3 + flushed as u64);
     }
 }
