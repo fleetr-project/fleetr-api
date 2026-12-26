@@ -46,8 +46,12 @@
 //! gather the quorum, so it cannot serve a stale linearizable read.
 
 use crate::api::{check_audit, check_write, key, split_key, Audit, Error, Resource};
-use crate::types::to_canonical_json;
+use crate::policy::{
+    evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind, PolicySnapshot,
+    Request as PolicyRequest, Verb,
+};
 use crate::types::Kind;
+use crate::types::{from_json, to_canonical_json, Node, Pod, Service};
 use fleetr_raft::{Index, Input, Message, NodeId, Role, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
 use fleetr_store::{AuditQuery, AuditSegment, Command, MemAudit, Revision, Store, TxnOp};
@@ -74,6 +78,19 @@ pub const WRITE_EXPIRY_TICKS: u64 = 600;
 /// [`Error::Expired`] instead of queueing.
 pub const MAX_PENDING_WRITES: usize = 1024;
 
+/// Whether RBAC evaluation (docs/rbac.md section 5, landing step 2)
+/// denies or only records would-deny decisions. The default is
+/// [`RbacMode::LogOnly`]: the hard-coded HTTP matrix stays authoritative
+/// and the new evaluation is compared against real traffic, so existing
+/// clusters keep working before Role/Binding resources and seeding land
+/// (fleetr-api#80) and startup turns enforcement on (fleetr#138).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RbacMode {
+    #[default]
+    LogOnly,
+    Enforce,
+}
+
 /// A CAS write of one key, as submitted by a client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write {
@@ -92,6 +109,10 @@ pub struct Write {
     /// With it the write is a two-key store `Txn`: both CAS checks hold or neither key
     /// changes.
     pub also: Option<Also>,
+    /// The API operation this write came from, for leader-side RBAC
+    /// re-evaluation (fleetr-api#79): a CAS put alone cannot distinguish
+    /// `update` from `status`, and the leader, not the origin, decides.
+    pub verb: Verb,
 }
 
 /// The second key of a two-key [`Write`] (see [`Write::bind`]); same meaning as the
@@ -105,7 +126,24 @@ pub struct Also {
 
 impl Write {
     /// Create or replace `obj`; its `resourceVersion` is the CAS precondition (0 = create).
-    pub fn put<T: Resource>(mut obj: T, audit: Audit, at_ms: u64) -> Result<Write, Error> {
+    /// The verb is derived (`create` for version 0, else `update`); use
+    /// [`Write::put_as`] for a status write.
+    pub fn put<T: Resource>(obj: T, audit: Audit, at_ms: u64) -> Result<Write, Error> {
+        let verb = if obj.meta().resource_version == 0 {
+            Verb::Create
+        } else {
+            Verb::Update
+        };
+        Write::put_as(verb, obj, audit, at_ms)
+    }
+
+    /// Like [`Write::put`], with the operation named explicitly.
+    pub fn put_as<T: Resource>(
+        verb: Verb,
+        mut obj: T,
+        audit: Audit,
+        at_ms: u64,
+    ) -> Result<Write, Error> {
         check_audit(&audit)?;
         obj.check().map_err(Error::Invalid)?;
         let expected = obj.meta().resource_version;
@@ -120,6 +158,7 @@ impl Write {
             at_ms,
             floor: 0,
             also: None,
+            verb,
         })
     }
 
@@ -144,6 +183,7 @@ impl Write {
                 expected: node.expected_mod_rev,
                 value: node_value,
             }),
+            verb: Verb::Bind,
         })
     }
 
@@ -163,6 +203,7 @@ impl Write {
             at_ms,
             floor: 0,
             also: None,
+            verb: Verb::Delete,
         })
     }
 
@@ -267,6 +308,9 @@ const T_FORWARD: u8 = 1;
 const T_WRITTEN: u8 = 2;
 const T_READ_INDEX: u8 = 3;
 const T_READ_AT: u8 = 4;
+/// Forward carrying the write's RBAC verb; the older `T_FORWARD` form
+/// (no verb byte) still decodes, with the verb derived.
+const T_FORWARD_VERB: u8 = 5;
 
 fn put_u64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_be_bytes());
@@ -285,6 +329,17 @@ fn put_opt(b: &mut Vec<u8>, v: Option<&[u8]>) {
             put_bytes(b, v);
         }
     }
+}
+
+fn verb_tag(verb: Verb) -> u8 {
+    Verb::ALL.iter().position(|v| *v == verb).unwrap() as u8
+}
+
+fn verb_of(tag: u8) -> Result<Verb, DecodeError> {
+    Verb::ALL
+        .get(tag as usize)
+        .copied()
+        .ok_or(DecodeError::BadTag(tag))
 }
 
 fn put_req(b: &mut Vec<u8>, (inc, seq): ReqId) {
@@ -354,10 +409,11 @@ impl Write {
                 put_bytes(b, &a.value);
             }
         }
+        b.push(verb_tag(self.verb));
     }
 
-    fn decode_from(r: &mut Reader) -> Result<Write, DecodeError> {
-        Ok(Write {
+    fn decode_from(r: &mut Reader, has_verb: bool) -> Result<Write, DecodeError> {
+        let mut write = Write {
             key: r.bytes()?.to_vec(),
             expected: r.u64()?,
             value: r.opt()?.map(<[u8]>::to_vec),
@@ -376,7 +432,24 @@ impl Write {
                 }),
                 t => return Err(DecodeError::BadTag(t)),
             },
-        })
+            verb: Verb::Update,
+        };
+        // A peer that predates the verb byte sends none (older tag), and
+        // the verb is derived the way `Write::put` does.
+        write.verb = if !has_verb {
+            if write.also.is_some() {
+                Verb::Bind
+            } else if write.value.is_none() {
+                Verb::Delete
+            } else if write.expected == 0 {
+                Verb::Create
+            } else {
+                Verb::Update
+            }
+        } else {
+            verb_of(r.u8()?)?
+        };
+        Ok(write)
     }
 }
 
@@ -388,7 +461,7 @@ impl Envelope {
         let mut b = Vec::new();
         b.push(match &self.body {
             Body::Raft(_) => T_RAFT,
-            Body::Forward { .. } => T_FORWARD,
+            Body::Forward { .. } => T_FORWARD_VERB,
             Body::Written { .. } => T_WRITTEN,
             Body::ReadIndex { .. } => T_READ_INDEX,
             Body::ReadAt { .. } => T_READ_AT,
@@ -438,9 +511,9 @@ impl Envelope {
         let (from, to) = (r.u64()?, r.u64()?);
         let body = match tag {
             T_RAFT => Body::Raft(Message::decode(r.bytes()?).map_err(DecodeError::Raft)?),
-            T_FORWARD => Body::Forward {
+            T_FORWARD | T_FORWARD_VERB => Body::Forward {
                 req: r.req()?,
-                write: Write::decode_from(&mut r)?,
+                write: Write::decode_from(&mut r, tag == T_FORWARD_VERB)?,
             },
             T_WRITTEN => {
                 let req = r.req()?;
@@ -520,6 +593,12 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     /// ([`Member::compact_history`]); while set, further calls propose nothing.
     compaction: Option<Revision>,
     read_ctx: BTreeMap<u64, (NodeId, ReqId)>,
+    /// RBAC mode + policy snapshot for leader-side write re-evaluation.
+    rbac_mode: RbacMode,
+    policy: PolicySnapshot,
+    /// Would-deny decisions recorded in log-only mode (newest last,
+    /// capped); the host surfaces them for comparison with the matrix.
+    would_deny: Vec<String>,
 }
 
 impl<W: Wal, A: AuditSegment> Member<W, A> {
@@ -537,7 +616,33 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             proposals: BTreeMap::new(),
             compaction: None,
             read_ctx: BTreeMap::new(),
+            rbac_mode: RbacMode::default(),
+            policy: PolicySnapshot::Ready {
+                revision: 0,
+                policy: seeded_policy(),
+            },
+            would_deny: Vec::new(),
         }
+    }
+
+    /// Set the RBAC mode and the policy snapshot this member evaluates
+    /// forwarded writes against when it is leader. The host owns snapshot
+    /// freshness (watch-fed, refreshed to the applied revision before a
+    /// write is evaluated) once Role/Binding resources exist
+    /// (fleetr-api#80 / fleetr#138); until then the default is log-only
+    /// against the seeded policy.
+    pub fn set_rbac(&mut self, mode: RbacMode, policy: PolicySnapshot) {
+        self.rbac_mode = mode;
+        self.policy = policy;
+    }
+
+    pub fn rbac_mode(&self) -> RbacMode {
+        self.rbac_mode
+    }
+
+    /// Would-deny decisions recorded in log-only mode.
+    pub fn would_deny(&self) -> &[String] {
+        &self.would_deny
     }
 
     pub fn id(&self) -> NodeId {
@@ -766,6 +871,30 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             self.reply(origin, body, out);
             return Ok(());
         }
+        // Leader-side RBAC re-evaluation (fleetr-api#79): the origin's
+        // snapshot check is advisory, this one is authoritative, so a
+        // stale follower can neither resurrect a revoked write nor deny
+        // a just-granted one. Only the leader decides; a non-leader
+        // drops the forward and the origin retries, as before.
+        let mut write = write;
+        if self.replica.node().role() == Role::Leader {
+            if let Some(denial) = self.write_denial(&write) {
+                match self.rbac_mode {
+                    RbacMode::Enforce => {
+                        let body = Body::Written {
+                            req,
+                            result: Err(Error::Forbidden(denial)),
+                        };
+                        self.reply(origin, body, out);
+                        return Ok(());
+                    }
+                    RbacMode::LogOnly => {
+                        self.record_would_deny(format!("would deny (leader): {denial}"))
+                    }
+                }
+            }
+            self.strip_server_owned(&mut write);
+        }
         let term = self.replica.node().term();
         // A retry of a proposal still in flight in this term adds nothing.
         if (self.proposals.values()).any(|p| p.origin == origin && p.req == req && p.term == term) {
@@ -783,6 +912,100 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         }
         self.absorb(ready, out);
         Ok(())
+    }
+
+    fn record_would_deny(&mut self, line: String) {
+        eprintln!("rbac: {line}");
+        if self.would_deny.len() >= 1024 {
+            self.would_deny.remove(0);
+        }
+        self.would_deny.push(line);
+    }
+
+    /// The denial for `write` under the current snapshot, if any. The
+    /// origin identity is the audit actor, taken from the client
+    /// certificate at the origin and trusted here because the envelope
+    /// arrives over the authenticated peer channel (docs/rbac.md §3).
+    fn write_denial(&self, write: &Write) -> Option<String> {
+        let (kind, name) = split_key(&write.key)?;
+        let mut request = PolicyRequest::kinded(
+            write.audit.actor.clone(),
+            write.verb,
+            PolicyKind::from(kind),
+            Some(name),
+        );
+        if kind == Kind::Pod && write.verb == Verb::Status {
+            // `self` status scope follows the stored Pod's binding.
+            let node_name = self
+                .store()
+                .get(&write.key, None)
+                .ok()
+                .flatten()
+                .and_then(|kv| from_json::<Pod>(std::str::from_utf8(&kv.value).ok()?).ok())
+                .and_then(|pod| pod.spec.node_name);
+            request = request.with_pod_node_name(node_name);
+        }
+        match evaluate(&self.policy, &request) {
+            Decision::Allow => None,
+            Decision::Deny(denial) => Some(denial.to_string()),
+        }
+    }
+
+    /// Carry the stored server-owned status field over a write that may
+    /// not set it (`Node.status.podCidr`, `Service.status.clusterIp`):
+    /// only a `status` write holding `status`/`all` on the kind may set
+    /// it, decided here at the leader so a stale origin snapshot cannot
+    /// resurrect a forged value or strip a legitimate allocation. In
+    /// log-only mode the today's-matrix rule (admin / `node-<digits>`)
+    /// decides, matching the HTTP layer. Stripping is not a denial.
+    fn strip_server_owned(&self, write: &mut Write) {
+        let Some((kind, _)) = split_key(&write.key) else {
+            return;
+        };
+        if !matches!(kind, Kind::Node | Kind::Service) || write.value.is_none() {
+            return;
+        }
+        let actor = &write.audit.actor;
+        let may_set = write.verb == Verb::Status
+            && match self.rbac_mode {
+                RbacMode::Enforce => {
+                    may_set_server_owned_field(&self.policy, actor, PolicyKind::from(kind))
+                }
+                RbacMode::LogOnly => {
+                    actor == "admin"
+                        || actor
+                            .strip_prefix("node-")
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                }
+            };
+        if may_set {
+            return;
+        }
+        let stored = self.store().get(&write.key, None).ok().flatten();
+        let value = write.value.as_ref().unwrap();
+        let Ok(text) = std::str::from_utf8(value) else {
+            return;
+        };
+        write.value = Some(match kind {
+            Kind::Node => {
+                let Ok(mut node) = from_json::<Node>(text) else {
+                    return;
+                };
+                node.status.pod_cidr = stored
+                    .and_then(|kv| from_json::<Node>(std::str::from_utf8(&kv.value).ok()?).ok())
+                    .and_then(|n| n.status.pod_cidr);
+                to_canonical_json(&node).into_bytes()
+            }
+            _ => {
+                let Ok(mut svc) = from_json::<Service>(text) else {
+                    return;
+                };
+                svc.status.cluster_ip = stored
+                    .and_then(|kv| from_json::<Service>(std::str::from_utf8(&kv.value).ok()?).ok())
+                    .and_then(|n| n.status.cluster_ip);
+                to_canonical_json(&svc).into_bytes()
+            }
+        });
     }
 
     /// Leader side: start a ReadIndex for `origin`.
@@ -971,6 +1194,12 @@ pub trait Host: Send {
     fn store(&self) -> &Store;
     /// Audit records matching `q`, including archived ones.
     fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord>;
+    /// Set RBAC mode + snapshot for leader-side write re-evaluation.
+    fn set_rbac(&mut self, _mode: RbacMode, _policy: PolicySnapshot) {}
+    /// Would-deny decisions recorded in log-only mode.
+    fn would_deny(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
@@ -991,6 +1220,12 @@ impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
     }
     fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord> {
         self.replica.audit(q)
+    }
+    fn set_rbac(&mut self, mode: RbacMode, policy: PolicySnapshot) {
+        Member::set_rbac(self, mode, policy)
+    }
+    fn would_deny(&self) -> Vec<String> {
+        self.would_deny.clone()
     }
 }
 
@@ -1270,6 +1505,7 @@ mod tests {
             at_ms: 1_700_000_000_123,
             floor: 9,
             also: None,
+            verb: Verb::Status,
         };
         let bind = Write {
             also: Some(Also {

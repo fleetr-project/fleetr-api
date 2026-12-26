@@ -90,6 +90,22 @@
 //! shortcut: an Agent may write the status of any Pod, not only Pods bound to its own Node
 //! (`spec.node_name == identity`); tighten it with a read of the stored Pod when needed.
 //!
+//! RBAC (fleetr-api#79, docs/rbac.md): every routable request is also
+//! evaluated against a policy snapshot ([`crate::policy`]) at this choke
+//! point. The default mode is log-only ([`RbacMode::LogOnly`]): the matrix
+//! above stays authoritative and would-deny decisions are recorded
+//! ([`Server::rbac_would_deny`]) for comparison, so existing clusters keep
+//! working until Role/Binding resources and seeding land
+//! (fleetr-api#80) and startup turns enforcement on (fleetr#138). In
+//! [`RbacMode::Enforce`] the policy decision replaces the matrix: denials
+//! are 403 with the design doc's stable message, an unready snapshot
+//! denies every non-`admin` identity fail-closed, watches are re-checked
+//! when the snapshot changes, and forwarded writes are re-evaluated
+//! authoritatively at the leader (see `cluster`), including the
+//! server-owned status field decision. The host installs mode and
+//! snapshot with [`Server::set_rbac`]; the default snapshot is the seeded
+//! policy of design doc section 5.
+//!
 //! Two modes. [`Server::new`] serves one local [`Api`]. [`Server::replicated`] serves a
 //! cluster [`Member`](crate::cluster::Member): writes go through `Member::submit` and the
 //! handler waits for the replicated outcome; reads of the latest state wait for a
@@ -100,6 +116,12 @@
 
 use crate::api::{merge_update, Api, Audit, Error, Event, Reader, Resource, UpdateKind, Watch};
 use crate::cluster::{Envelope, Host, Out, ReqId, Write};
+use crate::policy::{
+    evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind, PolicySnapshot,
+    Request as PolicyRequest, Verb,
+};
+
+pub use crate::cluster::RbacMode;
 use crate::types::{
     to_canonical_json, Deployment, Ingress, Kind, Lease, Node, Pod, Service, Volume, VolumeClaim,
 };
@@ -322,6 +344,26 @@ pub struct Server {
     rev: watch::Sender<Revision>,
     planner: Mutex<Option<Arc<dyn Planner>>>,
     log_fetcher: Mutex<Option<Arc<dyn LogFetcher>>>,
+    rbac: Arc<Mutex<RbacState>>,
+}
+
+struct RbacState {
+    mode: RbacMode,
+    snapshot: PolicySnapshot,
+    would_deny: Vec<String>,
+}
+
+impl Default for RbacState {
+    fn default() -> Self {
+        RbacState {
+            mode: RbacMode::default(),
+            snapshot: PolicySnapshot::Ready {
+                revision: 0,
+                policy: seeded_policy(),
+            },
+            would_deny: Vec::new(),
+        }
+    }
 }
 
 type Resp = Response<BoxBody<Bytes, Infallible>>;
@@ -353,6 +395,7 @@ fn status_of(e: &ClientError) -> StatusCode {
             Error::OutcomeUnknown | Error::Expired => StatusCode::SERVICE_UNAVAILABLE,
             Error::Corrupt(_) | Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Rejected(_) => StatusCode::BAD_REQUEST,
+            Error::Forbidden(_) => StatusCode::FORBIDDEN,
         },
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ClientError::Transport(_) => StatusCode::BAD_GATEWAY,
@@ -490,6 +533,81 @@ fn authorize(
     }
 }
 
+/// The RBAC question one routable request asks, or `None` for healthz and
+/// unroutable requests (the router answers those). `pod_node_name` reads
+/// the stored Pod for `status`/`logs` self-scope; a missing Pod matches
+/// no self grant.
+fn policy_request(
+    actor: &str,
+    method: &Method,
+    segs: &[&str],
+    query: &str,
+    body: &[u8],
+    pod_node_name: impl Fn(&str) -> Option<String>,
+) -> Option<PolicyRequest> {
+    let kinded = |verb: Verb, kind: Kind, name: Option<&str>| {
+        PolicyRequest::kinded(actor, verb, PolicyKind::from(kind), name)
+    };
+    match (method, segs) {
+        (&Method::GET, ["healthz"]) => None,
+        (&Method::POST, ["v1", "plan"]) => Some(PolicyRequest::kindless(actor, Verb::Plan)),
+        (&Method::POST, ["v1", "audit"]) => Some(PolicyRequest::kindless(actor, Verb::Audit)),
+        (&Method::GET, ["v1", "watch"]) => match query_param(query, "kind") {
+            None => Some(PolicyRequest::watch_all(actor)),
+            Some(k) => parse_kind(k)
+                .ok()
+                .map(|kind| kinded(Verb::Watch, kind, None)),
+        },
+        (&Method::GET, ["v1", "Pod", name, "logs"]) => {
+            Some(kinded(Verb::Logs, Kind::Pod, Some(name)).with_pod_node_name(pod_node_name(name)))
+        }
+        (&Method::POST, ["v1", "Pod", name, "bind"]) => {
+            Some(kinded(Verb::Bind, Kind::Pod, Some(name)))
+        }
+        (&Method::PUT, ["v1", kind, name, "status"]) => {
+            let kind = parse_kind(kind).ok()?;
+            let mut req = kinded(Verb::Status, kind, Some(name));
+            if kind == Kind::Pod {
+                req = req.with_pod_node_name(pod_node_name(name));
+            }
+            Some(req)
+        }
+        (m, ["v1", kind, rest @ ..]) if rest.len() <= 1 => {
+            let kind = parse_kind(kind).ok()?;
+            let name = rest.first().copied();
+            match (m, name) {
+                (&Method::GET, _) => {
+                    let verb = if name.is_some() {
+                        Verb::Get
+                    } else {
+                        Verb::List
+                    };
+                    let history =
+                        query_param(query, "rev").is_some() || query_param(query, "time").is_some();
+                    Some(kinded(verb, kind, name).with_history(history))
+                }
+                (&Method::POST, None) => {
+                    let created = serde_json::from_slice::<serde_json::Value>(body).ok();
+                    let created = created
+                        .as_ref()
+                        .and_then(|v| v["metadata"]["name"].as_str())
+                        .map(str::to_string);
+                    Some(PolicyRequest::kinded(
+                        actor,
+                        Verb::Create,
+                        PolicyKind::from(kind),
+                        created,
+                    ))
+                }
+                (&Method::PUT, Some(name)) => Some(kinded(Verb::Update, kind, Some(name))),
+                (&Method::DELETE, Some(name)) => Some(kinded(Verb::Delete, kind, Some(name))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn bad(msg: impl Into<String>) -> ClientError {
     ClientError::BadRequest(msg.into())
 }
@@ -552,6 +670,12 @@ struct Call<'a> {
     query: &'a str,
     body: &'a [u8],
     audit: Audit,
+}
+
+fn merged_name(json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(json).ok()?["metadata"]["name"]
+        .as_str()
+        .map(str::to_string)
 }
 
 fn js<T: Serialize>(v: &T) -> serde_json::Value {
@@ -667,6 +791,7 @@ impl Server {
             rev: watch::Sender::new(rev),
             planner: Mutex::new(None),
             log_fetcher: Mutex::new(None),
+            rbac: Arc::new(Mutex::new(RbacState::default())),
         })
     }
 
@@ -688,6 +813,7 @@ impl Server {
             rev: watch::Sender::new(rev),
             planner: Mutex::new(None),
             log_fetcher: Mutex::new(None),
+            rbac: Arc::new(Mutex::new(RbacState::default())),
         })
     }
 
@@ -700,6 +826,42 @@ impl Server {
     /// earlier one.
     pub fn set_log_fetcher(&self, fetcher: Arc<dyn LogFetcher>) {
         *self.log_fetcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+    }
+
+    /// Install the RBAC mode and policy snapshot (fleetr-api#79). On a
+    /// replicated server the same pair is handed to the member, whose
+    /// leader side re-evaluates forwarded writes against it. Wakes watch
+    /// streams so a revocation terminates them.
+    pub fn set_rbac(&self, mode: RbacMode, snapshot: PolicySnapshot) {
+        {
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            rbac.mode = mode;
+            rbac.snapshot = snapshot.clone();
+        }
+        if let Core::Replicated(r) = &mut *self.lock() {
+            r.host.set_rbac(mode, snapshot);
+        }
+        let revision = self.lock().store().current_revision();
+        self.rev.send_replace(revision);
+    }
+
+    pub fn rbac_mode(&self) -> RbacMode {
+        self.rbac.lock().unwrap_or_else(|e| e.into_inner()).mode
+    }
+
+    /// Would-deny decisions recorded in log-only mode at this member and,
+    /// on a replicated server, at its leader side.
+    pub fn rbac_would_deny(&self) -> Vec<String> {
+        let mut out = self
+            .rbac
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .would_deny
+            .clone();
+        if let Core::Replicated(r) = &*self.lock() {
+            out.extend(r.host.would_deny());
+        }
+        out
     }
 
     /// The container output of Pod `name`, fetched from its Node's agent. Read-only:
@@ -853,6 +1015,8 @@ impl Server {
             self.rev.send_replace(r.host.store().current_revision());
         }
         match tokio::time::timeout(CLUSTER_TIMEOUT, rx).await {
+            // A leader RBAC denial returns the same 403 shape as a local one.
+            Ok(Ok(Err(Error::Forbidden(msg)))) => Err(ClientError::Forbidden(msg)),
             Ok(Ok(result)) => result.map_err(ClientError::Api),
             _ => Err(ClientError::Unavailable(
                 "write not confirmed in time".into(),
@@ -909,7 +1073,8 @@ impl Server {
                 .map_err(ClientError::Api);
         }
         let json = to_canonical_json(&obj);
-        let mut write = Write::put(obj, audit, now_ms()).map_err(ClientError::Api)?;
+        let mut write =
+            Write::put_as(Verb::Create, obj, audit, now_ms()).map_err(ClientError::Api)?;
         // A create is a CAS on "absent", whatever version the client sent.
         write.expected = 0;
         let rev = self.replicated_write(write).await.map_err(|e| match e {
@@ -933,11 +1098,34 @@ impl Server {
         obj: T,
         audit: Audit,
     ) -> Result<T, ClientError> {
-        // Server-owned status fields (a Node's `status.podCidr`) may be set only by
-        // Admin/Node-role identities; the audit actor is the certificate identity.
-        // The controller runs as `node-<id>`, so it can assign slices; an agent's
-        // submitted value is carried over from the stored object instead.
-        let may_set_server_owned = matches!(role_of(&audit.actor), Some(Role::Admin | Role::Node));
+        // Server-owned status fields (a Node's `status.podCidr`) may be set
+        // only by a status write holding `status`/`all` on the kind
+        // (enforce mode; the Admin/Node matrix row in log-only mode). On a
+        // replicated server the leader decides and strips, so the origin
+        // keeps the submitted value and never lets its snapshot determine
+        // stripping.
+        let verb = match how {
+            UpdateKind::Spec => Verb::Update,
+            UpdateKind::Status => Verb::Status,
+        };
+        let (mode, snapshot) = {
+            let rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            (rbac.mode, rbac.snapshot.clone())
+        };
+        let may_set_server_owned = match mode {
+            RbacMode::Enforce if self.is_replicated() => true,
+            RbacMode::Enforce => {
+                verb == Verb::Status
+                    && may_set_server_owned_field(
+                        &snapshot,
+                        &audit.actor,
+                        PolicyKind::from(T::KIND),
+                    )
+            }
+            RbacMode::LogOnly => {
+                matches!(role_of(&audit.actor), Some(Role::Admin | Role::Node))
+            }
+        };
         if !self.is_replicated() {
             return self
                 .with_api(|a| {
@@ -962,11 +1150,24 @@ impl Server {
         let merged =
             merge_update(how, &stored, obj, may_set_server_owned).map_err(ClientError::Api)?;
         let json = to_canonical_json(&merged);
-        let write = Write::put(merged, audit, now_ms()).map_err(ClientError::Api)?;
+        let write = Write::put_as(verb, merged, audit, now_ms()).map_err(ClientError::Api)?;
         let rev = self.replicated_write(write).await.map_err(|e| match e {
             ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
             e => e,
         })?;
+        // The leader may have stripped a server-owned field; answer with
+        // what actually landed for Node/Service status writes.
+        if mode == RbacMode::Enforce
+            && verb == Verb::Status
+            && matches!(T::KIND, Kind::Node | Kind::Service)
+        {
+            let name = merged_name(&json);
+            if let (Some(name), Ok(_)) = (name, self.read_point().await) {
+                if let Ok(stored) = self.read(|r| r.get::<T>(&name, Some(rev))) {
+                    return Ok(stored);
+                }
+            }
+        }
         at_rev(&json, rev, create_rev)
     }
 
@@ -1130,6 +1331,50 @@ impl Server {
         }
     }
 
+    /// The authorization choke point: RBAC evaluation plus, in log-only
+    /// mode, the hard-coded matrix as the authority.
+    fn authorize_request(
+        &self,
+        actor: &str,
+        method: &Method,
+        segs: &[&str],
+        query: &str,
+        body: &[u8],
+    ) -> Result<(), ClientError> {
+        if actor.is_empty() {
+            return forbidden("the client certificate has no identity".into());
+        }
+        let Some(request) = policy_request(actor, method, segs, query, body, |name| {
+            self.read(|r| r.get::<Pod>(name, None))
+                .ok()
+                .and_then(|pod| pod.spec.node_name)
+        }) else {
+            return Ok(());
+        };
+        let (mode, snapshot) = {
+            let rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            (rbac.mode, rbac.snapshot.clone())
+        };
+        if let Decision::Deny(denial) = evaluate(&snapshot, &request) {
+            match mode {
+                RbacMode::Enforce => return forbidden(denial.to_string()),
+                RbacMode::LogOnly => {
+                    let line = format!("would deny: {denial}");
+                    eprintln!("rbac: {line}");
+                    let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+                    if rbac.would_deny.len() >= 1024 {
+                        rbac.would_deny.remove(0);
+                    }
+                    rbac.would_deny.push(line);
+                }
+            }
+        }
+        match mode {
+            RbacMode::Enforce => Ok(()),
+            RbacMode::LogOnly => authorize(actor, method, segs, query, body),
+        }
+    }
+
     async fn handle(self: Arc<Self>, actor: &str, req: Request<Incoming>) -> Resp {
         match self.route(actor, req).await {
             Ok(r) => r,
@@ -1157,7 +1402,7 @@ impl Server {
             .map_err(|e| bad(format!("reading body: {e}")))?
             .to_bytes();
         let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-        authorize(actor, &parts.method, &segs, &query, &body)?;
+        self.authorize_request(actor, &parts.method, &segs, &query, &body)?;
         match (&parts.method, segs.as_slice()) {
             (&Method::GET, ["healthz"]) => {
                 let revision = self.lock().store().current_revision();
@@ -1174,7 +1419,7 @@ impl Server {
                     serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
                 Ok(json_resp(StatusCode::OK, &self.plan(&req).await?))
             }
-            (&Method::GET, ["v1", "watch"]) => self.watch(&query),
+            (&Method::GET, ["v1", "watch"]) => self.watch(actor, &query),
             (&Method::GET, ["v1", "Pod", name, "logs"]) => {
                 Ok(json_resp(StatusCode::OK, &self.pod_logs(name).await?))
             }
@@ -1249,14 +1494,43 @@ impl Server {
             .collect()
     }
 
-    fn watch(self: Arc<Self>, query: &str) -> Result<Resp, ClientError> {
+    fn watch(self: Arc<Self>, actor: &str, query: &str) -> Result<Resp, ClientError> {
         let from = num_param(query, "from")?.unwrap_or(0);
         let kind = query_param(query, "kind").map(parse_kind).transpose()?;
         let mut w: Watch = (self.read(|r| r.watch(kind, from))).map_err(ClientError::Api)?;
         let (tx, rx) = mpsc::channel(64);
         let mut revs = self.rev.subscribe();
+        let rbac = self.rbac.clone();
+        let actor = actor.to_string();
         tokio::spawn(async move {
             loop {
+                // Re-check on every wake: a snapshot change that revokes
+                // this watch terminates it with a Forbidden line.
+                {
+                    let (mode, snapshot) = {
+                        let state = rbac.lock().unwrap_or_else(|e| e.into_inner());
+                        (state.mode, state.snapshot.clone())
+                    };
+                    if mode == RbacMode::Enforce {
+                        let request = match kind {
+                            Some(kind) => PolicyRequest::kinded(
+                                &actor,
+                                Verb::Watch,
+                                PolicyKind::from(kind),
+                                None::<&str>,
+                            ),
+                            None => PolicyRequest::watch_all(&actor),
+                        };
+                        if let Decision::Deny(denial) = evaluate(&snapshot, &request) {
+                            let _ = tx
+                                .send(line(&WatchLine::Error(ClientError::Forbidden(
+                                    denial.to_string(),
+                                ))))
+                                .await;
+                            return;
+                        }
+                    }
+                }
                 // Mark the signal seen before polling, so a write after the poll wakes us.
                 revs.borrow_and_update();
                 let polled = self.read(|r| r.poll(&mut w));

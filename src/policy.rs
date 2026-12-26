@@ -688,6 +688,94 @@ impl Policy {
     }
 }
 
+/// The seeded default policy of design doc section 5, as data: subject
+/// pattern `node-*` gets the `node` role (today's Node matrix row) and
+/// `agent-a` gets the `agent` role (today's Agent row, tightened so Pod
+/// status is `self`-scoped). `admin` needs no binding (built-in
+/// cluster-admin). Enforcement (fleetr-api#79) uses this as the default
+/// snapshot while it is gated log-only, so would-deny comparisons run
+/// against the policy a fresh cluster will seed; storing and seeding
+/// these objects exactly once is fleetr-api#80, and turning enforcement
+/// on at startup is fleetr#138. Unknown identities get nothing.
+pub fn seeded_policy() -> Policy {
+    use PolicyKind as K;
+    use Verb as V;
+    let rule = |verbs: Vec<Verb>, kinds: Vec<PolicyKind>, scope: Scope| Rule {
+        verbs,
+        kinds,
+        scope,
+        history: false,
+    };
+    // The eight resource kinds that exist today; Role/Binding reads are
+    // not granted to the system roles (default-deny for new kinds).
+    let resource_kinds = vec![
+        K::Node,
+        K::Pod,
+        K::Deployment,
+        K::Service,
+        K::Ingress,
+        K::Lease,
+        K::Volume,
+        K::VolumeClaim,
+    ];
+    Policy {
+        roles: vec![
+            PolicyRole {
+                name: "node".into(),
+                rules: vec![
+                    rule(vec![V::Get, V::List], resource_kinds, Scope::All),
+                    rule(
+                        vec![V::Create, V::Delete, V::Bind],
+                        vec![K::Pod],
+                        Scope::All,
+                    ),
+                    rule(vec![V::Update], vec![K::Pod, K::Node], Scope::All),
+                    rule(
+                        vec![V::Status],
+                        vec![K::Pod, K::Node, K::Deployment, K::Service],
+                        Scope::All,
+                    ),
+                ],
+            },
+            PolicyRole {
+                name: "agent".into(),
+                rules: vec![
+                    rule(
+                        vec![V::Get, V::List],
+                        vec![
+                            K::Node,
+                            K::Pod,
+                            K::Deployment,
+                            K::Service,
+                            K::Ingress,
+                            K::Lease,
+                        ],
+                        Scope::All,
+                    ),
+                    rule(
+                        vec![V::Create, V::Update],
+                        vec![K::Node, K::Lease],
+                        Scope::SelfScope,
+                    ),
+                    rule(vec![V::Status], vec![K::Node, K::Pod], Scope::SelfScope),
+                ],
+            },
+        ],
+        bindings: vec![
+            PolicyBinding {
+                name: "node".into(),
+                subject: Subject::Pattern(Subject::NODE_PATTERN.into()),
+                roles: vec!["node".into()],
+            },
+            PolicyBinding {
+                name: "agent-a".into(),
+                subject: Subject::Exact("agent-a".into()),
+                roles: vec!["agent".into()],
+            },
+        ],
+    }
+}
+
 /// May `identity` set the server-owned status field of `kind`
 /// (`Node.status.podCidr`, `Service.status.clusterIp`)? Only `status` with
 /// scope `all` on that kind qualifies; a `names`/`self` grant covering the
@@ -1389,6 +1477,82 @@ mod tests {
         }
         assert!(!Subject::Exact("alice".into()).matches("alice2"));
         assert!(!Subject::Exact(String::new()).matches(""));
+    }
+
+    #[test]
+    fn seeded_policy_matches_design_section_5() {
+        let policy = seeded_policy();
+        assert_eq!(policy.validate(), Ok(()));
+        let snapshot = ready(policy);
+        let ok = |r: Request| allowed(&snapshot, &r);
+        // node-*: reads everything latest, writes Pods, status all (so it
+        // may set server-owned fields); no watch/logs/plan/audit/history.
+        assert!(ok(get("node-3", PolicyKind::Volume, "v")));
+        assert!(ok(Request::kinded(
+            "node-3",
+            Verb::Bind,
+            PolicyKind::Pod,
+            Some("web")
+        )));
+        assert!(may_set_server_owned_field(
+            &snapshot,
+            "node-3",
+            PolicyKind::Node
+        ));
+        assert!(may_set_server_owned_field(
+            &snapshot,
+            "node-3",
+            PolicyKind::Service
+        ));
+        for verb in [Verb::Watch, Verb::Logs] {
+            assert!(!ok(Request::kinded(
+                "node-3",
+                verb,
+                PolicyKind::Pod,
+                Some("web")
+            )));
+        }
+        assert!(!ok(Request::kindless("node-3", Verb::Plan)));
+        assert!(!ok(get("node-3", PolicyKind::Pod, "web").with_history(true)));
+        assert!(
+            !ok(get("node-x", PolicyKind::Pod, "web")),
+            "pattern is node-<digits>"
+        );
+        // agent-a: reads the six kinds, own Node/Lease, status self only.
+        assert!(ok(get("agent-a", PolicyKind::Service, "web")));
+        assert!(!ok(get("agent-a", PolicyKind::Volume, "v")));
+        assert!(ok(Request::kinded(
+            "agent-a",
+            Verb::Create,
+            PolicyKind::Node,
+            Some("agent-a")
+        )));
+        assert!(!ok(Request::kinded(
+            "agent-a",
+            Verb::Create,
+            PolicyKind::Node,
+            Some("other")
+        )));
+        let own_pod = Request::kinded("agent-a", Verb::Status, PolicyKind::Pod, Some("web"))
+            .with_pod_node_name(Some("agent-a"));
+        assert!(ok(own_pod));
+        let other_pod = Request::kinded("agent-a", Verb::Status, PolicyKind::Pod, Some("web"))
+            .with_pod_node_name(Some("node-3"));
+        assert!(!ok(other_pod));
+        assert!(!may_set_server_owned_field(
+            &snapshot,
+            "agent-a",
+            PolicyKind::Node
+        ));
+        assert!(!ok(Request::kinded(
+            "agent-a",
+            Verb::Delete,
+            PolicyKind::Pod,
+            Some("web")
+        )));
+        // Unknown identities are powerless; admin is break-glass.
+        assert!(!ok(get("alice", PolicyKind::Pod, "web")));
+        assert!(ok(Request::kindless("admin", Verb::Audit)));
     }
 
     #[test]
