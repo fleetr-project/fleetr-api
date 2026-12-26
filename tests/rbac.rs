@@ -1,0 +1,542 @@
+//! RBAC enforcement (fleetr-api#79) over real mTLS HTTP and forwarded
+//! writes: log-only by default, enforce replaces the matrix, leader
+//! re-evaluation is authoritative in both stale directions.
+
+use fleetr_api::api::{Api, Audit, Error};
+use fleetr_api::cluster::{Member, Out, RbacMode, Write};
+use fleetr_api::http::{At, Client, ClientError, Server};
+use fleetr_api::policy::{
+    seeded_policy, Policy, PolicyBinding, PolicyKind, PolicyRole, PolicySnapshot, Rule, Scope,
+    Subject, Verb,
+};
+use fleetr_api::types::{Container, Kind, Lease, Node, ObjectMeta, Pod, PodSpec, Service};
+use fleetr_pki::{client_config, server_config, Ca};
+use fleetr_raft::{Config, Role};
+use fleetr_store::replica::{MemWal, Replica};
+use hyper::Method;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::net::TcpListener;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn pod(name: &str, node_name: Option<&str>) -> Pod {
+    Pod {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        spec: PodSpec {
+            containers: vec![Container {
+                name: "main".into(),
+                image: "img".into(),
+                ..Default::default()
+            }],
+            node_name: node_name.map(str::to_string),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn node(name: &str) -> Node {
+    Node {
+        metadata: ObjectMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn ready(policy: Policy) -> PolicySnapshot {
+    PolicySnapshot::Ready {
+        revision: 1,
+        policy,
+    }
+}
+
+fn grant(identity: &str, verbs: Vec<Verb>, kinds: Vec<PolicyKind>, scope: Scope) -> Policy {
+    Policy {
+        roles: vec![PolicyRole {
+            name: "r".into(),
+            rules: vec![Rule {
+                verbs,
+                kinds,
+                scope,
+                history: false,
+            }],
+        }],
+        bindings: vec![PolicyBinding {
+            name: "b".into(),
+            subject: Subject::Exact(identity.into()),
+            roles: vec!["r".into()],
+        }],
+    }
+}
+
+struct Local {
+    ca: Ca,
+    addr: std::net::SocketAddr,
+    server: Arc<Server>,
+}
+
+async fn start_local() -> Local {
+    let now = SystemTime::now();
+    let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let leaf = ca.issue("api-1", now, HOUR).unwrap();
+    let tls = Arc::new(server_config(ca.cert(), &leaf).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new(Api::new());
+    tokio::spawn(server.clone().serve(listener, tls));
+    Local { ca, addr, server }
+}
+
+impl Local {
+    fn client(&self, who: &str) -> Client {
+        let leaf = self.ca.issue(who, SystemTime::now(), HOUR).unwrap();
+        let cfg = client_config(self.ca.cert(), &leaf).unwrap();
+        Client::new(self.addr, "api-1", Arc::new(cfg)).unwrap()
+    }
+}
+
+fn forbidden<T>(r: Result<T, ClientError>) -> String {
+    match r {
+        Err(ClientError::Forbidden(msg)) => msg,
+        Err(other) => panic!("expected Forbidden, got {other:?}"),
+        Ok(_) => panic!("expected Forbidden, got Ok"),
+    }
+}
+
+#[tokio::test]
+async fn log_only_is_default_and_records_would_deny() {
+    let c = start_local().await;
+    assert_eq!(c.server.rbac_mode(), RbacMode::LogOnly);
+    c.client("admin")
+        .create(&pod("web", None), None)
+        .await
+        .unwrap();
+    // Unknown identity keeps today's agent rights under the matrix, but
+    // the seeded policy would deny it: recorded, not enforced.
+    let pods = c.client("alice").list::<Pod>(At::Latest).await.unwrap();
+    assert_eq!(pods.0.len(), 1);
+    let would = c.server.rbac_would_deny();
+    assert!(
+        would
+            .iter()
+            .any(|l| l.contains("would deny") && l.contains("\"alice\"") && l.contains("list Pod")),
+        "{would:?}"
+    );
+    // A seeded identity produces no would-deny for the same read.
+    c.client("agent-a").list::<Pod>(At::Latest).await.unwrap();
+    assert_eq!(c.server.rbac_would_deny().len(), would.len());
+}
+
+#[tokio::test]
+async fn enforce_replaces_matrix_for_seeded_identities() {
+    let c = start_local().await;
+    let admin = c.client("admin");
+    admin
+        .create(&pod("web", Some("agent-a")), None)
+        .await
+        .unwrap();
+    admin
+        .create(&pod("other", Some("node-3")), None)
+        .await
+        .unwrap();
+    admin.create(&node("agent-a"), None).await.unwrap();
+    c.server.set_rbac(RbacMode::Enforce, ready(seeded_policy()));
+
+    // admin: everything, including kindless and history.
+    assert!(admin.get::<Pod>("web", At::Latest).await.is_ok());
+    assert!(admin.audit(&Default::default()).await.is_ok());
+
+    // node-3: reads all kinds, no logs/plan/audit/watch/history.
+    let node3 = c.client("node-3");
+    assert!(node3.list::<Pod>(At::Latest).await.is_ok());
+    assert!(matches!(
+        node3.get::<Lease>("missing", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    ));
+    for (what, msg) in [
+        ("logs", forbidden(node3.pod_logs("web").await)),
+        (
+            "plan",
+            forbidden(node3.raw(Method::POST, "/v1/plan", b"{}".to_vec()).await),
+        ),
+        ("audit", forbidden(node3.audit(&Default::default()).await)),
+        (
+            "history",
+            forbidden(node3.get::<Pod>("web", At::Revision(1)).await),
+        ),
+        (
+            "create Node",
+            forbidden(node3.create(&node("x"), None).await),
+        ),
+    ] {
+        assert!(msg.contains("may not"), "{what}: {msg}");
+    }
+    assert_eq!(
+        forbidden(node3.pod_logs("web").await),
+        "forbidden: identity \"node-3\" may not logs Pod/web (no matching rule)"
+    );
+    assert_eq!(
+        forbidden(node3.raw(Method::POST, "/v1/plan", b"{}".to_vec()).await),
+        "forbidden: identity \"node-3\" may not plan (no matching rule)"
+    );
+    // Watch-all names the first missing kind.
+    let watch = node3.watch(None, 0).await;
+    assert_eq!(
+        forbidden(watch),
+        "forbidden: identity \"node-3\" may not watch all kinds \
+         (no matching rule; missing watch on Node)"
+    );
+
+    // agent-a: own Node, Pods bound to it, no delete/logs/Volume.
+    let agent = c.client("agent-a");
+    assert!(agent.list::<Service>(At::Latest).await.is_ok());
+    let mut mine = agent.get::<Pod>("web", At::Latest).await.unwrap();
+    mine.status.ready = true;
+    assert!(agent.update_status(&mine, None).await.is_ok());
+    let mut theirs = agent.get::<Pod>("other", At::Latest).await.unwrap();
+    theirs.status.ready = true;
+    assert!(forbidden(agent.update_status(&theirs, None).await).contains("status Pod/other"));
+    assert!(forbidden(agent.delete::<Pod>("web", None, None).await).contains("delete Pod/web"));
+    assert!(agent.list::<Lease>(At::Latest).await.is_ok());
+    assert!(forbidden(agent.pod_logs("web").await).contains("logs Pod/web"));
+
+    // Unbound identity: denied everything except healthz, denied != 404.
+    let alice = c.client("alice");
+    assert!(alice.health().await.is_ok());
+    assert_eq!(
+        forbidden(alice.get::<Pod>("missing", At::Latest).await),
+        "forbidden: identity \"alice\" may not get Pod/missing (no matching rule)"
+    );
+    assert!(forbidden(alice.list::<Pod>(At::Latest).await).contains("list Pod"));
+}
+
+#[tokio::test]
+async fn unready_snapshot_fails_closed_except_admin() {
+    let c = start_local().await;
+    c.client("admin")
+        .create(&pod("web", None), None)
+        .await
+        .unwrap();
+    c.server
+        .set_rbac(RbacMode::Enforce, PolicySnapshot::Unready);
+    assert_eq!(
+        forbidden(c.client("agent-a").list::<Pod>(At::Latest).await),
+        "forbidden: identity \"agent-a\" may not list Pod (policy snapshot not ready)"
+    );
+    assert!(c.client("admin").list::<Pod>(At::Latest).await.is_ok());
+    // Once ready, the same request is allowed.
+    c.server.set_rbac(RbacMode::Enforce, ready(seeded_policy()));
+    assert!(c.client("agent-a").list::<Pod>(At::Latest).await.is_ok());
+}
+
+#[tokio::test]
+async fn watch_terminates_on_revocation_and_logs_grant_is_distinct() {
+    let c = start_local().await;
+    c.client("admin")
+        .create(&pod("web", None), None)
+        .await
+        .unwrap();
+    let policy = grant(
+        "alice",
+        vec![Verb::Watch, Verb::Logs],
+        vec![PolicyKind::Pod],
+        Scope::All,
+    );
+    c.server.set_rbac(RbacMode::Enforce, ready(policy));
+    let alice = c.client("alice");
+    // logs grant does not imply get, and get does not imply logs.
+    assert!(forbidden(alice.get::<Pod>("web", At::Latest).await).contains("get Pod/web"));
+    assert!(matches!(
+        alice.pod_logs("web").await,
+        Err(ClientError::Unavailable(_))
+    ));
+    let mut stream = alice.watch(Some(Kind::Pod), 0).await.unwrap();
+    // Drain the initial event, then revoke.
+    let _ = stream.next().await;
+    c.server
+        .set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    let ended = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("watch must terminate on revocation");
+    match ended {
+        Some(Err(ClientError::Forbidden(msg))) => {
+            assert!(msg.contains("watch Pod"), "{msg}")
+        }
+        other => panic!("expected Forbidden watch line, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn server_owned_fields_stripped_without_status_all() {
+    let c = start_local().await;
+    let admin = c.client("admin");
+    admin.create(&node("agent-a"), None).await.unwrap();
+    c.server.set_rbac(RbacMode::Enforce, ready(seeded_policy()));
+    // node-3 holds status/all on Node: it may allocate the slice.
+    let mut n = c
+        .client("node-3")
+        .get::<Node>("agent-a", At::Latest)
+        .await
+        .unwrap();
+    n.status.pod_cidr = Some("10.42.1.0/24".into());
+    let n = c.client("node-3").update_status(&n, None).await.unwrap();
+    assert_eq!(n.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+    // agent-a holds status/self: ready lands, forged/erased slice does not.
+    let mut forged = n.clone();
+    forged.status.ready = true;
+    forged.status.pod_cidr = Some("10.42.9.0/24".into());
+    let landed = c
+        .client("agent-a")
+        .update_status(&forged, None)
+        .await
+        .unwrap();
+    assert!(landed.status.ready);
+    assert_eq!(landed.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+    // A names-scoped status grant is stripped the same way.
+    let mut policy = seeded_policy();
+    policy.roles.push(PolicyRole {
+        name: "named".into(),
+        rules: vec![Rule {
+            verbs: vec![Verb::Status, Verb::Get],
+            kinds: vec![PolicyKind::Node],
+            scope: Scope::Names(vec!["agent-a".into()]),
+            history: false,
+        }],
+    });
+    policy.bindings.push(PolicyBinding {
+        name: "alice".into(),
+        subject: Subject::Exact("alice".into()),
+        roles: vec!["named".into()],
+    });
+    c.server.set_rbac(RbacMode::Enforce, ready(policy));
+    let mut forged = landed.clone();
+    forged.status.pod_cidr = None;
+    let landed = c
+        .client("alice")
+        .update_status(&forged, None)
+        .await
+        .unwrap();
+    assert_eq!(landed.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+}
+
+// Forwarded writes: three members, manual envelope pump.
+
+struct Members {
+    members: BTreeMap<u64, Member<MemWal>>,
+    queue: Vec<fleetr_api::cluster::Envelope>,
+    answers: BTreeMap<(u64, u64), Result<u64, Error>>,
+}
+
+impl Members {
+    fn new() -> Self {
+        let members = (1..=3)
+            .map(|id| {
+                let cfg = Config {
+                    id,
+                    voters: vec![1, 2, 3],
+                    election_ticks: 10,
+                    heartbeat_ticks: 2,
+                    seed: id * 7919,
+                };
+                (
+                    id,
+                    Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 1),
+                )
+            })
+            .collect();
+        Members {
+            members,
+            queue: Vec::new(),
+            answers: BTreeMap::new(),
+        }
+    }
+
+    fn absorb(&mut self, out: Out) {
+        self.queue.extend(out.messages);
+        for (req, result) in out.writes {
+            self.answers.insert(req, result);
+        }
+    }
+
+    fn pump(&mut self, steps: usize) {
+        for _ in 0..steps {
+            for id in 1..=3 {
+                let out = self.members.get_mut(&id).unwrap().tick().unwrap();
+                self.absorb(out);
+            }
+            let queue = std::mem::take(&mut self.queue);
+            for env in queue {
+                let out = self.members.get_mut(&env.to).unwrap().receive(env).unwrap();
+                self.absorb(out);
+            }
+        }
+    }
+
+    fn leader(&self) -> u64 {
+        self.members
+            .values()
+            .find(|m| m.replica().node().role() == Role::Leader)
+            .map(|m| m.id())
+            .expect("a leader")
+    }
+
+    fn submit(&mut self, origin: u64, write: Write) -> Result<u64, Error> {
+        let (req, out) = self
+            .members
+            .get_mut(&origin)
+            .unwrap()
+            .submit(write)
+            .unwrap();
+        self.absorb(out);
+        for _ in 0..200 {
+            if let Some(result) = self.answers.get(&req) {
+                return result.clone();
+            }
+            self.pump(1);
+        }
+        panic!("write never answered");
+    }
+}
+
+fn lease_write(actor: &str, name: &str) -> Write {
+    let mut lease = Lease::default();
+    lease.metadata.name = name.into();
+    Write::put(lease, Audit::new(actor, None), 0).unwrap()
+}
+
+#[test]
+fn forwarded_write_denial_is_leader_authoritative_both_ways() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let grant_alice = grant(
+        "alice",
+        vec![Verb::Create],
+        vec![PolicyKind::Lease],
+        Scope::All,
+    );
+
+    // Follower snapshot would allow, leader denies: denied, nothing stored.
+    net.members
+        .get_mut(&follower)
+        .unwrap()
+        .set_rbac(RbacMode::Enforce, ready(grant_alice.clone()));
+    net.members
+        .get_mut(&leader)
+        .unwrap()
+        .set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    let result = net.submit(follower, lease_write("alice", "a"));
+    assert_eq!(
+        result,
+        Err(Error::Forbidden(
+            "forbidden: identity \"alice\" may not create Lease/a (no matching rule)".into()
+        ))
+    );
+
+    // Follower snapshot would deny a just-granted write, leader allows.
+    net.members
+        .get_mut(&follower)
+        .unwrap()
+        .set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    net.members
+        .get_mut(&leader)
+        .unwrap()
+        .set_rbac(RbacMode::Enforce, ready(grant_alice));
+    assert!(net.submit(follower, lease_write("alice", "a")).is_ok());
+
+    // Acknowledged revocation at the leader denies the next write at once.
+    net.members
+        .get_mut(&leader)
+        .unwrap()
+        .set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    assert!(matches!(
+        net.submit(follower, lease_write("alice", "b")),
+        Err(Error::Forbidden(_))
+    ));
+    // Admin break-glass still writes.
+    assert!(net.submit(follower, lease_write("admin", "b")).is_ok());
+}
+
+#[test]
+fn forwarded_status_stripping_follows_leader_snapshot() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    for m in net.members.values_mut() {
+        m.set_rbac(RbacMode::Enforce, ready(seeded_policy()));
+    }
+    // Create Node/agent-a and allocate its slice as node-3 (status/all).
+    assert!(net
+        .submit(
+            follower,
+            Write::put(node("agent-a"), Audit::new("admin", None), 0).unwrap()
+        )
+        .is_ok());
+    net.pump(20);
+    let stored = |net: &Members| -> Node {
+        let kv = net
+            .members
+            .get(&leader)
+            .unwrap()
+            .store()
+            .get(b"Node/agent-a", None)
+            .unwrap()
+            .unwrap();
+        fleetr_api::types::from_json(std::str::from_utf8(&kv.value).unwrap()).unwrap()
+    };
+    let mut alloc = stored(&net);
+    alloc.metadata.resource_version = net
+        .members
+        .get(&leader)
+        .unwrap()
+        .store()
+        .get(b"Node/agent-a", None)
+        .unwrap()
+        .unwrap()
+        .mod_rev;
+    alloc.status.pod_cidr = Some("10.42.1.0/24".into());
+    assert!(net
+        .submit(
+            follower,
+            Write::put_as(Verb::Status, alloc, Audit::new("node-3", None), 0).unwrap(),
+        )
+        .is_ok());
+    net.pump(20);
+    assert_eq!(
+        stored(&net).status.pod_cidr.as_deref(),
+        Some("10.42.1.0/24")
+    );
+
+    // Agent status write with a forged slice: ready lands, slice carried.
+    let mut forged = stored(&net);
+    forged.metadata.resource_version = net
+        .members
+        .get(&leader)
+        .unwrap()
+        .store()
+        .get(b"Node/agent-a", None)
+        .unwrap()
+        .unwrap()
+        .mod_rev;
+    forged.status.ready = true;
+    forged.status.pod_cidr = Some("10.42.9.0/24".into());
+    assert!(net
+        .submit(
+            follower,
+            Write::put_as(Verb::Status, forged, Audit::new("agent-a", None), 0).unwrap(),
+        )
+        .is_ok());
+    net.pump(20);
+    let landed = stored(&net);
+    assert!(landed.status.ready);
+    assert_eq!(landed.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+}

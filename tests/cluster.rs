@@ -288,6 +288,7 @@ fn write(name: &str, expected: Revision, tag: &str) -> Write {
         at_ms: 0,
         floor: 0,
         also: None,
+        verb: fleetr_api::policy::Verb::Update,
     }
 }
 
@@ -747,6 +748,7 @@ fn raw_write(key: &str, expected: Revision, value: Vec<u8>) -> Write {
         at_ms: 0,
         floor: 0,
         also: None,
+        verb: fleetr_api::policy::Verb::Update,
     }
 }
 

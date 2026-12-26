@@ -301,6 +301,11 @@ pub enum Error {
     /// Archiving audit records to the host's segment failed; the write or compaction was
     /// not applied. Only a file-backed segment can fail this way.
     Io(String),
+    /// RBAC denied the write at the leader (fleetr-api#79); the message is
+    /// the design doc's stable 403 shape. The HTTP layer maps it back to
+    /// `ClientError::Forbidden`, so a forwarded denial looks exactly like a
+    /// local one.
+    Forbidden(String),
 }
 
 impl From<StoreError> for Error {
