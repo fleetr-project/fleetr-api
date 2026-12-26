@@ -245,6 +245,28 @@ pub struct PodTemplate {
     pub spec: PodSpec,
 }
 
+/// Opt-in scale-to-zero block on a Deployment (docs/scale-to-zero.md in
+/// fleetr, decided by fleetr#140): after `idle_after_seconds` with no
+/// Service traffic the Deployment runs zero Pods, and the next connection
+/// wakes it to `wake_replicas` (then `spec.replicas`, the awake target,
+/// which is never rewritten to express sleep). Absent means disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScaleToZero {
+    /// Idle window before scaling to zero; required when the block is
+    /// present, bounds `5..=86400` (checked in `validate()`). Signed so
+    /// that a negative input is a validation error, not a parse error.
+    pub idle_after_seconds: i64,
+    /// Pods to create on wake-up; defaults to 1, bounds
+    /// `1 <= wake_replicas <= spec.replicas` (checked in `validate()`).
+    #[serde(default = "default_wake_replicas")]
+    pub wake_replicas: i64,
+}
+
+fn default_wake_replicas() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeploymentSpec {
@@ -253,6 +275,12 @@ pub struct DeploymentSpec {
     /// Pods whose labels contain all of these belong to the Deployment.
     pub selector: BTreeMap<String, String>,
     pub template: PodTemplate,
+    /// Scale-to-zero opt-in; `None` (the default, and what objects stored
+    /// before fleetr-api#81 parse as) means disabled. Serialized as `null`
+    /// when absent, like `PodStatus::pod_ip`, so the KCL schema probe sees
+    /// the field as omittable.
+    #[serde(default)]
+    pub scale_to_zero: Option<ScaleToZero>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,6 +655,11 @@ pub struct Binding {
 /// Deployment replicas: far above any single-cluster need, small enough that the reconciler
 /// creating that many Pods is a bounded burst rather than an OOM.
 pub const MAX_REPLICAS: u64 = 10_000;
+/// Scale-to-zero idle window bounds in seconds (docs/scale-to-zero.md
+/// section 1): the low end lets the synthetic-traffic E2E run in seconds,
+/// the high end is one day.
+pub const MIN_IDLE_AFTER_SECONDS: u64 = 5;
+pub const MAX_IDLE_AFTER_SECONDS: u64 = 86_400;
 /// Containers per Pod: a Pod is a small co-scheduled group, not a fleet.
 pub const MAX_CONTAINERS: usize = 64;
 /// Entries in any label, selector, nodeSelector or env map.
@@ -1126,6 +1159,54 @@ impl Deployment {
         } else {
             e.cap_num("spec.replicas", s.replicas as u64, MAX_REPLICAS);
         }
+        if let Some(stz) = &s.scale_to_zero {
+            // Bounds from docs/scale-to-zero.md section 1.
+            if stz.idle_after_seconds < 0 {
+                e.push(
+                    "spec.scaleToZero.idleAfterSeconds",
+                    Reason::Negative(stz.idle_after_seconds),
+                );
+            } else if !(MIN_IDLE_AFTER_SECONDS..=MAX_IDLE_AFTER_SECONDS)
+                .contains(&(stz.idle_after_seconds as u64))
+            {
+                e.push(
+                    "spec.scaleToZero.idleAfterSeconds",
+                    Reason::OutOfRange {
+                        min: MIN_IDLE_AFTER_SECONDS,
+                        max: MAX_IDLE_AFTER_SECONDS,
+                        actual: stz.idle_after_seconds as u64,
+                    },
+                );
+            }
+            if s.replicas == 0 {
+                // No awake target to wake to. A plain `replicas: 0`
+                // without the block keeps its meaning (target zero).
+                e.push(
+                    "spec.scaleToZero",
+                    Reason::OutOfRange {
+                        min: 1,
+                        max: MAX_REPLICAS,
+                        actual: 0,
+                    },
+                );
+            }
+            if stz.wake_replicas < 0 {
+                e.push(
+                    "spec.scaleToZero.wakeReplicas",
+                    Reason::Negative(stz.wake_replicas),
+                );
+            } else if stz.wake_replicas == 0 || (s.replicas >= 1 && stz.wake_replicas > s.replicas)
+            {
+                e.push(
+                    "spec.scaleToZero.wakeReplicas",
+                    Reason::OutOfRange {
+                        min: 1,
+                        max: s.replicas.max(1) as u64,
+                        actual: stz.wake_replicas as u64,
+                    },
+                );
+            }
+        }
         if s.selector.is_empty() {
             e.push("spec.selector", Reason::Empty);
         }
@@ -1440,6 +1521,7 @@ mod tests {
             metadata: meta(name),
             spec: DeploymentSpec {
                 replicas: 2,
+                scale_to_zero: None,
                 selector: labels(&[("app", name)]),
                 template: PodTemplate {
                     labels: labels(&[("app", name), ("tier", "web")]),
@@ -2553,6 +2635,123 @@ mod tests {
         assert!(d.validate().unwrap_err()[0]
             .to_string()
             .starts_with("metadata.name: "));
+    }
+
+    /// fleetr-api#81: objects stored before `scaleToZero` parse unchanged
+    /// (absent = disabled), the block round-trips, and `wakeReplicas`
+    /// defaults to 1.
+    #[test]
+    fn scale_to_zero_defaults_absent_and_round_trips() {
+        let old = r#"{"replicas":2,"selector":{"app":"web"},"template":{"labels":{"app":"web"},"spec":{"containers":[]}}}"#;
+        let spec: DeploymentSpec = serde_json::from_str(old).unwrap();
+        assert_eq!(spec.scale_to_zero, None);
+        assert!(serde_json::to_string(&spec)
+            .unwrap()
+            .contains(r#""scaleToZero":null"#));
+
+        let opted: DeploymentSpec = serde_json::from_str(
+            r#"{"replicas":3,"selector":{"app":"web"},"template":{"labels":{"app":"web"},"spec":{"containers":[]}},"scaleToZero":{"idleAfterSeconds":300}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            opted.scale_to_zero,
+            Some(ScaleToZero {
+                idle_after_seconds: 300,
+                wake_replicas: 1,
+            })
+        );
+        let json = serde_json::to_string(&opted).unwrap();
+        assert!(json.contains(r#""scaleToZero":{"idleAfterSeconds":300,"wakeReplicas":1}"#));
+        assert_eq!(
+            serde_json::from_str::<DeploymentSpec>(&json).unwrap(),
+            opted
+        );
+    }
+
+    /// fleetr-api#81: bounds from docs/scale-to-zero.md section 1, each
+    /// rejected with its `spec.scaleToZero.*` path; boundary values pass.
+    #[test]
+    fn scale_to_zero_validation_bounds() {
+        let mut d = deployment("web"); // replicas: 2
+        let check = |d: &Deployment| reasons(d.validate());
+        d.spec.scale_to_zero = Some(ScaleToZero {
+            idle_after_seconds: 5,
+            wake_replicas: 2,
+        });
+        assert_eq!(check(&d), vec![]);
+        d.spec.scale_to_zero.as_mut().unwrap().idle_after_seconds = 86_400;
+        assert_eq!(check(&d), vec![]);
+
+        for (idle, reason) in [
+            (
+                4,
+                Reason::OutOfRange {
+                    min: 5,
+                    max: 86_400,
+                    actual: 4,
+                },
+            ),
+            (
+                86_401,
+                Reason::OutOfRange {
+                    min: 5,
+                    max: 86_400,
+                    actual: 86_401,
+                },
+            ),
+            (-1, Reason::Negative(-1)),
+        ] {
+            d.spec.scale_to_zero.as_mut().unwrap().idle_after_seconds = idle;
+            assert_eq!(
+                check(&d),
+                vec![("spec.scaleToZero.idleAfterSeconds".into(), reason)],
+                "idle={idle}"
+            );
+        }
+        d.spec.scale_to_zero.as_mut().unwrap().idle_after_seconds = 300;
+        for (wake, reason) in [
+            (
+                0,
+                Reason::OutOfRange {
+                    min: 1,
+                    max: 2,
+                    actual: 0,
+                },
+            ),
+            (
+                3,
+                Reason::OutOfRange {
+                    min: 1,
+                    max: 2,
+                    actual: 3,
+                },
+            ),
+            (-1, Reason::Negative(-1)),
+        ] {
+            d.spec.scale_to_zero.as_mut().unwrap().wake_replicas = wake;
+            assert_eq!(
+                check(&d),
+                vec![("spec.scaleToZero.wakeReplicas".into(), reason)],
+                "wake={wake}"
+            );
+        }
+        // No awake target: the block with replicas 0 is rejected, a plain
+        // replicas 0 without the block is not.
+        d.spec.scale_to_zero.as_mut().unwrap().wake_replicas = 1;
+        d.spec.replicas = 0;
+        assert_eq!(
+            check(&d),
+            vec![(
+                "spec.scaleToZero".into(),
+                Reason::OutOfRange {
+                    min: 1,
+                    max: MAX_REPLICAS,
+                    actual: 0
+                }
+            )]
+        );
+        d.spec.scale_to_zero = None;
+        assert_eq!(check(&d), vec![]);
     }
 
     #[test]
