@@ -671,3 +671,102 @@ async fn follower_http_write_check_is_advisory_leader_decides() {
         Err(ClientError::Api(Error::NotFound))
     ));
 }
+
+// Denial audit (fleetr#139, docs/rbac.md section 4): an enforced denial is
+// recorded in audit with identity/verb/kind/name/reason/policy revision,
+// coalesced with a count; a denied audit read is logged the same way and
+// reading audit does not recurse. Fails if authorize_request returns the
+// 403 without noting the denial, or if the record is not queryable.
+#[tokio::test]
+async fn denial_appears_in_audit_coalesced_with_count() {
+    let c = start_local().await;
+    let admin = c.client("admin");
+    admin.create(&pod("web", None), None).await.unwrap();
+    c.server
+        .set_rbac(RbacMode::Enforce, ready(Policy::default()));
+
+    let mallory = c.client("mallory");
+    for _ in 0..3 {
+        assert_eq!(
+            forbidden(mallory.get::<Pod>("web", At::Latest).await),
+            "forbidden: identity \"mallory\" may not get Pod/web (no matching rule)"
+        );
+    }
+    // Denied audit read: logged kindless, and does not recurse.
+    assert_eq!(
+        forbidden(mallory.audit(&Default::default()).await),
+        "forbidden: identity \"mallory\" may not audit (no matching rule)"
+    );
+
+    c.server.flush_denial_audit();
+    let entries = admin.audit(&Default::default()).await.unwrap();
+    let denials: Vec<_> = entries.iter().filter(|e| e.denial.is_some()).collect();
+    assert_eq!(
+        denials.len(),
+        2,
+        "one coalesced record per burst: {entries:?}"
+    );
+    let get = denials
+        .iter()
+        .find(|e| e.denial.as_ref().unwrap().verb == "get")
+        .expect("get denial recorded");
+    assert_eq!(get.actor, "mallory");
+    assert_eq!(get.key, "Pod/web");
+    let d = get.denial.as_ref().unwrap();
+    assert_eq!(d.kind.as_deref(), Some("Pod"));
+    assert_eq!(d.name.as_deref(), Some("web"));
+    assert_eq!(d.reason, "no matching rule");
+    assert_eq!(d.policy_revision, Some(1));
+    assert_eq!(d.count, 3, "the burst coalesced into one record");
+    let audit = denials
+        .iter()
+        .find(|e| e.denial.as_ref().unwrap().verb == "audit")
+        .expect("audit denial recorded");
+    assert_eq!(audit.key, "");
+    assert_eq!(audit.denial.as_ref().unwrap().kind, None);
+    assert_eq!(c.server.denial_dropped(), 0);
+}
+
+// Leader write denials are audit-recorded by the denying leader
+// (fleetr#139): after the coalescing window the record is in every
+// member's audit. Fails if propose returns Forbidden without noting it.
+#[test]
+fn leader_write_denial_appears_in_audit_after_window() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    for m in net.members.values_mut() {
+        m.set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    }
+    // A written store, so denial records may land (fresh-store gate).
+    assert!(net.submit(follower, lease_write("admin", "seed")).is_ok());
+    for _ in 0..2 {
+        assert!(matches!(
+            net.submit(follower, lease_write("alice", "a")),
+            Err(Error::Forbidden(_))
+        ));
+    }
+    // 60 s window at the assumed 50 ms tick, plus replication.
+    net.pump(1_300);
+    let records = net
+        .members
+        .get(&leader)
+        .unwrap()
+        .store()
+        .audit(&[], &fleetr_store::AuditQuery::default());
+    let denials: Vec<_> = records
+        .iter()
+        .filter(|r| r.op == fleetr_store::AuditOp::Denied)
+        .collect();
+    assert_eq!(denials.len(), 1, "one coalesced record: {records:?}");
+    assert_eq!(denials[0].actor, "alice");
+    assert_eq!(denials[0].key, b"Lease/a");
+    let d = denials[0].denial.as_ref().unwrap();
+    assert_eq!(d.verb, "create");
+    assert_eq!(d.kind.as_deref(), Some("Lease"));
+    assert_eq!(d.name.as_deref(), Some("a"));
+    assert_eq!(d.reason, "no matching rule");
+    assert_eq!(d.policy_revision, Some(1));
+    assert_eq!(d.count, 2);
+}

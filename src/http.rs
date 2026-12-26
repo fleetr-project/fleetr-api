@@ -124,11 +124,14 @@
 //! [`Server::deliver`] and sends the envelopes that arrive on the outbox channel, so this
 //! module still opens no peer sockets.
 
-use crate::api::{merge_update, Api, Audit, Error, Event, Reader, Resource, UpdateKind, Watch};
+use crate::api::{
+    merge_update, Api, Audit, DenialInfo, Error, Event, Reader, Resource, UpdateKind, Watch,
+};
 use crate::cluster::{Envelope, Host, Out, ReqId, Write};
 use crate::policy::{
-    escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision, PolicyKind,
-    PolicySnapshot, PolicyWrite, Request as PolicyRequest, Verb,
+    escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision, Denial,
+    DenialCoalescer, DenialRecord, PolicyKind, PolicySnapshot, PolicyWrite,
+    Request as PolicyRequest, Verb,
 };
 
 pub use crate::cluster::RbacMode;
@@ -205,6 +208,10 @@ pub struct AuditEntry {
     pub actor: String,
     pub reason: Option<String>,
     pub time_ms: u64,
+    /// Set exactly for a denial record (fleetr#139): what was refused.
+    /// `actor` is the denied identity and `key` mirrors its kind/name.
+    #[serde(default)]
+    pub denial: Option<DenialInfo>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -362,6 +369,9 @@ struct RbacState {
     mode: RbacMode,
     snapshot: PolicySnapshot,
     would_deny: Vec<String>,
+    /// Coalescer for denials decided at this member (fleetr#139); write
+    /// denials on a replicated server are coalesced at the leader instead.
+    denial_coalescer: DenialCoalescer,
     /// Refresh `snapshot` from the stored Role/Binding objects before
     /// evaluating (fleetr-api#80); off when the host installs a snapshot
     /// with [`Server::set_rbac`].
@@ -377,6 +387,7 @@ impl Default for RbacState {
                 policy: seeded_policy(),
             },
             would_deny: Vec::new(),
+            denial_coalescer: DenialCoalescer::new(),
             from_store: false,
         }
     }
@@ -925,7 +936,11 @@ impl Server {
             let rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
             (rbac.mode, rbac.snapshot.clone())
         };
-        let PolicySnapshot::Ready { policy, .. } = &snapshot else {
+        let PolicySnapshot::Ready {
+            policy,
+            revision: policy_revision,
+        } = &snapshot
+        else {
             // Unready already denies every non-admin write in enforce
             // mode; admin is guard-exempt.
             return Ok(());
@@ -971,7 +986,20 @@ impl Server {
         };
         match (mode, denial) {
             (_, None) => Ok(()),
-            (RbacMode::Enforce, Some(denial)) => forbidden(denial),
+            (RbacMode::Enforce, Some(denial)) => {
+                self.record_escalation_denial(
+                    &audit.actor,
+                    if obj.meta().resource_version == 0 {
+                        Verb::Create
+                    } else {
+                        Verb::Update
+                    },
+                    PolicyKind::from(T::KIND),
+                    &obj.meta().name,
+                    Some(*policy_revision),
+                );
+                forbidden(denial)
+            }
             (RbacMode::LogOnly, Some(denial)) => {
                 let line = format!("would deny: {denial}");
                 eprintln!("rbac: {line}");
@@ -1003,6 +1031,114 @@ impl Server {
             out.extend(r.host.would_deny());
         }
         out
+    }
+
+    /// Denials dropped by this member's coalescer cap since startup
+    /// (fleetr#139); the leader's write-denial drops are counted there.
+    pub fn denial_dropped(&self) -> u64 {
+        self.rbac
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .denial_coalescer
+            .dropped()
+    }
+
+    /// Note a denial decided at this member for audit (fleetr#139,
+    /// docs/rbac.md section 4): coalesced per (identity, verb, kind) over
+    /// one minute, then recorded as a dedicated audit record — locally, or
+    /// forwarded to the leader on a replicated server. Never recorded into
+    /// a fresh store (revision 0), whose seeding depends on never having
+    /// been written; a startup denial before seeding is the one denial not
+    /// audit-logged.
+    fn record_denial(&self, denial: &Denial, policy_revision: Option<u64>) {
+        let now = now_ms();
+        let ready = {
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            rbac.denial_coalescer
+                .observe_denial(denial, policy_revision, now)
+        };
+        self.emit_denials(ready, now);
+    }
+
+    /// Note an escalation-guard denial (a message, not a structured
+    /// [`Denial`]) for audit, coalesced like [`Server::record_denial`].
+    fn record_escalation_denial(
+        &self,
+        identity: &str,
+        verb: Verb,
+        kind: PolicyKind,
+        name: &str,
+        policy_revision: Option<u64>,
+    ) {
+        let now = now_ms();
+        let ready = {
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            rbac.denial_coalescer.observe(
+                DenialRecord {
+                    identity: identity.to_string(),
+                    verb,
+                    kind: Some(kind),
+                    name: Some(name.to_string()),
+                    reason: "escalation guard".to_string(),
+                    policy_revision,
+                    count: 1,
+                },
+                now,
+            )
+        };
+        self.emit_denials(ready, now);
+    }
+
+    /// Emit coalesced denial records whose window has expired. Called on
+    /// tick, on each authorization, and before answering an audit query, so
+    /// a record lands within a window of the denial even on a quiet server.
+    fn flush_denials(&self) {
+        let now = now_ms();
+        let ready = {
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            rbac.denial_coalescer.flush(now)
+        };
+        self.emit_denials(ready, now);
+    }
+
+    /// Record every pending coalesced denial now, window or not: call on
+    /// shutdown so the last window's denials are not lost.
+    pub fn flush_denial_audit(&self) {
+        let ready = {
+            let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
+            rbac.denial_coalescer.flush_all()
+        };
+        self.emit_denials(ready, now_ms());
+    }
+
+    fn emit_denials(&self, ready: Vec<DenialRecord>, now: u64) {
+        if ready.is_empty() {
+            return;
+        }
+        let mut core = self.lock();
+        match &mut *core {
+            Core::Local(api) => {
+                if api.current_revision() == 0 {
+                    return;
+                }
+                api.set_time(now);
+                for record in &ready {
+                    if let Err(e) = api.record_denial(record) {
+                        eprintln!("rbac: denial audit record failed: {e:?}");
+                    }
+                }
+                self.rev.send_replace(api.current_revision());
+            }
+            Core::Replicated(r) => {
+                for record in ready {
+                    match r.host.submit_denial(record, now) {
+                        Ok(out) => r.settle(out),
+                        Err(e) => eprintln!("rbac: denial audit submit failed: {e}"),
+                    }
+                }
+                self.rev.send_replace(r.host.store().current_revision());
+            }
+        }
     }
 
     /// The container output of Pod `name`, fetched from its Node's agent. Read-only:
@@ -1115,8 +1251,10 @@ impl Server {
         }
     }
 
-    /// Advance a replicated member by one tick. A no-op on a local server.
+    /// Advance a replicated member by one tick; also flushes expired
+    /// denial audit records on a local server.
     pub fn tick(&self) -> std::io::Result<()> {
+        self.flush_denials();
         self.drive(|r| r.host.tick())
     }
 
@@ -1489,6 +1627,7 @@ impl Server {
         if actor.is_empty() {
             return forbidden("the client certificate has no identity".into());
         }
+        self.flush_denials();
         self.refresh_rbac();
         let Some(request) = policy_request(actor, method, segs, query, body, |name| {
             self.read(|r| r.get::<Pod>(name, None))
@@ -1517,6 +1656,7 @@ impl Server {
                     Verb::Create | Verb::Update | Verb::Delete | Verb::Status | Verb::Bind
                 );
             if mode == RbacMode::Enforce && !advisory_write {
+                self.record_denial(&denial, snapshot.revision());
                 return forbidden(denial.to_string());
             }
             let line = format!("would deny: {denial}");
@@ -1629,6 +1769,7 @@ impl Server {
     }
 
     fn audit(&self, f: &AuditFilter) -> Vec<AuditEntry> {
+        self.flush_denials();
         let q = AuditQuery {
             key_prefix: f.prefix.as_bytes().to_vec(),
             actor: f.actor.clone(),
@@ -1648,6 +1789,7 @@ impl Server {
                 actor: r.actor,
                 reason: r.reason,
                 time_ms: r.time_ms,
+                denial: r.denial.as_ref().map(DenialInfo::from),
             })
             .collect()
     }
@@ -1681,6 +1823,7 @@ impl Server {
                             None => PolicyRequest::watch_all(&actor),
                         };
                         if let Decision::Deny(denial) = evaluate(&snapshot, &request) {
+                            self.record_denial(&denial, snapshot.revision());
                             let _ = tx
                                 .send(line(&WatchLine::Error(ClientError::Forbidden(
                                     denial.to_string(),

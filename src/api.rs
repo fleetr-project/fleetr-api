@@ -53,15 +53,16 @@
 //! in-process callers are trusted, as with authorization generally.
 
 use crate::policy::{
-    seeded_policy, Policy, PolicyBinding, PolicyRole, PolicySnapshot, MAX_POLICY_OBJECTS,
+    seeded_policy, DenialRecord, Policy, PolicyBinding, PolicyRole, PolicySnapshot,
+    MAX_POLICY_OBJECTS,
 };
 use crate::types::{
     from_json, to_canonical_json, Binding, Deployment, Ingress, Kind, Lease, Node, ObjectMeta, Pod,
     Reason, Role, Service, ValidationError, Volume, VolumeClaim,
 };
 use fleetr_store::{
-    AuditOp, AuditQuery, AuditRecord, AuditSegment, AuditedStore, Command, Error as StoreError,
-    MemAudit, Revision, Store, TxnOp,
+    AuditOp, AuditQuery, AuditRecord, AuditSegment, AuditedStore, Command, DenialAudit,
+    Error as StoreError, MemAudit, Revision, Store, TxnOp,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -344,19 +345,91 @@ impl Audit {
 pub enum EventType {
     Put,
     Delete,
+    /// An RBAC denial recorded in audit (fleetr#139). Audit queries surface
+    /// these; watch polls never deliver them (no object changed).
+    Denied,
 }
 
-/// One write, as seen by watchers.
+/// What a [`EventType::Denied`] event refused (docs/rbac.md section 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenialInfo {
+    pub verb: String,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub reason: String,
+    pub policy_revision: Option<Revision>,
+    pub count: u64,
+}
+
+impl From<&DenialAudit> for DenialInfo {
+    fn from(d: &DenialAudit) -> Self {
+        DenialInfo {
+            verb: d.verb.clone(),
+            kind: d.kind.clone(),
+            name: d.name.clone(),
+            reason: d.reason.clone(),
+            policy_revision: d.policy_revision,
+            count: d.count,
+        }
+    }
+}
+
+/// One write, as seen by watchers; audit queries also surface denial
+/// records as [`EventType::Denied`] events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub rev: Revision,
-    pub kind: Kind,
+    /// The object's kind; `None` only for a kindless denial (`plan`,
+    /// `audit`, watch-all), which acted on no kind.
+    pub kind: Option<Kind>,
     pub name: String,
     pub event_type: EventType,
     /// Canonical JSON with `resourceVersion == rev` and the object's
-    /// `createRevision`; `None` for deletes.
+    /// `createRevision`; `None` for deletes and denials.
     pub object: Option<String>,
     pub audit: Audit,
+    /// Set exactly for [`EventType::Denied`].
+    #[serde(default)]
+    pub denial: Option<DenialInfo>,
+}
+
+/// One audit record as an [`Event`] for audit queries: writes and denial
+/// records alike (fleetr#139). `None` for a record whose key is not a
+/// `Kind/name` this layer wrote (and not a denial).
+pub fn audit_event(rec: &AuditRecord) -> Option<Event> {
+    if let Some(denial) = &rec.denial {
+        return Some(Event {
+            rev: rec.revision,
+            kind: denial
+                .kind
+                .as_deref()
+                .and_then(|k| serde_json::from_value(serde_json::Value::String(k.into())).ok()),
+            name: denial.name.clone().unwrap_or_default(),
+            event_type: EventType::Denied,
+            object: None,
+            audit: Audit {
+                actor: rec.actor.clone(),
+                reason: rec.reason.clone(),
+            },
+            denial: Some(DenialInfo::from(denial)),
+        });
+    }
+    let (kind, name) = split_key(&rec.key)?;
+    Some(Event {
+        rev: rec.revision,
+        kind: Some(kind),
+        name,
+        event_type: match rec.op {
+            AuditOp::Delete => EventType::Delete,
+            AuditOp::Put | AuditOp::Denied => EventType::Put,
+        },
+        object: None,
+        audit: Audit {
+            actor: rec.actor.clone(),
+            reason: rec.reason.clone(),
+        },
+        denial: None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,6 +643,43 @@ impl<A: AuditSegment> Api<A> {
         self.store.audit(q)
     }
 
+    /// Audit records after `from` (all of them when `None`) as events,
+    /// denial records included (fleetr#139). `from` is a cursor, as in a
+    /// watch: records at or below it are not returned.
+    pub fn audit_events(&self, from: Option<Revision>) -> Vec<Event> {
+        let q = AuditQuery {
+            revisions: from.map_or(0, |r| r.saturating_add(1))..=Revision::MAX,
+            ..AuditQuery::default()
+        };
+        self.audit(&q).iter().filter_map(audit_event).collect()
+    }
+
+    /// Record a coalesced RBAC denial as a dedicated audit record
+    /// (fleetr#139), stamped with the host time. A system write: not itself
+    /// subject to RBAC, and it changes no object. The caller coalesces and
+    /// caps (see [`crate::policy::DenialCoalescer`]) and must not record
+    /// into a fresh store (revision 0), whose seeding depends on never
+    /// having been written.
+    pub fn record_denial(&mut self, record: &DenialRecord) -> Result<Revision, Error> {
+        Ok(self
+            .store
+            .apply(Command::Stamped {
+                at_ms: self.now_ms,
+                cmd: Box::new(Command::Denial {
+                    actor: record.identity.clone(),
+                    denial: DenialAudit {
+                        verb: record.verb.as_str().to_string(),
+                        kind: record.kind.map(|k| k.as_str().to_string()),
+                        name: record.name.clone(),
+                        reason: record.reason.clone(),
+                        policy_revision: record.policy_revision,
+                        count: record.count,
+                    },
+                }),
+            })
+            .map_err(|e| Error::Io(e.to_string()))??)
+    }
+
     /// Create a new object; fails with `AlreadyExists` if the name is taken. A submitted
     /// `status` is discarded (reset to its default).
     pub fn create<T: Resource>(&mut self, mut obj: T, audit: Audit) -> Result<T, Error> {
@@ -732,6 +842,9 @@ impl<A: AuditSegment> Api<A> {
     }
 
     /// Deliver events after the cursor and advance it to the current revision.
+    /// Denial audit records (fleetr#139) advance the revision without an
+    /// event, so an all-kinds watch can see revision gaps where denials
+    /// landed, as a kind-filtered watch already does.
     pub fn poll(&self, w: &mut Watch) -> Result<Vec<Event>, Error> {
         self.reader().poll(w)
     }
@@ -948,6 +1061,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Deliver events after the cursor and advance it to the current revision.
+    /// Denial audit records (fleetr#139) advance the revision without an
+    /// event, so an all-kinds watch can see revision gaps where denials
+    /// landed, as a kind-filtered watch already does.
     pub fn poll(&self, w: &mut Watch) -> Result<Vec<Event>, Error> {
         self.check_watch_rev(w.last)?;
         let prefix = w.kind.map_or_else(Vec::new, |k| key(k, ""));
@@ -959,11 +1075,17 @@ impl<'a> Reader<'a> {
         };
         let mut out = Vec::new();
         for rec in self.store.audit(self.archived, &query) {
+            // Denial records changed no object; audit queries surface them,
+            // watch polls do not.
+            if rec.op == AuditOp::Denied {
+                continue;
+            }
             // Keys not written through this layer (no `Kind/name` shape) are not resources.
             let Some((kind, name)) = split_key(&rec.key) else {
                 continue;
             };
             let (event_type, object) = match rec.op {
+                AuditOp::Denied => unreachable!("skipped above"),
                 AuditOp::Delete => (EventType::Delete, None),
                 AuditOp::Put => {
                     let kv = self
@@ -980,7 +1102,7 @@ impl<'a> Reader<'a> {
             };
             out.push(Event {
                 rev: rec.revision,
-                kind,
+                kind: Some(kind),
                 name,
                 event_type,
                 object,
@@ -988,6 +1110,7 @@ impl<'a> Reader<'a> {
                     actor: rec.actor,
                     reason: rec.reason,
                 },
+                denial: None,
             });
         }
         w.last = self.store.current_revision();
