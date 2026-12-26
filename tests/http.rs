@@ -2,8 +2,8 @@
 
 use fleetr_api::api::{Api, Error, Event, EventType};
 use fleetr_api::http::{
-    At, AuditFilter, Client, ClientError, Plan, PlanRequest, PlannedBind, PlannedPod, Planner,
-    ServeLimits, Server, Snapshot, WatchStream,
+    At, AuditFilter, Client, ClientError, LogQuery, Plan, PlanRequest, PlannedBind, PlannedPod,
+    Planner, ServeLimits, Server, Snapshot, WatchStream,
 };
 use fleetr_api::types::{
     Container, Deployment, DeploymentSpec, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec,
@@ -1250,7 +1250,11 @@ async fn bind_route_is_pod_only_and_not_open_to_agents() {
 #[derive(Default)]
 struct StubFetcher {
     calls: std::sync::Mutex<Vec<(String, String, String)>>,
+    queries: std::sync::Mutex<Vec<LogQuery>>,
     answer: std::sync::Mutex<Option<Result<String, String>>>,
+    /// Per-Node scripted answers for the deleted-Pod fan-out; a Node absent
+    /// here answers like an agent holding nothing for the Pod: empty.
+    by_node: std::sync::Mutex<std::collections::BTreeMap<String, Result<String, String>>>,
 }
 
 impl fleetr_api::http::LogFetcher for StubFetcher {
@@ -1259,18 +1263,24 @@ impl fleetr_api::http::LogFetcher for StubFetcher {
         node: &'a str,
         address: &'a str,
         pod: &'a str,
+        query: &'a LogQuery,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
     {
         self.calls
             .lock()
             .unwrap()
             .push((node.into(), address.into(), pod.into()));
-        let answer = self
-            .answer
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| Ok("hello from the container\n".into()));
+        self.queries.lock().unwrap().push(query.clone());
+        let answer = match self.by_node.lock().unwrap().get(node) {
+            Some(scripted) => scripted.clone(),
+            None if !query.is_empty() && self.answer.lock().unwrap().is_none() => Ok(String::new()),
+            None => self
+                .answer
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Ok("hello from the container\n".into())),
+        };
         Box::pin(async move { answer })
     }
 }
@@ -1383,4 +1393,104 @@ async fn pod_logs_route_is_admin_only() {
         "no fetch attempted"
     );
     assert!(c.client("admin").pod_logs("p1").await.is_ok());
+}
+
+#[tokio::test]
+async fn pod_logs_query_reaches_the_fetcher_verbatim() {
+    let c = start().await;
+    let fetcher = Arc::new(StubFetcher::default());
+    c.server.set_log_fetcher(fetcher.clone());
+    bound_pod(&c, Some("127.0.0.1:7443")).await;
+    let admin = c.client("admin");
+    // Label values carrying `=`, `/` and a space survive percent-encoding.
+    let query = LogQuery {
+        since_ms: Some(1_000),
+        until_ms: Some(2_000),
+        labels: std::collections::BTreeMap::from([
+            ("app".to_string(), "web".to_string()),
+            ("example.com/team".to_string(), "a=b c".to_string()),
+        ]),
+    };
+    *fetcher.answer.lock().unwrap() = Some(Ok("stored\n".into()));
+    assert_eq!(
+        admin.pod_logs_query("p1", &query).await.unwrap(),
+        "stored\n"
+    );
+    assert_eq!(*fetcher.queries.lock().unwrap(), [query]);
+    // An inverted window is rejected client-side, before any fetch.
+    let bad = LogQuery {
+        since_ms: Some(3_000),
+        until_ms: Some(2_000),
+        ..Default::default()
+    };
+    let err = admin.pod_logs_query("p1", &bad).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::BadRequest(m) if m.contains("since_ms")),
+        "{err:?}"
+    );
+    assert_eq!(fetcher.calls.lock().unwrap().len(), 1, "no second fetch");
+}
+
+#[tokio::test]
+async fn deleted_pod_log_query_fans_out_to_every_node() {
+    let c = start().await;
+    let fetcher = Arc::new(StubFetcher::default());
+    c.server.set_log_fetcher(fetcher.clone());
+    let admin = c.client("admin");
+    // Two Nodes with log addresses, one without; no Pod "gone" anywhere.
+    for (name, address) in [
+        ("n2", Some("127.0.0.1:7444")),
+        ("n1", Some("127.0.0.1:7443")),
+        ("n3", None),
+    ] {
+        let mut n = admin.create(&node(name), None).await.unwrap();
+        if let Some(address) = address {
+            n.status.log_address = Some(address.into());
+            admin.update_status(&n, Some("ready")).await.unwrap();
+        }
+    }
+    fetcher
+        .by_node
+        .lock()
+        .unwrap()
+        .insert("n2".into(), Ok("from n2\n".into()));
+    let query = LogQuery {
+        since_ms: Some(1_000),
+        ..Default::default()
+    };
+    // n1 holds nothing (empty), n2 holds the deleted Pod's stored logs;
+    // concatenated in Node-name order, n3 (no address) never asked.
+    assert_eq!(
+        admin.pod_logs_query("gone", &query).await.unwrap(),
+        "from n2\n"
+    );
+    let calls = fetcher.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        [
+            ("n1".into(), "127.0.0.1:7443".into(), "gone".into()),
+            ("n2".into(), "127.0.0.1:7444".into(), "gone".into()),
+        ]
+    );
+    // No match anywhere: empty answer, not NotFound.
+    fetcher.by_node.lock().unwrap().clear();
+    assert_eq!(admin.pod_logs_query("gone", &query).await.unwrap(), "");
+    // A plain (query-less) fetch of the same missing Pod stays NotFound.
+    assert_eq!(
+        admin.pod_logs("gone").await.unwrap_err(),
+        ClientError::Api(Error::NotFound)
+    );
+    // A Node that fails the fan-out fetch is Unavailable, never a silent
+    // partial history.
+    fetcher
+        .by_node
+        .lock()
+        .unwrap()
+        .insert("n1".into(), Err("agent unreachable".into()));
+    let err = admin.pod_logs_query("gone", &query).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m)
+            if m.contains("stored logs of Pod gone") && m.contains("Node n1")),
+        "{err:?}"
+    );
 }
