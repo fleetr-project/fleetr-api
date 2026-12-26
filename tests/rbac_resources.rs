@@ -171,6 +171,18 @@ fn role_binding_crud_watch_audit_and_time_travel() {
         Err(Error::Invalid(_))
     ));
 
+    // dependsOn a Role is rejected: policy objects have no readiness.
+    let mut dependent = pod("dependent");
+    dependent.metadata.depends_on = vec![fleetr_api::types::DependsOn {
+        kind: Kind::Role,
+        name: "reader".into(),
+        condition: fleetr_api::types::Condition::Ready,
+    }];
+    assert!(matches!(
+        api.create(dependent, admin()),
+        Err(Error::Invalid(_))
+    ));
+
     // Invalid rules are rejected at write time, never stored.
     let bad = role(
         "bad",
