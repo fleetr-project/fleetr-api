@@ -28,7 +28,7 @@
 //! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
 //! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision` |
 //! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `status.clusterIp` (Admin/Node-role status writes only) |
-//! | Ingress, Lease, Volume, VolumeClaim | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
+//! | Ingress, Lease, Volume, VolumeClaim, Role, Binding | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
 //!
 //! * **Create** discards any submitted `status` (it is reset to its default). It does not
 //!   fail, so a manifest that round-trips a status from `get` still applies.
@@ -52,9 +52,12 @@
 //! path. The public in-process [`Api::update`]/[`Api::update_status`] pass `true`:
 //! in-process callers are trusted, as with authorization generally.
 
+use crate::policy::{
+    seeded_policy, Policy, PolicyBinding, PolicyRole, PolicySnapshot, MAX_POLICY_OBJECTS,
+};
 use crate::types::{
-    from_json, to_canonical_json, Deployment, Ingress, Kind, Lease, Node, ObjectMeta, Pod, Reason,
-    Service, ValidationError, Volume, VolumeClaim,
+    from_json, to_canonical_json, Binding, Deployment, Ingress, Kind, Lease, Node, ObjectMeta, Pod,
+    Reason, Role, Service, ValidationError, Volume, VolumeClaim,
 };
 use fleetr_store::{
     AuditOp, AuditQuery, AuditRecord, AuditSegment, AuditedStore, Command, Error as StoreError,
@@ -184,6 +187,97 @@ resource!(
     |_n, _o| Vec::new(),
     |_n, _o| {}
 );
+resource!(Role, Kind::Role, false, |_n, _o| Vec::new(), |_n, _o| {});
+resource!(
+    Binding,
+    Kind::Binding,
+    false,
+    |_n, _o| Vec::new(),
+    |_n, _o| {}
+);
+
+impl Role {
+    /// The policy payload of this stored Role.
+    pub fn to_policy_role(&self) -> PolicyRole {
+        PolicyRole {
+            name: self.metadata.name.clone(),
+            rules: self.spec.rules.clone(),
+        }
+    }
+}
+
+impl Binding {
+    /// The policy payload of this stored Binding.
+    pub fn to_policy_binding(&self) -> PolicyBinding {
+        PolicyBinding {
+            name: self.metadata.name.clone(),
+            subject: self.spec.subject.clone(),
+            roles: self.spec.roles.clone(),
+        }
+    }
+}
+
+/// The seeded default policy (docs/rbac.md §5) as stored objects: Roles
+/// `node` and `agent`, Bindings `node` (the `node-*` pattern subject only
+/// seeding may create) and `agent-a`. `admin` needs no object (built-in
+/// `cluster-admin`). Written exactly once, atomically, on a fresh store
+/// by [`Api::seed_policy`] (local) or the cluster leader's seeding
+/// proposal; never resurrected after an operator edits or deletes them.
+pub fn seeded_objects() -> (Vec<Role>, Vec<Binding>) {
+    let policy = seeded_policy();
+    let roles = policy
+        .roles
+        .into_iter()
+        .map(|r| Role {
+            metadata: ObjectMeta {
+                name: r.name,
+                ..Default::default()
+            },
+            spec: crate::types::RoleSpec { rules: r.rules },
+        })
+        .collect();
+    let bindings = policy
+        .bindings
+        .into_iter()
+        .map(|b| Binding {
+            metadata: ObjectMeta {
+                name: b.name,
+                ..Default::default()
+            },
+            spec: crate::types::BindingSpec {
+                subject: b.subject,
+                roles: b.roles,
+            },
+        })
+        .collect();
+    (roles, bindings)
+}
+
+/// The store transaction that seeds a fresh store: every seeded object as
+/// a create (`expected_mod_rev` 0), so the seed lands atomically in one
+/// revision or not at all. Shared by [`Api::seed_policy`] and the cluster
+/// leader's seeding proposal, so both store identical bytes. This is the
+/// one system write that may create the pattern-subject Binding; it
+/// bypasses [`Binding::validate`] on purpose.
+pub(crate) fn seed_ops() -> Vec<TxnOp> {
+    let (roles, bindings) = seeded_objects();
+    let mut ops = Vec::new();
+    for role in &roles {
+        ops.push(TxnOp {
+            key: key(Kind::Role, &role.metadata.name),
+            expected_mod_rev: 0,
+            value: Some(to_canonical_json(role).into_bytes()),
+        });
+    }
+    for binding in &bindings {
+        ops.push(TxnOp {
+            key: key(Kind::Binding, &binding.metadata.name),
+            expected_mod_rev: 0,
+            value: Some(to_canonical_json(binding).into_bytes()),
+        });
+    }
+    ops
+}
 
 /// Which part of an object an update writes (see the module docs on field ownership).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +466,8 @@ pub(crate) fn split_key(k: &[u8]) -> Option<(Kind, String)> {
         Kind::Lease,
         Kind::Volume,
         Kind::VolumeClaim,
+        Kind::Role,
+        Kind::Binding,
     ]
     .into_iter()
     .find(|k| format!("{k:?}") == kind)?;
@@ -395,6 +491,8 @@ fn canonical_at(
         Kind::Lease => to_canonical_json(&decode::<Lease>(value, rev, create_rev)?),
         Kind::Volume => to_canonical_json(&decode::<Volume>(value, rev, create_rev)?),
         Kind::VolumeClaim => to_canonical_json(&decode::<VolumeClaim>(value, rev, create_rev)?),
+        Kind::Role => to_canonical_json(&decode::<Role>(value, rev, create_rev)?),
+        Kind::Binding => to_canonical_json(&decode::<Binding>(value, rev, create_rev)?),
     })
 }
 
@@ -587,6 +685,30 @@ impl<A: AuditSegment> Api<A> {
 
     pub fn reader(&self) -> Reader<'_> {
         Reader::with_archived(self.store(), self.store.segment().records())
+    }
+
+    /// The policy snapshot built from the stored `Role`/`Binding` objects
+    /// at the current revision (see [`Reader::policy_snapshot`]).
+    pub fn policy_snapshot(&self) -> Result<PolicySnapshot, Error> {
+        self.reader().policy_snapshot(None)
+    }
+
+    /// Seed the default Roles/Bindings (docs/rbac.md §5) if this store is
+    /// fresh: revision 0, never written. Returns whether the seed landed.
+    /// Exactly once and never resurrected: a store that has ever been
+    /// written — including one whose seeded policy an operator deleted,
+    /// and a pre-RBAC store with objects but no policy — is not seeded,
+    /// on any restart; upgrading such a cluster is `admin` applying the
+    /// seeded manifests by hand. The seed is one atomic transaction, so
+    /// there is no partial-seed state. The audit actor is the system
+    /// identity the host seeds as (conventionally `admin`).
+    pub fn seed_policy(&mut self, audit: Audit) -> Result<bool, Error> {
+        check_audit(&audit)?;
+        if self.current_revision() != 0 {
+            return Ok(false);
+        }
+        self.apply_write(Command::Txn { ops: seed_ops() }, &audit)?;
+        Ok(true)
     }
 
     /// The revision that was current at wall-clock time `at_ms` (0 before the first write).
@@ -790,6 +912,32 @@ impl<'a> Reader<'a> {
         Ok((objs, rev))
     }
 
+    /// The policy snapshot built from the stored `Role`/`Binding` objects
+    /// at `at` (latest when `None`), tagged with the revision it was read
+    /// at. An empty policy is a ready snapshot (default-deny except
+    /// `admin`), not [`PolicySnapshot::Unready`]. More than
+    /// [`MAX_POLICY_OBJECTS`] of either kind is [`Error::Corrupt`]:
+    /// silently truncating policy could drop a revocation, so the caller
+    /// fails closed (unready) and `admin` repairs by deleting objects.
+    pub fn policy_snapshot(&self, at: Option<Revision>) -> Result<PolicySnapshot, Error> {
+        let (roles, revision) = self.list::<Role>(at)?;
+        let (bindings, _) = self.list::<Binding>(Some(revision))?;
+        if roles.len() > MAX_POLICY_OBJECTS || bindings.len() > MAX_POLICY_OBJECTS {
+            return Err(Error::Corrupt(format!(
+                "policy has {} roles and {} bindings, over the {MAX_POLICY_OBJECTS} cap",
+                roles.len(),
+                bindings.len()
+            )));
+        }
+        Ok(PolicySnapshot::Ready {
+            revision,
+            policy: Policy {
+                roles: roles.iter().map(Role::to_policy_role).collect(),
+                bindings: bindings.iter().map(Binding::to_policy_binding).collect(),
+            },
+        })
+    }
+
     /// Start a watch that delivers every write after `from_rev` (of `kind`, or all kinds).
     pub fn watch(&self, kind: Option<Kind>, from_rev: Revision) -> Result<Watch, Error> {
         self.check_watch_rev(from_rev)?;
@@ -904,6 +1052,8 @@ pub(crate) fn check_write(key: &[u8], value: Option<&[u8]>) -> Result<(), Error>
         Kind::Lease => check_stored::<Lease>(&name, value),
         Kind::Volume => check_stored::<Volume>(&name, value),
         Kind::VolumeClaim => check_stored::<VolumeClaim>(&name, value),
+        Kind::Role => check_stored::<Role>(&name, value),
+        Kind::Binding => check_stored::<Binding>(&name, value),
     }
 }
 

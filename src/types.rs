@@ -1,5 +1,5 @@
 //! Resource types shared by every fleetr crate: Node, Pod, Deployment, Service,
-//! Ingress, Lease, Volume, VolumeClaim.
+//! Ingress, Lease, Volume, VolumeClaim, Role, Binding.
 //!
 //! The JSON produced by [`to_canonical_json`] is the canonical form: field
 //! order is fixed by the struct definitions, maps are sorted (`BTreeMap`),
@@ -24,6 +24,8 @@ pub enum Kind {
     Lease,
     Volume,
     VolumeClaim,
+    Role,
+    Binding,
 }
 
 /// The condition a dependency must reach. Only `Ready` exists in Phase 1.
@@ -579,6 +581,45 @@ pub struct VolumeClaim {
     pub spec: VolumeClaimSpec,
 }
 
+/// RBAC policy (docs/rbac.md in fleetr, fleetr-api#80): a `Role` is a named
+/// set of rules, stored like every other kind under `Role/<name>` so policy
+/// is watchable, auditable, time-travelable, and replicated by the same log
+/// as the objects it protects. The rule shape and its validation live in
+/// [`crate::policy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoleSpec {
+    #[serde(default)]
+    pub rules: Vec<crate::policy::Rule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Role {
+    pub metadata: ObjectMeta,
+    pub spec: RoleSpec,
+}
+
+/// One subject identity bound to one or more roles by name, stored under
+/// `Binding/<name>`. A role name that does not resolve grants nothing.
+/// Pattern subjects (`node-*`) exist only in the seeded system binding:
+/// [`Binding::validate`] rejects them on every stored write, including
+/// `admin`'s; only the seeding system write creates one (docs/rbac.md §1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BindingSpec {
+    pub subject: crate::policy::Subject,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Binding {
+    pub metadata: ObjectMeta,
+    pub spec: BindingSpec,
+}
+
 // Upper bounds on input magnitudes. They are generous on purpose: the goal is that one apply
 // cannot ask for an unbounded amount of work or memory, not to model real capacity limits.
 // Every cap is checked in `validate()`, which every write path calls.
@@ -992,6 +1033,54 @@ impl VolumeClaim {
         e.cap_num("spec.sizeBytes", self.spec.size_bytes, MAX_BYTES);
         if let Some(n) = &self.spec.volume_name {
             e.name("spec.volumeName", n);
+        }
+        e.finish()
+    }
+}
+
+impl Role {
+    /// Check this object on its own: metadata plus the rule validation of
+    /// [`crate::policy::PolicyRole`], with paths under `spec`.
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Role, &self.metadata);
+        let payload = crate::policy::PolicyRole {
+            name: self.metadata.name.clone(),
+            rules: self.spec.rules.clone(),
+        };
+        if let Err(errs) = payload.validate() {
+            for err in errs {
+                // `role.name` duplicates the metadata check above.
+                if let Some(rest) = err.path.strip_prefix("role.rules") {
+                    e.push(format!("spec.rules{rest}"), err.reason);
+                }
+            }
+        }
+        e.finish()
+    }
+}
+
+impl Binding {
+    /// Check this object on its own: metadata plus the stored-write
+    /// validation of [`crate::policy::PolicyBinding`] (pattern subjects
+    /// rejected; only seeding creates them), with paths under `spec`.
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut e = Errors(Vec::new());
+        validate_meta(&mut e, Kind::Binding, &self.metadata);
+        let payload = crate::policy::PolicyBinding {
+            name: self.metadata.name.clone(),
+            subject: self.spec.subject.clone(),
+            roles: self.spec.roles.clone(),
+        };
+        if let Err(errs) = payload.validate_stored_write() {
+            for err in errs {
+                // `binding.name` duplicates the metadata check above.
+                if let Some(rest) = err.path.strip_prefix("binding.") {
+                    if rest != "name" {
+                        e.push(format!("spec.{rest}"), err.reason);
+                    }
+                }
+            }
         }
         e.finish()
     }
