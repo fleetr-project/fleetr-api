@@ -3,7 +3,7 @@
 //! re-evaluation is authoritative in both stale directions.
 
 use fleetr_api::api::{Api, Audit, Error};
-use fleetr_api::cluster::{Member, Out, RbacMode, Write};
+use fleetr_api::cluster::{Body, Member, Out, RbacMode, Write};
 use fleetr_api::http::{At, Client, ClientError, Server};
 use fleetr_api::policy::{
     seeded_policy, Policy, PolicyBinding, PolicyKind, PolicyRole, PolicySnapshot, Rule, Scope,
@@ -15,9 +15,10 @@ use fleetr_raft::{Config, Role};
 use fleetr_store::replica::{MemWal, Replica};
 use hyper::Method;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -539,4 +540,134 @@ fn forwarded_status_stripping_follows_leader_snapshot() {
     let landed = stored(&net);
     assert!(landed.status.ready);
     assert_eq!(landed.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+}
+
+// Follower HTTP layer (docs/rbac.md section 3): in Enforce mode a write
+// arriving at a replicated server is advisory-checked only — a stale-deny
+// follower snapshot must not deny a just-granted write before it reaches
+// the leader, and a leader denial still returns the 403 shape. Reads keep
+// denying locally. Fails if authorize_request denies write verbs on a
+// replicated server.
+#[tokio::test]
+async fn follower_http_write_check_is_advisory_leader_decides() {
+    let now = SystemTime::now();
+    let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let mut servers: BTreeMap<u64, Arc<Server>> = BTreeMap::new();
+    let mut addrs = BTreeMap::new();
+    for id in 1..=3u64 {
+        let cfg = Config {
+            id,
+            voters: vec![1, 2, 3],
+            election_ticks: 10,
+            heartbeat_ticks: 2,
+            seed: id * 7919,
+        };
+        let member = Member::new(Replica::open(cfg, MemWal::default()).unwrap(), 1);
+        let server = Server::replicated(member, out_tx.clone());
+        let leaf = ca.issue(&format!("api-{id}"), now, HOUR).unwrap();
+        let tls = Arc::new(server_config(ca.cert(), &leaf).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.insert(id, listener.local_addr().unwrap());
+        tokio::spawn(server.clone().serve(listener, tls));
+        servers.insert(id, server);
+    }
+    // The pump records where forwarded writes go: that member is the leader.
+    let forward_target: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let (seen, targets) = (forward_target.clone(), servers.clone());
+    tokio::spawn(async move {
+        while let Some(env) = out_rx.recv().await {
+            if matches!(env.body, Body::Forward { .. }) {
+                *seen.lock().unwrap() = Some(env.to);
+            }
+            if let Some(s) = targets.get(&env.to) {
+                s.deliver(env).unwrap();
+            }
+        }
+    });
+    let ticking = servers.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for s in ticking.values() {
+                s.tick().unwrap();
+            }
+        }
+    });
+    let client = |who: &str, id: u64| {
+        let leaf = ca.issue(who, SystemTime::now(), HOUR).unwrap();
+        let cfg = client_config(ca.cert(), &leaf).unwrap();
+        Client::new(addrs[&id], &format!("api-{id}"), Arc::new(cfg)).unwrap()
+    };
+    let lease = |name: &str| {
+        let mut lease = Lease::default();
+        lease.metadata.name = name.into();
+        lease
+    };
+
+    // Discover the leader: a write through member 1 is forwarded to it,
+    // unless member 1 is the leader itself.
+    client("admin", 1)
+        .create(&lease("probe"), None)
+        .await
+        .unwrap();
+    let leader = forward_target.lock().unwrap().unwrap_or(1);
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let grant_alice = grant(
+        "alice",
+        vec![Verb::Create],
+        vec![PolicyKind::Lease],
+        Scope::All,
+    );
+
+    // Just-granted: follower snapshot denies, leader allows. The write
+    // must reach the leader and land; the follower records the advisory.
+    for (id, server) in &servers {
+        let policy = if *id == leader {
+            grant_alice.clone()
+        } else {
+            Policy::default()
+        };
+        server.set_rbac(RbacMode::Enforce, ready(policy));
+    }
+    client("alice", follower)
+        .create(&lease("a"), None)
+        .await
+        .unwrap();
+    assert!(
+        servers[&follower]
+            .rbac_would_deny()
+            .iter()
+            .any(|line| line.contains("alice") && line.contains("create Lease/a")),
+        "follower records the advisory would-deny: {:?}",
+        servers[&follower].rbac_would_deny()
+    );
+    // Reads are not advisory: the same stale follower still denies locally.
+    assert_eq!(
+        forbidden(
+            client("alice", follower)
+                .get::<Lease>("a", At::Latest)
+                .await
+        ),
+        "forbidden: identity \"alice\" may not get Lease/a (no matching rule)"
+    );
+
+    // Revoked: follower snapshot allows, leader denies. The client gets
+    // the leader's 403 in the same shape, and nothing is stored.
+    for (id, server) in &servers {
+        let policy = if *id == leader {
+            Policy::default()
+        } else {
+            grant_alice.clone()
+        };
+        server.set_rbac(RbacMode::Enforce, ready(policy));
+    }
+    assert_eq!(
+        forbidden(client("alice", follower).create(&lease("b"), None).await),
+        "forbidden: identity \"alice\" may not create Lease/b (no matching rule)"
+    );
+    assert!(matches!(
+        client("admin", leader).get::<Lease>("b", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    ));
 }
