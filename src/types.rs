@@ -141,6 +141,14 @@ pub struct NodeStatus {
     /// `log_address`, so the KCL schema probe sees the field as omittable.
     #[serde(default)]
     pub pod_cidr: Option<String>,
+    /// The Node's host IPv4 address (docs/cross-node-networking.md in
+    /// fleetr, decided by fleetr#132): the next hop peers route this
+    /// Node's Pod slice to. Written by its own agent; `None` until it
+    /// registers one. `Option<String>` serialized as `null` when absent,
+    /// like `log_address`, so the KCL schema probe sees the field as
+    /// omittable -- deliberately not `Option<Ipv4Addr>`.
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,6 +898,11 @@ impl Node {
         if let Some(addr) = &self.status.log_address {
             if addr.parse::<std::net::SocketAddr>().is_err() {
                 e.push("status.logAddress", Reason::InvalidAddress(addr.clone()));
+            }
+        }
+        if let Some(addr) = &self.status.address {
+            if addr.parse::<std::net::Ipv4Addr>().is_err() {
+                e.push("status.address", Reason::InvalidAddress(addr.clone()));
             }
         }
         if let Some(cidr) = &self.status.pod_cidr {
@@ -2002,6 +2015,7 @@ mod tests {
                 ready: true,
                 log_address: None,
                 pod_cidr: Some("10.42.1.0/24".into()),
+                address: None,
             },
         };
         fn check<T>(v: &T)
@@ -2045,6 +2059,43 @@ mod tests {
             assert_eq!(err[0].path, "status.logAddress");
             assert_eq!(err[0].reason, Reason::InvalidAddress(bad.into()));
         }
+    }
+
+    /// `address` (fleetr#132) round-trips, is always serialized (null when
+    /// absent, so the KCL probe sees it), loads as `None` from JSON written
+    /// before the field existed, and must be a plain IPv4 address -- a
+    /// socket address or CIDR as next hop would black-hole the slice.
+    #[test]
+    fn node_address_round_trips_and_must_be_an_ipv4_address() {
+        let mut n = Node {
+            metadata: meta("n1"),
+            ..Default::default()
+        };
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""address":null"#), "{json}");
+        n.status.address = Some("192.168.1.10".into());
+        assert!(n.validate().is_ok());
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""address":"192.168.1.10""#), "{json}");
+        assert_eq!(from_json::<Node>(&json).unwrap(), n);
+        for bad in [
+            "",
+            "node-1",
+            "192.168.1.10:7000",
+            "192.168.1.0/24",
+            "fd00::1",
+        ] {
+            n.status.address = Some(bad.into());
+            let err = n.validate().unwrap_err();
+            assert_eq!(err.len(), 1, "{bad}: {err:?}");
+            assert_eq!(err[0].path, "status.address");
+            assert_eq!(err[0].reason, Reason::InvalidAddress(bad.into()));
+        }
+        let old: Node = from_json(
+            r#"{"metadata":{"name":"n1"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}},"status":{"ready":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.status.address, None);
     }
 
     /// `podCidr`/`podIp` round-trip, are always serialized (null when absent, so
@@ -2158,13 +2209,13 @@ mod tests {
                     "metadata":{"labels":{"z":"1","a":"2"},"name":"n1"}}"#;
         let b = r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,
                     "dependsOn":[]},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},
-                    "unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null}}"#;
+                    "unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null}}"#;
         let a: Node = from_json(a).unwrap();
         let b: Node = from_json(b).unwrap();
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null}}"#
         );
     }
 
@@ -2302,6 +2353,7 @@ mod tests {
                 ready: true,
                 log_address: None,
                 pod_cidr: Some("10.42.1.0/24".into()),
+                address: None,
             },
         };
         assert_unknown_fields_rejected(
