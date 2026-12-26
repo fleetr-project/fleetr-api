@@ -290,6 +290,21 @@ pub struct DeploymentStatus {
     pub replicas: u64,
     #[serde(default)]
     pub ready_replicas: u64,
+    /// Scale-to-zero state (docs/scale-to-zero.md section 6 in fleetr),
+    /// written by the controller: `scaled_to_zero` distinguishes asleep
+    /// (`0/0`, true) from broken (`0/0`, false). All four default to
+    /// `false`/`0` so objects stored before fleetr-ctrl#28 parse unchanged.
+    #[serde(default)]
+    pub scaled_to_zero: bool,
+    /// When the Deployment fell asleep; activity newer than this wakes it.
+    #[serde(default)]
+    pub scaled_to_zero_since_ms: u64,
+    /// When the Deployment last woke; `0` if it never slept.
+    #[serde(default)]
+    pub awake_since_ms: u64,
+    /// First ready observation after the wake; anchors warm-up/cooldown.
+    #[serde(default)]
+    pub wake_ready_since_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2540,6 +2555,7 @@ mod tests {
         dep_obj.status = DeploymentStatus {
             replicas: 2,
             ready_replicas: 1,
+            ..Default::default()
         };
         assert_unknown_fields_rejected(
             &dep_obj,
@@ -2665,6 +2681,32 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<DeploymentSpec>(&json).unwrap(),
             opted
+        );
+    }
+
+    /// fleetr-ctrl#28: the scale-to-zero status fields default to
+    /// `false`/`0`/`0`/`0` for objects stored before they existed, and
+    /// round-trip under their camelCase names.
+    #[test]
+    fn scale_to_zero_status_defaults_and_round_trips() {
+        let old: DeploymentStatus =
+            serde_json::from_str(r#"{"replicas":0,"readyReplicas":0}"#).unwrap();
+        assert_eq!(old, DeploymentStatus::default());
+        let asleep = DeploymentStatus {
+            scaled_to_zero: true,
+            scaled_to_zero_since_ms: 1_000,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&asleep).unwrap();
+        assert!(
+            json.contains(
+                r#""scaledToZero":true,"scaledToZeroSinceMs":1000,"awakeSinceMs":0,"wakeReadySinceMs":0"#
+            ),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<DeploymentStatus>(&json).unwrap(),
+            asleep
         );
     }
 
