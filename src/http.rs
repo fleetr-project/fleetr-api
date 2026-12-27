@@ -40,6 +40,16 @@
 //!   and that check comes before body validation.
 //!   The snapshot is read at a single revision (a linearizable read point on a replicated
 //!   server), returned as `revision`.
+//! - `GET /v1/metrics[?window_ms=N]` returns a [`MetricsReport`]: per-Pod and per-Node
+//!   usage over the trailing window (default 60s, 1s..=1h), for `ctl top` (fleetr#147).
+//!   The report is computed by the host-installed [`MetricsFetcher`]
+//!   ([`Server::set_metrics_fetcher`]; this crate cannot dial agents), which receives
+//!   every Node's name and registered log address (`Node.status.logAddress`, `None`
+//!   when unregistered) sorted by name, plus the [`MetricsQuery`]. Without a fetcher,
+//!   or when the fetcher fails, the route answers `Unavailable` (503), never an empty
+//!   report: a Node the fetcher could not reach belongs in the report's `unavailable`
+//!   list, and a sample too old to trust is flagged `stale`, so missing data is never
+//!   silently presented as zero usage.
 //! - `GET /healthz` returns 200 with `{"status":"ok","revision":N}`, where `N` is the local
 //!   store revision. This is liveness only: it means the process accepts and answers
 //!   requests. It does not report readiness (leader known, applied index caught up), so a
@@ -63,7 +73,7 @@
 //! | | Admin | Node | Agent |
 //! |---|---|---|---|
 //! | read (get/list, latest) | all kinds | all kinds | Node, Pod, Deployment, Service, Ingress, Lease |
-//! | `?rev=` / `?time=` reads, watch, audit, plan | yes | no | no |
+//! | `?rev=` / `?time=` reads, watch, audit, plan, metrics | yes | no | no |
 //! | create | all kinds | Pod | its own Node and Lease (name = identity) |
 //! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
 //! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service | Pod, its own Node |
@@ -113,7 +123,7 @@
 //! check of a write verb is advisory only (design doc section 3): a
 //! stale snapshot here must neither resurrect a revoked write nor deny a
 //! just-granted one, so would-deny writes are recorded and forwarded for
-//! the leader to decide; reads, watch, logs, plan and audit still deny
+//! the leader to decide; reads, watch, logs, plan, audit and metrics still deny
 //! locally. The host installs mode and snapshot with
 //! [`Server::set_rbac`], or store-backed evaluation with
 //! [`Server::set_rbac_from_store`]; the default snapshot is the seeded
@@ -367,6 +377,7 @@ pub struct Server {
     rev: watch::Sender<Revision>,
     planner: Mutex<Option<Arc<dyn Planner>>>,
     log_fetcher: Mutex<Option<Arc<dyn LogFetcher>>>,
+    metrics_fetcher: Mutex<Option<Arc<dyn MetricsFetcher>>>,
     rbac: Arc<Mutex<RbacState>>,
 }
 
@@ -482,6 +493,7 @@ fn authorize(
             forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
         }
         (&Method::POST, ["v1", "audit"]) => forbidden(format!("{who} may not read the audit log")),
+        (&Method::GET, ["v1", "metrics"]) => forbidden(format!("{who} may not read metrics")),
         (&Method::GET, ["v1", "Pod", name, "logs"]) => {
             forbidden(format!("{who} may not read the logs of Pod {name}"))
         }
@@ -584,6 +596,7 @@ fn policy_request(
         (&Method::GET, ["healthz"]) => None,
         (&Method::POST, ["v1", "plan"]) => Some(PolicyRequest::kindless(actor, Verb::Plan)),
         (&Method::POST, ["v1", "audit"]) => Some(PolicyRequest::kindless(actor, Verb::Audit)),
+        (&Method::GET, ["v1", "metrics"]) => Some(PolicyRequest::kindless(actor, Verb::Metrics)),
         (&Method::GET, ["v1", "watch"]) => match query_param(query, "kind") {
             None => Some(PolicyRequest::watch_all(actor)),
             Some(k) => parse_kind(k)
@@ -825,6 +838,7 @@ impl Server {
             rev: watch::Sender::new(rev),
             planner: Mutex::new(None),
             log_fetcher: Mutex::new(None),
+            metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
         })
     }
@@ -847,6 +861,7 @@ impl Server {
             rev: watch::Sender::new(rev),
             planner: Mutex::new(None),
             log_fetcher: Mutex::new(None),
+            metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
         })
     }
@@ -860,6 +875,15 @@ impl Server {
     /// earlier one.
     pub fn set_log_fetcher(&self, fetcher: Arc<dyn LogFetcher>) {
         *self.log_fetcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+    }
+
+    /// Install the metrics fetcher behind `GET /v1/metrics`, replacing any
+    /// earlier one.
+    pub fn set_metrics_fetcher(&self, fetcher: Arc<dyn MetricsFetcher>) {
+        *self
+            .metrics_fetcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
     }
 
     /// Install the RBAC mode and policy snapshot (fleetr-api#79). On a
@@ -1264,6 +1288,34 @@ impl Server {
             revision: snapshot.revision,
             plan,
         })
+    }
+
+    /// Usage over `query`'s trailing window, computed by the installed
+    /// [`MetricsFetcher`] from the latest Node list. Read-only. No fetcher
+    /// or a fetcher error is `Unavailable`, never an empty report.
+    async fn metrics(&self, query: &MetricsQuery) -> Result<MetricsReport, ClientError> {
+        query.validate()?;
+        let fetcher = self
+            .metrics_fetcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                ClientError::Unavailable("no metrics fetcher installed on this server".into())
+            })?;
+        let at = self.read_point().await?;
+        let (mut nodes, _) = self
+            .read(|r| r.list::<Node>(at))
+            .map_err(ClientError::Api)?;
+        nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        let nodes: Vec<(String, Option<String>)> = nodes
+            .into_iter()
+            .map(|n| (n.metadata.name, n.status.log_address))
+            .collect();
+        fetcher
+            .fetch(&nodes, query)
+            .await
+            .map_err(|e| ClientError::Unavailable(format!("fetching metrics: {e}")))
     }
 
     fn lock(&self) -> MutexGuard<'_, Core> {
@@ -1698,7 +1750,7 @@ impl Server {
             // nor deny a just-granted one; the leader re-evaluates in
             // `Member::propose` and its denial returns through
             // `replicated_write` in the same 403 shape. Reads, watch,
-            // logs, plan and audit keep denying locally, and a
+            // logs, plan, audit and metrics keep denying locally, and a
             // non-replicated server keeps denying writes locally.
             let advisory_write = mode == RbacMode::Enforce
                 && self.is_replicated()
@@ -1774,6 +1826,13 @@ impl Server {
                 Ok(json_resp(
                     StatusCode::OK,
                     &self.pod_logs(name, &log_query).await?,
+                ))
+            }
+            (&Method::GET, ["v1", "metrics"]) => {
+                let metrics_query = parse_metrics_query(&query)?;
+                Ok(json_resp(
+                    StatusCode::OK,
+                    &self.metrics(&metrics_query).await?,
                 ))
             }
             (&Method::POST, ["v1", "audit"]) => {
@@ -2167,6 +2226,134 @@ pub trait LogFetcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 }
 
+/// A metrics top query (fleetr#147): usage over the trailing `window_ms`
+/// milliseconds. On the route it travels as `window_ms`; absent means
+/// [`MetricsQuery::DEFAULT_WINDOW_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsQuery {
+    pub window_ms: u64,
+}
+
+impl MetricsQuery {
+    /// Window used when the route gets no `window_ms` (60s).
+    pub const DEFAULT_WINDOW_MS: u64 = 60_000;
+    /// Shortest accepted window (1s): below that a rate is noise.
+    pub const MIN_WINDOW_MS: u64 = 1_000;
+    /// Longest accepted window (1h).
+    pub const MAX_WINDOW_MS: u64 = 3_600_000;
+
+    /// Reject a window outside 1s..=1h.
+    pub fn validate(&self) -> Result<(), ClientError> {
+        if !(Self::MIN_WINDOW_MS..=Self::MAX_WINDOW_MS).contains(&self.window_ms) {
+            return Err(bad(format!(
+                "metrics window_ms {} is outside {}..={}",
+                self.window_ms,
+                Self::MIN_WINDOW_MS,
+                Self::MAX_WINDOW_MS
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for MetricsQuery {
+    fn default() -> Self {
+        MetricsQuery {
+            window_ms: Self::DEFAULT_WINDOW_MS,
+        }
+    }
+}
+
+/// Parse the metrics route's query string into a [`MetricsQuery`]; unknown
+/// or duplicate parameters are rejected rather than silently ignored, so a
+/// typo cannot turn into the default window.
+fn parse_metrics_query(query: &str) -> Result<MetricsQuery, ClientError> {
+    let mut out = MetricsQuery::default();
+    let mut seen = false;
+    for kv in query.split('&').filter(|kv| !kv.is_empty()) {
+        let (name, value) = kv
+            .split_once('=')
+            .ok_or_else(|| bad(format!("bad metrics query parameter {kv:?}")))?;
+        match name {
+            "window_ms" => {
+                if seen {
+                    return Err(bad("duplicate metrics query parameter window_ms"));
+                }
+                seen = true;
+                out.window_ms = value
+                    .parse()
+                    .map_err(|_| bad(format!("bad window_ms: {value}")))?;
+            }
+            other => return Err(bad(format!("unknown metrics query parameter {other:?}"))),
+        }
+    }
+    out.validate()?;
+    Ok(out)
+}
+
+/// One Pod's usage over the query window. Every measurement is `Option`:
+/// `None` means the agent did not report it (never a fabricated zero).
+/// `cpu_millis` is mean CPU in millicores over the window, `memory_bytes`
+/// the latest sample and `memory_mean_bytes` the window mean, `restarts`
+/// the container restart count in the window. `sample_age_ms` is how old
+/// the newest sample was when the report was generated; `stale` flags a
+/// sample too old to trust as current.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PodUsage {
+    pub pod: String,
+    pub node: String,
+    pub cpu_millis: Option<f64>,
+    pub memory_bytes: Option<f64>,
+    pub memory_mean_bytes: Option<f64>,
+    pub restarts: Option<f64>,
+    pub sample_age_ms: Option<u64>,
+    pub stale: bool,
+}
+
+/// One Node's usage and capacity over the query window; `None` means not
+/// reported, as in [`PodUsage`]. `pods_running` counts the Pods the agent
+/// reports running on the Node.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeUsage {
+    pub node: String,
+    pub cpu_capacity_millis: Option<f64>,
+    pub memory_capacity_bytes: Option<f64>,
+    pub memory_bytes: Option<f64>,
+    pub pods_running: Option<f64>,
+    pub sample_age_ms: Option<u64>,
+    pub stale: bool,
+}
+
+/// Body of a `GET /v1/metrics` answer. `unavailable` names the Nodes whose
+/// agent could not be reached or reported nothing usable, so a partial
+/// report never looks complete.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MetricsReport {
+    /// When the report was generated, ms since the Unix epoch.
+    pub generated_at_ms: u64,
+    /// The window the usage was computed over (echoes the query).
+    pub window_ms: u64,
+    pub pods: Vec<PodUsage>,
+    pub nodes: Vec<NodeUsage>,
+    pub unavailable: Vec<String>,
+}
+
+/// The metrics fetcher the host installs with
+/// [`Server::set_metrics_fetcher`]: given every Node as `(name,
+/// status.logAddress)` sorted by name (`None` when the agent registered no
+/// address) and the [`MetricsQuery`], return the usage report. The route
+/// resolves the Node list because the host implementation has no store
+/// access. A Node that cannot be reached belongs in the report's
+/// `unavailable` list, not in an `Err`; `Err` is for a failure that makes
+/// the whole report meaningless, and the route answers it `Unavailable`.
+pub trait MetricsFetcher: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        nodes: &'a [(String, Option<String>)],
+        query: &'a MetricsQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<MetricsReport, String>> + Send + 'a>>;
+}
+
 /// Body of `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
@@ -2460,6 +2647,20 @@ impl Client {
         self.call(Method::POST, "/v1/audit", None, body).await
     }
 
+    /// Per-Pod and per-Node usage over `query`'s trailing window
+    /// (`GET /v1/metrics`, fleetr#147). `Unavailable` when the server has
+    /// no metrics fetcher installed or the fetcher fails.
+    pub async fn metrics(&self, query: &MetricsQuery) -> Result<MetricsReport, ClientError> {
+        query.validate()?;
+        self.call(
+            Method::GET,
+            &format!("/v1/metrics?window_ms={}", query.window_ms),
+            None,
+            Vec::new(),
+        )
+        .await
+    }
+
     /// Streams every write after `from` (of `kind`, or all kinds). To resume after a
     /// disconnect, watch again from [`WatchStream::last`].
     pub async fn watch(
@@ -2585,6 +2786,9 @@ mod role_tests {
         assert!(ok("admin", get, &["v1", "Pod", "p", "logs"], "", ""));
         assert!(!ok("agent-a", get, &["v1", "Pod", "p", "logs"], "", ""));
         assert!(!ok("node-1", get, &["v1", "Pod", "p", "logs"], "", ""));
+        assert!(ok("admin", get, &["v1", "metrics"], "", ""));
+        assert!(!ok("agent-a", get, &["v1", "metrics"], "", ""));
+        assert!(!ok("node-1", get, &["v1", "metrics"], "", ""));
         let post = &Method::POST;
         assert!(ok(
             "agent-a",
@@ -2639,5 +2843,38 @@ mod log_query_tests {
         assert_eq!(parsed.since_ms, Some(1000));
         assert_eq!(parsed.until_ms, Some(2000));
         assert_eq!(parsed.labels["app"], "web");
+    }
+
+    #[test]
+    fn parse_metrics_query_defaults_and_rejects_bad_windows() {
+        assert_eq!(
+            parse_metrics_query("").unwrap(),
+            MetricsQuery { window_ms: 60_000 }
+        );
+        assert_eq!(
+            parse_metrics_query("window_ms=1000").unwrap().window_ms,
+            1000
+        );
+        assert_eq!(
+            parse_metrics_query("window_ms=3600000").unwrap().window_ms,
+            3_600_000
+        );
+        // Out-of-range, typo'd, duplicate and non-numeric windows are bad
+        // requests, never a silent default.
+        for bad_query in [
+            "window_ms=0",
+            "window_ms=999",
+            "window_ms=3600001",
+            "window_ms=soon",
+            "window=60000",
+            "window_ms=60000&window_ms=30000",
+            "window_ms",
+        ] {
+            let err = parse_metrics_query(bad_query).unwrap_err();
+            assert!(
+                matches!(err, ClientError::BadRequest(_)),
+                "{bad_query}: {err:?}"
+            );
+        }
     }
 }

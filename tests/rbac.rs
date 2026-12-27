@@ -770,3 +770,59 @@ fn leader_write_denial_appears_in_audit_after_window() {
     assert_eq!(d.policy_revision, Some(1));
     assert_eq!(d.count, 2);
 }
+
+struct StubMetrics;
+
+impl fleetr_api::http::MetricsFetcher for StubMetrics {
+    fn fetch<'a>(
+        &'a self,
+        _nodes: &'a [(String, Option<String>)],
+        query: &'a fleetr_api::http::MetricsQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<fleetr_api::http::MetricsReport, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let report = fleetr_api::http::MetricsReport {
+            window_ms: query.window_ms,
+            ..Default::default()
+        };
+        Box::pin(async move { Ok(report) })
+    }
+}
+
+#[tokio::test]
+async fn metrics_verb_grants_without_admin_and_is_required() {
+    use fleetr_api::http::MetricsQuery;
+    let c = start_local().await;
+    c.server.set_metrics_fetcher(Arc::new(StubMetrics));
+    let alice = c.client("alice");
+
+    // Enforce with no grant: denied, naming the kindless verb.
+    c.server
+        .set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    assert_eq!(
+        forbidden(alice.metrics(&MetricsQuery::default()).await),
+        "forbidden: identity \"alice\" may not metrics (no matching rule)"
+    );
+    // A plan grant does not imply metrics.
+    c.server.set_rbac(
+        RbacMode::Enforce,
+        ready(grant("alice", vec![Verb::Plan], vec![], Scope::All)),
+    );
+    assert!(forbidden(alice.metrics(&MetricsQuery::default()).await).contains("may not metrics"));
+    // A kindless metrics grant allows it without admin.
+    c.server.set_rbac(
+        RbacMode::Enforce,
+        ready(grant("alice", vec![Verb::Metrics], vec![], Scope::All)),
+    );
+    let report = alice
+        .metrics(&MetricsQuery { window_ms: 5_000 })
+        .await
+        .unwrap();
+    assert_eq!(report.window_ms, 5_000);
+    // The metrics grant alone allows nothing else.
+    assert!(forbidden(alice.list::<Pod>(At::Latest).await).contains("list Pod"));
+}

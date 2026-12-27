@@ -18,7 +18,7 @@
 //!   shadow, narrow, or delete it, and it works while the policy snapshot
 //!   is still [`PolicySnapshot::Unready`]. Every other identity is denied
 //!   while the snapshot is unready (fail-closed startup).
-//! - Verbs are per API operation; `plan` and `audit` are kindless (a rule
+//! - Verbs are per API operation; `plan`, `audit` and `metrics` are kindless (a rule
 //!   with an empty `kinds` list). Time-travel reads ride on `get`/`list`
 //!   plus `history: true`. `watch` without a kind requires `watch` with
 //!   scope `all` on every kind.
@@ -69,11 +69,13 @@ pub enum Verb {
     Plan,
     /// `POST /v1/audit`; kindless.
     Audit,
+    /// `GET /v1/metrics`; kindless.
+    Metrics,
 }
 
 impl Verb {
     /// Every verb, in design-doc order.
-    pub const ALL: [Verb; 11] = [
+    pub const ALL: [Verb; 12] = [
         Verb::Get,
         Verb::List,
         Verb::Watch,
@@ -85,6 +87,7 @@ impl Verb {
         Verb::Logs,
         Verb::Plan,
         Verb::Audit,
+        Verb::Metrics,
     ];
 
     /// The wire name, as in stored rules and denial messages.
@@ -101,12 +104,13 @@ impl Verb {
             Verb::Logs => "logs",
             Verb::Plan => "plan",
             Verb::Audit => "audit",
+            Verb::Metrics => "metrics",
         }
     }
 
-    /// `plan` and `audit` act on no kind.
+    /// `plan`, `audit` and `metrics` act on no kind.
     pub fn is_kindless(self) -> bool {
-        matches!(self, Verb::Plan | Verb::Audit)
+        matches!(self, Verb::Plan | Verb::Audit | Verb::Metrics)
     }
 }
 
@@ -250,7 +254,7 @@ impl<'de> Deserialize<'de> for Scope {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rule {
     pub verbs: Vec<Verb>,
-    /// Empty only for kindless verbs (`plan`/`audit`); see
+    /// Empty only for kindless verbs (`plan`/`audit`/`metrics`); see
     /// [`Rule::validate`].
     #[serde(default)]
     pub kinds: Vec<PolicyKind>,
@@ -378,7 +382,7 @@ pub enum RequestTarget {
         kind: PolicyKind,
         name: Option<String>,
     },
-    /// `plan` or `audit`.
+    /// `plan`, `audit` or `metrics`.
     Kindless,
     /// `watch` with no kind: requires `watch`/`all` on every kind.
     WatchAll,
@@ -419,7 +423,7 @@ impl Request {
         }
     }
 
-    /// A `plan`/`audit` request.
+    /// A `plan`/`audit`/`metrics` request.
     pub fn kindless(identity: impl Into<String>, verb: Verb) -> Self {
         Request {
             identity: identity.into(),
@@ -1138,7 +1142,7 @@ impl Rule {
             if kindless != self.verbs.len() {
                 errors.invalid(
                     format!("{path}.kinds"),
-                    "empty kinds is valid only when every verb is plan or audit",
+                    "empty kinds is valid only when every verb is plan, audit or metrics",
                 );
             }
             if self.scope != Scope::All {
@@ -1156,7 +1160,7 @@ impl Rule {
         } else if kindless > 0 {
             errors.invalid(
                 format!("{path}.verbs"),
-                "plan and audit may not appear in a rule with non-empty kinds",
+                "plan, audit and metrics may not appear in a rule with non-empty kinds",
             );
         }
         if self.history
@@ -1495,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn kindless_plan_audit() {
+    fn kindless_plan_audit_metrics() {
         let snapshot = ready(policy_with(vec![rule(
             vec![Verb::Plan],
             vec![],
@@ -1506,6 +1510,37 @@ mod tests {
             &snapshot,
             &Request::kindless("alice", Verb::Audit)
         ));
+        // A plan grant does not imply metrics; a metrics grant does.
+        assert!(!allowed(
+            &snapshot,
+            &Request::kindless("alice", Verb::Metrics)
+        ));
+        let metrics = ready(policy_with(vec![rule(
+            vec![Verb::Metrics],
+            vec![],
+            Scope::All,
+        )]));
+        assert!(allowed(
+            &metrics,
+            &Request::kindless("alice", Verb::Metrics)
+        ));
+        assert!(!allowed(&metrics, &Request::kindless("alice", Verb::Plan)));
+        // Metrics in a rule with kinds is invalid and grants nothing.
+        let kinded_metrics = ready(policy_with(vec![rule(
+            vec![Verb::Metrics],
+            vec![PolicyKind::Pod],
+            Scope::All,
+        )]));
+        assert!(!allowed(
+            &kinded_metrics,
+            &Request::kindless("alice", Verb::Metrics)
+        ));
+        assert!(rule(vec![Verb::Metrics], vec![], Scope::All)
+            .validate()
+            .is_ok());
+        assert!(rule(vec![Verb::Metrics], vec![PolicyKind::Pod], Scope::All)
+            .validate()
+            .is_err());
         // A kindless rule grants no kinded request.
         assert!(!allowed(&snapshot, &get("alice", PolicyKind::Pod, "x")));
         // A kinded rule grants no kindless verb.
@@ -2179,7 +2214,7 @@ mod tests {
             }
             match &request.target {
                 RequestTarget::Kindless => {
-                    matches!(request.verb, Verb::Plan | Verb::Audit)
+                    matches!(request.verb, Verb::Plan | Verb::Audit | Verb::Metrics)
                         && r.kinds.is_empty()
                         && r.scope == Scope::All
                         && !r.history
@@ -2187,7 +2222,9 @@ mod tests {
                 }
                 RequestTarget::WatchAll => false,
                 RequestTarget::Kind { kind, name } => {
-                    if matches!(request.verb, Verb::Plan | Verb::Audit) || !r.kinds.contains(kind) {
+                    if matches!(request.verb, Verb::Plan | Verb::Audit | Verb::Metrics)
+                        || !r.kinds.contains(kind)
+                    {
                         return false;
                     }
                     if matches!(request.verb, Verb::Logs | Verb::Bind) && *kind != PolicyKind::Pod {
