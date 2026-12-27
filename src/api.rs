@@ -380,7 +380,7 @@ impl From<&DenialAudit> for DenialInfo {
 pub struct Event {
     pub rev: Revision,
     /// The object's kind; `None` only for a kindless denial (`plan`,
-    /// `audit`, watch-all), which acted on no kind.
+    /// `audit`, `metrics`, watch-all), which acted on no kind.
     pub kind: Option<Kind>,
     pub name: String,
     pub event_type: EventType,

@@ -1494,3 +1494,202 @@ async fn deleted_pod_log_query_fans_out_to_every_node() {
         "{err:?}"
     );
 }
+
+/// Records every metrics fetch and answers with a scripted report, so tests
+/// see exactly which Nodes and window the route resolved.
+type MetricsCall = (
+    Vec<(String, Option<String>)>,
+    fleetr_api::http::MetricsQuery,
+);
+
+#[derive(Default)]
+struct StubMetricsFetcher {
+    calls: std::sync::Mutex<Vec<MetricsCall>>,
+    answer: std::sync::Mutex<Option<Result<fleetr_api::http::MetricsReport, String>>>,
+}
+
+impl fleetr_api::http::MetricsFetcher for StubMetricsFetcher {
+    fn fetch<'a>(
+        &'a self,
+        nodes: &'a [(String, Option<String>)],
+        query: &'a fleetr_api::http::MetricsQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<fleetr_api::http::MetricsReport, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.calls.lock().unwrap().push((nodes.to_vec(), *query));
+        let answer = self.answer.lock().unwrap().clone().unwrap_or_else(|| {
+            Ok(fleetr_api::http::MetricsReport {
+                generated_at_ms: 1_700_000_000_000,
+                window_ms: query.window_ms,
+                pods: vec![fleetr_api::http::PodUsage {
+                    pod: "p1".into(),
+                    node: "n1".into(),
+                    cpu_millis: Some(250.5),
+                    memory_bytes: Some(1_048_576.0),
+                    memory_mean_bytes: Some(900_000.0),
+                    restarts: Some(2.0),
+                    sample_age_ms: Some(5_000),
+                    stale: true,
+                }],
+                nodes: vec![fleetr_api::http::NodeUsage {
+                    node: "n1".into(),
+                    cpu_capacity_millis: Some(4_000.0),
+                    memory_capacity_bytes: Some(8_589_934_592.0),
+                    memory_bytes: Some(2_147_483_648.0),
+                    pods_running: Some(3.0),
+                    sample_age_ms: Some(1_000),
+                    stale: false,
+                }],
+                unavailable: vec!["n2".into()],
+            })
+        });
+        Box::pin(async move { answer })
+    }
+}
+
+#[tokio::test]
+async fn metrics_route_forwards_window_and_nodes_and_round_trips_report() {
+    use fleetr_api::http::MetricsQuery;
+    let c = start().await;
+    let fetcher = Arc::new(StubMetricsFetcher::default());
+    c.server.set_metrics_fetcher(fetcher.clone());
+    let admin = c.client("admin");
+    // Created out of name order; n2 registered no log address.
+    for (name, address) in [("n2", None), ("n1", Some("127.0.0.1:7443"))] {
+        let mut n = admin.create(&node(name), None).await.unwrap();
+        if let Some(address) = address {
+            n.status.log_address = Some(address.into());
+            admin.update_status(&n, Some("ready")).await.unwrap();
+        }
+    }
+    let before = admin.health().await.unwrap().revision;
+
+    let report = admin
+        .metrics(&MetricsQuery { window_ms: 30_000 })
+        .await
+        .unwrap();
+    // The exact window reached the fetcher, with Nodes sorted by name and
+    // their registered addresses (None when unregistered).
+    assert_eq!(
+        *fetcher.calls.lock().unwrap(),
+        [(
+            vec![
+                ("n1".to_string(), Some("127.0.0.1:7443".to_string())),
+                ("n2".to_string(), None),
+            ],
+            MetricsQuery { window_ms: 30_000 },
+        )]
+    );
+    // The report round-trips verbatim, stale flag and unavailable included.
+    assert_eq!(report.window_ms, 30_000);
+    assert_eq!(report.generated_at_ms, 1_700_000_000_000);
+    assert_eq!(report.pods.len(), 1);
+    assert_eq!(report.pods[0].pod, "p1");
+    assert_eq!(report.pods[0].cpu_millis, Some(250.5));
+    assert_eq!(report.pods[0].sample_age_ms, Some(5_000));
+    assert!(report.pods[0].stale);
+    assert_eq!(report.nodes[0].pods_running, Some(3.0));
+    assert!(!report.nodes[0].stale);
+    assert_eq!(report.unavailable, ["n2"]);
+    // Read-only: no revision consumed.
+    assert_eq!(admin.health().await.unwrap().revision, before);
+
+    // No window_ms on the route means the 60s default reaches the fetcher.
+    admin
+        .raw(hyper::Method::GET, "/v1/metrics", Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        fetcher.calls.lock().unwrap()[1].1,
+        MetricsQuery { window_ms: 60_000 }
+    );
+}
+
+#[tokio::test]
+async fn metrics_route_rejects_bad_windows_and_never_fetches() {
+    use fleetr_api::http::MetricsQuery;
+    let c = start().await;
+    let fetcher = Arc::new(StubMetricsFetcher::default());
+    c.server.set_metrics_fetcher(fetcher.clone());
+    let admin = c.client("admin");
+    for path in [
+        "/v1/metrics?window_ms=0",
+        "/v1/metrics?window_ms=999",
+        "/v1/metrics?window_ms=3600001",
+        "/v1/metrics?window_ms=soon",
+        "/v1/metrics?window=60000",
+        "/v1/metrics?window_ms=60000&window_ms=30000",
+    ] {
+        let err = admin
+            .raw(hyper::Method::GET, path, Vec::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::BadRequest(_)),
+            "{path}: {err:?}"
+        );
+    }
+    // The typed client rejects an out-of-range window before any fetch.
+    let err = admin
+        .metrics(&MetricsQuery { window_ms: 500 })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ClientError::BadRequest(m) if m.contains("window_ms")),
+        "{err:?}"
+    );
+    assert!(
+        fetcher.calls.lock().unwrap().is_empty(),
+        "no fetch attempted"
+    );
+    // The boundary windows are accepted.
+    for window_ms in [1_000, 3_600_000] {
+        admin.metrics(&MetricsQuery { window_ms }).await.unwrap();
+    }
+    assert_eq!(fetcher.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn metrics_without_fetcher_or_on_fetcher_error_is_unavailable() {
+    use fleetr_api::http::MetricsQuery;
+    let c = start().await;
+    let admin = c.client("admin");
+    // No fetcher installed: Unavailable, never an empty report.
+    let err = admin.metrics(&MetricsQuery::default()).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("no metrics fetcher")),
+        "{err:?}"
+    );
+    // A fetcher error is Unavailable carrying its reason.
+    let fetcher = Arc::new(StubMetricsFetcher::default());
+    *fetcher.answer.lock().unwrap() = Some(Err("agent scrape failed".into()));
+    c.server.set_metrics_fetcher(fetcher);
+    let err = admin.metrics(&MetricsQuery::default()).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("agent scrape failed")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_route_is_admin_only() {
+    use fleetr_api::http::MetricsQuery;
+    let c = start().await;
+    let fetcher = Arc::new(StubMetricsFetcher::default());
+    c.server.set_metrics_fetcher(fetcher.clone());
+    forbidden(c.client("agent-a").metrics(&MetricsQuery::default()).await);
+    forbidden(c.client("node-1").metrics(&MetricsQuery::default()).await);
+    assert!(
+        fetcher.calls.lock().unwrap().is_empty(),
+        "no fetch attempted"
+    );
+    assert!(c
+        .client("admin")
+        .metrics(&MetricsQuery::default())
+        .await
+        .is_ok());
+}
