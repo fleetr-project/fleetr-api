@@ -900,6 +900,22 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         Ok(out)
     }
 
+    /// Emit every coalesced leader write denial now, window or not:
+    /// call on shutdown so the last window's denials are not lost
+    /// (fleetr-project/fleetr#168). Read denials coalesce in the HTTP
+    /// layer instead; `Server::flush_denial_audit` flushes both. The
+    /// caller must keep ticking and routing `Out` afterwards for the
+    /// records to commit.
+    pub fn flush_denial_audit(&mut self) -> io::Result<Out> {
+        let mut out = Out::default();
+        for record in self.denial_coalescer.flush_all() {
+            let at_ms = self.denial_now_ms;
+            self.queue_denial(record, at_ms);
+        }
+        self.route_denials(&mut out)?;
+        Ok(out)
+    }
+
     /// Queue one coalesced denial record for the leader, bounded: while no
     /// leader is known the queue holds at most [`DENIAL_CAP_PER_WINDOW`]
     /// records however many windows flush into it, and overflow is dropped
@@ -1617,6 +1633,12 @@ pub trait Host: Send {
     fn submit(&mut self, write: Write) -> io::Result<(ReqId, Out)>;
     /// Record a coalesced denial decided at this member (fleetr#139).
     fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out>;
+    /// Emit coalesced leader write denials now (shutdown flush,
+    /// fleetr-project/fleetr#168). Hosts with no leader-side coalescer
+    /// keep the default no-op.
+    fn flush_denial_audit(&mut self) -> io::Result<Out> {
+        Ok(Out::default())
+    }
     fn read(&mut self) -> io::Result<(ReqId, Out)>;
     fn tick(&mut self) -> io::Result<Out>;
     fn receive(&mut self, env: Envelope) -> io::Result<Out>;
@@ -1639,6 +1661,9 @@ impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
     }
     fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
         Member::submit_denial(self, record, at_ms)
+    }
+    fn flush_denial_audit(&mut self) -> io::Result<Out> {
+        Member::flush_denial_audit(self)
     }
     fn read(&mut self) -> io::Result<(ReqId, Out)> {
         Member::read(self)

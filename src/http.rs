@@ -1131,13 +1131,27 @@ impl Server {
     }
 
     /// Record every pending coalesced denial now, window or not: call on
-    /// shutdown so the last window's denials are not lost.
+    /// shutdown so the last window's denials are not lost. Covers both
+    /// coalescers: read denials decided here and leader write denials
+    /// coalesced in the member (fleetr-project/fleetr#168). The caller
+    /// must keep the node ticking briefly afterwards for the records
+    /// to commit.
     pub fn flush_denial_audit(&self) {
         let ready = {
             let mut rbac = self.rbac.lock().unwrap_or_else(|e| e.into_inner());
             rbac.denial_coalescer.flush_all()
         };
         self.emit_denials(ready, now_ms());
+        let mut core = self.lock();
+        if let Core::Replicated(r) = &mut *core {
+            match r.host.flush_denial_audit() {
+                Ok(out) => {
+                    r.settle(out);
+                    self.rev.send_replace(r.host.store().current_revision());
+                }
+                Err(e) => eprintln!("rbac: denial audit flush failed: {e}"),
+            }
+        }
     }
 
     fn emit_denials(&self, ready: Vec<DenialRecord>, now: u64) {

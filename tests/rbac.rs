@@ -771,6 +771,48 @@ fn leader_write_denial_appears_in_audit_after_window() {
     assert_eq!(d.count, 2);
 }
 
+// Shutdown flush (fleetr-project/fleetr#168): flushing the leader
+// emits its coalesced write denial immediately instead of at window
+// expiry, so a graceful stop does not lose the last window. Fails if
+// flush_denial_audit only flushes the HTTP-layer coalescer.
+#[test]
+fn leader_write_denial_flushes_on_shutdown() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    for m in net.members.values_mut() {
+        m.set_rbac(RbacMode::Enforce, ready(Policy::default()));
+    }
+    assert!(net.submit(follower, lease_write("admin", "seed")).is_ok());
+    assert!(matches!(
+        net.submit(follower, lease_write("alice", "a")),
+        Err(Error::Forbidden(_))
+    ));
+    let out = net
+        .members
+        .get_mut(&leader)
+        .unwrap()
+        .flush_denial_audit()
+        .unwrap();
+    net.absorb(out);
+    // Replication only; far short of the 60 s coalescing window.
+    net.pump(50);
+    let records = net
+        .members
+        .get(&leader)
+        .unwrap()
+        .store()
+        .audit(&[], &fleetr_store::AuditQuery::default());
+    let denials: Vec<_> = records
+        .iter()
+        .filter(|r| r.op == fleetr_store::AuditOp::Denied)
+        .collect();
+    assert_eq!(denials.len(), 1, "flushed denial landed: {records:?}");
+    assert_eq!(denials[0].actor, "alice");
+    assert_eq!(denials[0].denial.as_ref().unwrap().count, 1);
+}
+
 struct StubMetrics;
 
 impl fleetr_api::http::MetricsFetcher for StubMetrics {
