@@ -55,7 +55,7 @@ use crate::policy::{
 };
 use crate::types::Kind;
 use crate::types::{from_json, to_canonical_json, Binding, Node, Pod, Role as RoleObj, Service};
-use fleetr_raft::{Index, Input, Message, NodeId, Role, Term};
+use fleetr_raft::{ConfChange, Index, Input, Message, NodeId, Role, Term};
 use fleetr_store::replica::{Ready, Replica, Wal};
 use fleetr_store::{
     AuditQuery, AuditSegment, Command, DenialAudit, MemAudit, Revision, Store, TxnOp,
@@ -1109,6 +1109,25 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         let ready = self.replica.compact()?;
         self.absorb(ready, &mut out);
         Ok(out)
+    }
+
+    /// Propose a Raft membership change (`Input::ProposeConf`), for the
+    /// host's self-healing driver (fleetr#195): demoting a persistently
+    /// failing voter to learner and promoting it back after resync.
+    /// Leader only in effect: Raft itself refuses the proposal on a
+    /// non-leader, while another configuration change is uncommitted,
+    /// before this leader has committed an entry of its term, or when
+    /// the change does not apply to the current membership; every
+    /// refusal returns `None` as the index and proposes nothing. An
+    /// accepted proposal returns its log index. The host routes the
+    /// returned messages like any other; the new membership takes
+    /// effect on each member as the entry reaches its log.
+    pub fn propose_conf(&mut self, cc: ConfChange) -> io::Result<(Option<Index>, Out)> {
+        let mut out = Out::default();
+        let ready = self.replica.step(Input::ProposeConf(cc))?;
+        let proposed = ready.proposed;
+        self.absorb(ready, &mut out);
+        Ok((proposed, out))
     }
 
     pub fn receive(&mut self, env: Envelope) -> io::Result<Out> {
@@ -2175,6 +2194,49 @@ mod tests {
             let revs: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
             assert_eq!(revs, vec![1, 2, 3, 4, 5], "member {}", m.id());
         }
+    }
+
+    #[test]
+    fn propose_conf_demotes_and_promotes_through_the_leader_only() {
+        let mut ms = three();
+        settle(&mut ms, |m| m.replica().node().commit() > 0);
+        let l = leader(&ms);
+        let victim = (1..=3).find(|id| *id != ms[l].id()).unwrap();
+        let f = (victim - 1) as usize;
+
+        // A follower cannot propose a membership change: Raft refuses
+        // it, nothing is sent, and the membership is unchanged.
+        let (proposed, out) = ms[f].propose_conf(ConfChange::Demote(victim)).unwrap();
+        assert_eq!(proposed, None);
+        assert!(out.messages.is_empty());
+        assert!(ms[f].replica().node().membership().voters.contains(&victim));
+
+        // The leader demotes the victim to learner; every member sees
+        // the new membership once the entry replicates.
+        let (proposed, out) = ms[l].propose_conf(ConfChange::Demote(victim)).unwrap();
+        assert!(proposed.is_some(), "leader demote must be accepted");
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| {
+            m.replica().node().membership().learners.contains(&victim)
+        });
+        for m in &ms {
+            assert!(!m.replica().node().membership().voters.contains(&victim));
+        }
+
+        // Promoting a voter (not a learner) does not apply and is
+        // refused without proposing an entry.
+        let leader_id = ms[l].id();
+        let (proposed, out) = ms[l].propose_conf(ConfChange::Promote(leader_id)).unwrap();
+        assert_eq!(proposed, None);
+        assert!(out.messages.is_empty());
+
+        // The leader promotes the learner back to voter.
+        let (proposed, out) = ms[l].propose_conf(ConfChange::Promote(victim)).unwrap();
+        assert!(proposed.is_some(), "leader promote must be accepted");
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| {
+            m.replica().node().membership().voters.contains(&victim)
+        });
     }
 
     #[test]
