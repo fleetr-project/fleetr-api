@@ -160,6 +160,38 @@ pub struct NodeStatus {
     /// so the KCL schema probe sees the field as omittable.
     #[serde(default)]
     pub service_activity: Option<ServiceActivityReport>,
+    /// The agent's latest latched Node conditions (disk error, memory
+    /// pressure) for evacuation risk scoring (fleetr-agent#25,
+    /// fleetr-api#98). Written by the Node's own agent on its tick;
+    /// `None` until the first report (a Node that never reports is
+    /// unknown, never healthy). Serialized as `null` when absent, like
+    /// `log_address`, so the KCL schema probe sees the field as
+    /// omittable.
+    #[serde(default)]
+    pub conditions: Option<NodeConditionsReport>,
+}
+
+/// One agent's latched Node conditions, as published in its Node's
+/// status (fleetr-agent#25). `reported_at_ms` is this report's
+/// heartbeat: freshness is judged on it alone, and a stale report is
+/// unknown, never healthy. Within a present report, a `None`
+/// `*_since_ms` means that condition is not latched; a `Some` value is
+/// when the underlying signal first turned bad (for disk: the error
+/// time; for memory: the start of the sustained-pressure run that
+/// latched). Times are wall-clock milliseconds on the agent's clock.
+///
+/// Hypothesis: the latch thresholds behind this report are unverified
+/// guesses (fleetr-agent#25). Verification is the fleetr-sim
+/// fault-injection sweep measuring the false-evacuation rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeConditionsReport {
+    #[serde(default)]
+    pub reported_at_ms: u64,
+    #[serde(default)]
+    pub disk_error_since_ms: Option<u64>,
+    #[serde(default)]
+    pub memory_pressure_since_ms: Option<u64>,
 }
 
 /// One agent's per-Service connection activity, as published in its
@@ -2275,6 +2307,11 @@ mod tests {
                     )]
                     .into(),
                 }),
+                conditions: Some(NodeConditionsReport {
+                    reported_at_ms: 1_700_000_000_000,
+                    disk_error_since_ms: Some(1_699_999_500_000),
+                    memory_pressure_since_ms: None,
+                }),
             },
         };
         fn check<T>(v: &T)
@@ -2427,6 +2464,56 @@ mod tests {
         assert_eq!(err[0].path, "status.serviceActivity.services");
     }
 
+    /// `conditions` (fleetr-api#98) round-trips with its distinct
+    /// freshness and latched-since times, is always serialized (null
+    /// when absent, so the KCL probe sees it), and loads as `None`
+    /// from JSON written before the field existed. Within a present
+    /// report an omitted `*_since_ms` is `None` (not latched), which
+    /// is distinct from no report at all. Fails if the field is
+    /// dropped, skip-serialized, or not defaulted.
+    #[test]
+    fn node_conditions_round_trip_and_default_when_absent() {
+        let mut n = Node {
+            metadata: meta("n1"),
+            ..Default::default()
+        };
+        let json = to_canonical_json(&n);
+        assert!(json.contains(r#""conditions":null"#), "{json}");
+        n.status.conditions = Some(NodeConditionsReport {
+            reported_at_ms: 10_000,
+            disk_error_since_ms: Some(9_000),
+            memory_pressure_since_ms: None,
+        });
+        assert!(n.validate().is_ok());
+        let json = to_canonical_json(&n);
+        assert!(
+            json.contains(
+                r#""conditions":{"reportedAtMs":10000,"diskErrorSinceMs":9000,"memoryPressureSinceMs":null}"#
+            ),
+            "{json}"
+        );
+        assert_eq!(from_json::<Node>(&json).unwrap(), n);
+        let old: Node = from_json(
+            r#"{"metadata":{"name":"n1"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}},"status":{"ready":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.status.conditions, None);
+        // A present report with no latched condition is not the same
+        // as no report: it parses to `Some` with both fields `None`.
+        let healthy: Node = from_json(
+            r#"{"metadata":{"name":"n1"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}},"status":{"ready":true,"conditions":{"reportedAtMs":10000}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            healthy.status.conditions,
+            Some(NodeConditionsReport {
+                reported_at_ms: 10_000,
+                disk_error_since_ms: None,
+                memory_pressure_since_ms: None,
+            })
+        );
+    }
+
     /// `podCidr`/`podIp` round-trip, are always serialized (null when absent, so
     /// the KCL probe sees them), load as `None` from JSON written before the
     /// fields existed, and are validated as an IPv4 CIDR (host bits zero, prefix
@@ -2544,7 +2631,7 @@ mod tests {
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null,"serviceActivity":null}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null,"serviceActivity":null,"conditions":null}}"#
         );
     }
 
@@ -2687,6 +2774,11 @@ mod tests {
                     reported_at_ms: 1,
                     services: [("web".to_string(), ServiceActivity::default())].into(),
                 }),
+                conditions: Some(NodeConditionsReport {
+                    reported_at_ms: 1,
+                    disk_error_since_ms: Some(1),
+                    memory_pressure_since_ms: None,
+                }),
             },
         };
         assert_unknown_fields_rejected(
@@ -2699,6 +2791,7 @@ mod tests {
                 "/status",
                 "/status/serviceActivity",
                 "/status/serviceActivity/services/web",
+                "/status/conditions",
             ],
         );
 
