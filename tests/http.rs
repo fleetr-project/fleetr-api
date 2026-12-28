@@ -639,6 +639,8 @@ async fn plan_without_a_planner_is_unavailable() {
 async fn field_ownership_scenario(alice: &Client, agent: &Client) {
     use fleetr_api::types::{Lease, LeaseSpec, PodPhase, Reason};
     let mut forged = pod("p", "a");
+    // Bound to the agent's Node: only then may the agent write its status.
+    forged.spec.node_name = Some("agent".into());
     forged.status.ready = true;
     let v1 = alice.create(&forged, None).await.unwrap();
     assert!(!v1.status.ready, "status forged on create is discarded");
@@ -802,7 +804,9 @@ async fn agent_may_renew_and_report_but_not_administer() {
     let c = start().await;
     let admin = c.client("admin");
     let agent = c.client("agent-a");
-    admin.create(&pod("web", "img"), None).await.unwrap();
+    let mut web = pod("web", "img");
+    web.spec.node_name = Some("agent-a".into());
+    admin.create(&web, None).await.unwrap();
     admin.create(&deployment("d", 1), None).await.unwrap();
 
     // What the agent needs: register and renew its own Node and Lease, read, report Pod status.
@@ -874,6 +878,79 @@ async fn agent_may_renew_and_report_but_not_administer() {
     admin.get::<Pod>("web", At::Revision(1)).await.unwrap();
     admin
         .delete::<Deployment>("d", None, Some("cleanup"))
+        .await
+        .unwrap();
+}
+
+/// An Agent writes Pod status only for Pods bound to its own Node
+/// (fleetr-api#100): another Node's Pod, an unbound Pod and a missing Pod
+/// are all Forbidden and stay unchanged. Fails on the old matrix, which
+/// let an Agent write any Pod's status. Other roles are unaffected.
+#[tokio::test]
+async fn agent_pod_status_only_for_pods_bound_to_its_own_node() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let agent = c.client("agent-a");
+    let bound = |name: &str, node_name: Option<&str>| {
+        let mut p = pod(name, "img");
+        p.spec.node_name = node_name.map(str::to_string);
+        p
+    };
+    let mine = admin
+        .create(&bound("mine", Some("agent-a")), None)
+        .await
+        .unwrap();
+    let theirs = admin
+        .create(&bound("theirs", Some("agent-b")), None)
+        .await
+        .unwrap();
+    let unbound = admin.create(&bound("unbound", None), None).await.unwrap();
+
+    let mut write = mine.clone();
+    write.status.ready = true;
+    assert!(
+        agent
+            .update_status(&write, Some("probe"))
+            .await
+            .unwrap()
+            .status
+            .ready
+    );
+
+    for stored in [&theirs, &unbound] {
+        let mut write = stored.clone();
+        write.status.ready = true;
+        forbidden(agent.update_status(&write, Some("probe")).await);
+        assert_eq!(
+            admin
+                .get::<Pod>(&stored.metadata.name, At::Latest)
+                .await
+                .unwrap(),
+            *stored,
+            "denied status write must leave the stored Pod unchanged"
+        );
+    }
+    // The binding is read from the stored Pod, not the submitted body:
+    // claiming the Pod is bound to agent-a does not help.
+    let mut forged = theirs.clone();
+    forged.spec.node_name = Some("agent-a".into());
+    forged.status.ready = true;
+    forbidden(agent.update_status(&forged, None).await);
+    // A missing Pod is denied to Agents, not answered 404.
+    forbidden(
+        agent
+            .update_status(&bound("ghost", Some("agent-a")), None)
+            .await,
+    );
+
+    // Admin and Node roles keep writing any Pod's status.
+    let mut write = theirs.clone();
+    write.status.ready = true;
+    admin.update_status(&write, None).await.unwrap();
+    let mut write = unbound.clone();
+    write.status.ready = true;
+    c.client("node-1")
+        .update_status(&write, None)
         .await
         .unwrap();
 }
