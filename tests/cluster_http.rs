@@ -293,6 +293,8 @@ async fn replicated_cas_and_delete_semantics_match_the_single_node_api() {
 async fn field_ownership_scenario(alice: &Client, agent: &Client) {
     use fleetr_api::types::{Lease, LeaseSpec, PodPhase, Reason};
     let mut forged = pod("p", "a");
+    // Bound to the agent's Node: only then may the agent write its status.
+    forged.spec.node_name = Some("agent".into());
     forged.status.ready = true;
     let v1 = alice.create(&forged, None).await.unwrap();
     assert!(!v1.status.ready, "status forged on create is discarded");

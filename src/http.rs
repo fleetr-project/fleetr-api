@@ -76,7 +76,7 @@
 //! | `?rev=` / `?time=` reads, watch, audit, plan, metrics | yes | no | no |
 //! | create | all kinds | Pod | its own Node and Lease (name = identity) |
 //! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
-//! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service | Pod, its own Node |
+//! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service | Pods bound to its own Node, its own Node |
 //! | delete | all kinds | Pod | no |
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
 //! | `GET /v1/Pod/{name}/logs` | yes | no | no |
@@ -102,8 +102,11 @@
 //! shortcut: an Agent may still write the spec of its own Node (registration and the lease
 //! renewal rewrite use the spec routes today); drop that when the agent renews through
 //! `PUT .../status` or a Lease.
-//! shortcut: an Agent may write the status of any Pod, not only Pods bound to its own Node
-//! (`spec.node_name == identity`); tighten it with a read of the stored Pod when needed.
+//! An Agent's Pod status write is checked against the stored Pod: it lands only when
+//! `spec.node_name` is exactly the Agent identity, so a missing or unbound Pod is denied
+//! to Agents (fleetr-api#100). The check reads the local store, which on a replicated
+//! server may lag the leader (see [`Server::read`]); in [`RbacMode::Enforce`] the same
+//! self-scope is also a policy rule and the leader re-evaluates forwarded writes.
 //!
 //! RBAC (fleetr-api#79, docs/rbac.md): every routable request is also
 //! evaluated against a policy snapshot ([`crate::policy`]) at this choke
@@ -472,6 +475,8 @@ fn forbidden<T>(msg: String) -> Result<T, ClientError> {
 }
 
 /// Checks `actor` against the permission matrix of the module docs for one request.
+/// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status write
+/// (`None` when the Pod is missing or unbound); other routes ignore it.
 /// Unroutable requests pass: the router answers them with a bad request.
 fn authorize(
     actor: &str,
@@ -479,6 +484,7 @@ fn authorize(
     segs: &[&str],
     query: &str,
     body: &[u8],
+    pod_node_name: Option<&str>,
 ) -> Result<(), ClientError> {
     let Some(role) = role_of(actor) else {
         return forbidden("the client certificate has no identity".into());
@@ -513,7 +519,10 @@ fn authorize(
                     kind,
                     Kind::Pod | Kind::Node | Kind::Deployment | Kind::Service
                 ),
-                _ => kind == Kind::Pod || (kind == Kind::Node && *name == actor),
+                _ => {
+                    (kind == Kind::Pod && pod_node_name == Some(actor))
+                        || (kind == Kind::Node && *name == actor)
+                }
             };
             if ok {
                 Ok(())
@@ -1786,7 +1795,14 @@ impl Server {
         }
         match mode {
             RbacMode::Enforce => Ok(()),
-            RbacMode::LogOnly => authorize(actor, method, segs, query, body),
+            RbacMode::LogOnly => authorize(
+                actor,
+                method,
+                segs,
+                query,
+                body,
+                request.pod_node_name.as_deref(),
+            ),
         }
     }
 
@@ -2755,8 +2771,18 @@ mod role_tests {
     fn matrix_spot_checks() {
         let get = &Method::GET;
         let ok = |who: &str, m: &Method, segs: &[&str], q: &str, b: &str| {
-            authorize(who, m, segs, q, b.as_bytes()).is_ok()
+            authorize(who, m, segs, q, b.as_bytes(), None).is_ok()
         };
+        // An Agent writes Pod status only for Pods bound to its own Node
+        // (fleetr-api#100): another Node's, unbound and missing Pods deny.
+        let status = &Method::PUT;
+        let pod_status = &["v1", "Pod", "p", "status"];
+        assert!(authorize("agent-a", status, pod_status, "", b"", Some("agent-a")).is_ok());
+        assert!(authorize("agent-a", status, pod_status, "", b"", Some("agent-b")).is_err());
+        assert!(authorize("agent-a", status, pod_status, "", b"", None).is_err());
+        // Other roles keep their Pod status rights regardless of binding.
+        assert!(authorize("node-1", status, pod_status, "", b"", None).is_ok());
+        assert!(authorize("admin", status, pod_status, "", b"", Some("agent-b")).is_ok());
         assert!(ok("agent-a", get, &["v1", "Pod"], "", ""));
         // Agents read Services (proxy/DNS) but never write one; the Node-role
         // controller writes Service status (cluster IP + endpoints).
