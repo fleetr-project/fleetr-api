@@ -457,7 +457,9 @@ pub enum Error {
     /// waiting. Like [`Error::OutcomeUnknown`] it does not say the write failed: a copy
     /// already sent to the leader may still commit. Re-read the object before retrying. (A
     /// submit refused because too many writes were pending also returns this, although
-    /// that write definitely did not apply.)
+    /// that write definitely did not apply.) A linearizable read the leader never
+    /// answered in time, or refused because too many reads were pending, also returns
+    /// this; it carries no revision, so retry the read.
     Expired,
     /// A stored value failed to parse (a bug, never expected).
     Corrupt(String),

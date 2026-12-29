@@ -43,7 +43,12 @@
 //! Linearizable reads. [`Member::read`] asks the leader for a ReadIndex (Raft confirms
 //! leadership with a quorum first), waits until the local store has applied that index,
 //! and returns the store revision it may read at. A deposed or partitioned leader cannot
-//! gather the quorum, so it cannot serve a stale linearizable read.
+//! gather the quorum, so it cannot serve a stale linearizable read. Reads expire like
+//! writes: one the leader never answers is dropped [`READ_EXPIRY_TICKS`] ticks after
+//! [`Member::read`] and completed with [`Error::Expired`], at most
+//! [`MAX_PENDING_READS`] wait at once, and a late leader answer for an expired read is
+//! ignored. Expiry never yields a revision, so it can never be mistaken for a completed
+//! read; the client simply retries.
 
 use crate::api::{
     check_audit, check_write, key, seed_ops, split_key, Audit, Error, Reader as ApiReader, Resource,
@@ -82,6 +87,16 @@ pub const WRITE_EXPIRY_TICKS: u64 = 600;
 /// Most writes an origin keeps pending; further submits fail at once with
 /// [`Error::Expired`] instead of queueing.
 pub const MAX_PENDING_WRITES: usize = 1024;
+
+/// Ticks after [`Member::read`] at which an unanswered linearizable read is
+/// abandoned with [`Error::Expired`]. The same horizon as writes: long enough
+/// to ride out a leader election, and past the HTTP layer's timeout, so the
+/// entry is reclaimed even when the client that asked has already given up.
+pub const READ_EXPIRY_TICKS: u64 = WRITE_EXPIRY_TICKS;
+
+/// Most linearizable reads an origin keeps pending; further reads fail at
+/// once with [`Error::Expired`] instead of queueing.
+pub const MAX_PENDING_READS: usize = 1024;
 
 /// Whether RBAC evaluation (docs/rbac.md section 5, landing step 2)
 /// denies or only records would-deny decisions. The default is
@@ -615,8 +630,10 @@ pub struct Out {
     /// Completed writes: the revision the write landed at, or why it was refused.
     pub writes: Vec<(ReqId, Result<Revision, Error>)>,
     /// Completed linearizable reads: a revision that includes every write acknowledged
-    /// before the read was submitted. Read the store at it (`Store::get(.., Some(rev))`).
-    pub reads: Vec<(ReqId, Revision)>,
+    /// before the read was submitted (read the store at it,
+    /// `Store::get(.., Some(rev))`), or [`Error::Expired`] when no leader answered
+    /// within [`READ_EXPIRY_TICKS`] ticks (or too many reads were already pending).
+    pub reads: Vec<(ReqId, Result<Revision, Error>)>,
 }
 
 struct PendingWrite {
@@ -628,6 +645,8 @@ struct PendingWrite {
 }
 
 struct PendingRead {
+    /// Tick at which the read expires.
+    deadline: u64,
     sent: Option<u64>,
     /// Read index granted by the leader; the read completes once it is applied.
     index: Option<Index>,
@@ -874,14 +893,19 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// Request a linearizable read; the revision to read at comes back in [`Out::reads`].
     pub fn read(&mut self) -> io::Result<(ReqId, Out)> {
         let req = self.new_req();
+        let mut out = Out::default();
+        if self.reads.len() >= MAX_PENDING_READS {
+            out.reads.push((req, Err(Error::Expired)));
+            return Ok((req, out));
+        }
         self.reads.insert(
             req,
             PendingRead {
+                deadline: self.tick + READ_EXPIRY_TICKS,
                 sent: None,
                 index: None,
             },
         );
-        let mut out = Out::default();
         self.route(&mut out)?;
         Ok((req, out))
     }
@@ -1036,6 +1060,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         let ready = self.replica.step(Input::Tick)?;
         self.absorb(ready, &mut out);
         self.expire_writes(&mut out);
+        self.expire_reads(&mut out);
         // Flush coalesced leader write denials whose window expired; the
         // tick is assumed 50 ms (see WRITE_EXPIRY_TICKS).
         self.denial_now_ms = self.denial_now_ms.saturating_add(50);
@@ -1050,11 +1075,6 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     }
 
     /// Abandon writes past their deadline. Any later reply for them is ignored.
-    ///
-    /// Pending reads are not expired: they carry no side effect and have no error channel
-    /// in [`Out::reads`]; a client that gave up leaves one small entry until the leader
-    /// answers it. shortcut: bound and expire reads too if abandoned reads ever show up
-    /// as a leak (they cost memory only, never a stale answer).
     fn expire_writes(&mut self, out: &mut Out) {
         let now = self.tick;
         let expired: Vec<ReqId> = (self.writes.iter())
@@ -1064,6 +1084,21 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         for req in expired {
             self.writes.remove(&req);
             out.writes.push((req, Err(Error::Expired)));
+        }
+    }
+
+    /// Abandon reads past their deadline, like writes. A late leader answer
+    /// for an expired read finds no pending entry and is ignored, so a read
+    /// completes exactly once: with its revision, or with [`Error::Expired`].
+    fn expire_reads(&mut self, out: &mut Out) {
+        let now = self.tick;
+        let expired: Vec<ReqId> = (self.reads.iter())
+            .filter(|(_, p)| now >= p.deadline)
+            .map(|(&req, _)| req)
+            .collect();
+        for req in expired {
+            self.reads.remove(&req);
+            out.reads.push((req, Err(Error::Expired)));
         }
     }
 
@@ -1583,7 +1618,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             .collect();
         for req in done {
             self.reads.remove(&req);
-            out.reads.push((req, self.store().current_revision()));
+            out.reads.push((req, Ok(self.store().current_revision())));
         }
     }
 
@@ -1757,7 +1792,7 @@ mod tests {
         assert_eq!(m.applied_as(&w(2, "x")), Applied::At(3));
         let (_, out) = m.read().unwrap();
         assert_eq!(out.reads.len(), 1);
-        assert_eq!(out.reads[0].1, 3);
+        assert_eq!(out.reads[0].1, Ok(3));
     }
 
     #[test]
@@ -1921,6 +1956,95 @@ mod tests {
         assert!(m.writes.is_empty());
         let (_, out) = m.submit(w(0, "x")).unwrap();
         assert!(out.writes.is_empty(), "room again after expiry");
+    }
+
+    #[test]
+    fn unanswered_read_expires_exactly_at_the_deadline() {
+        let mut m = isolated();
+        let (req, out) = m.read().unwrap();
+        assert!(out.reads.is_empty());
+        for _ in 1..READ_EXPIRY_TICKS {
+            let out = m.tick().unwrap();
+            assert!(out.reads.is_empty(), "expired early at tick {}", m.tick);
+        }
+        assert_eq!(m.reads.len(), 1);
+        let out = m.tick().unwrap();
+        assert_eq!(out.reads, vec![(req, Err(Error::Expired))]);
+        assert!(m.reads.is_empty(), "the expired read must leave the map");
+        // Reported once only.
+        assert!(m.tick().unwrap().reads.is_empty());
+    }
+
+    #[test]
+    fn a_read_answered_before_the_deadline_completes_with_its_revision() {
+        let mut m = isolated();
+        let (req, _) = m.read().unwrap();
+        for _ in 1..READ_EXPIRY_TICKS {
+            m.tick().unwrap();
+        }
+        // The leader grants index 0 (already applied) one tick before expiry:
+        // the read completes with a revision, not the expiry error.
+        let mut out = Out::default();
+        m.read_at(req, Some(0), &mut out);
+        assert_eq!(out.reads, vec![(req, Ok(0))]);
+        assert!(m.reads.is_empty());
+        // And nothing further arrives at the deadline.
+        assert!(m.tick().unwrap().reads.is_empty());
+    }
+
+    #[test]
+    fn a_late_answer_for_an_expired_read_is_ignored() {
+        let mut m = isolated();
+        let (req, _) = m.read().unwrap();
+        for _ in 0..READ_EXPIRY_TICKS {
+            m.tick().unwrap();
+        }
+        let mut out = Out::default();
+        m.read_at(req, Some(0), &mut out);
+        assert!(out.reads.is_empty(), "a read must complete only once");
+    }
+
+    #[test]
+    fn a_read_retry_due_on_the_deadline_tick_expires_instead_of_re_sending() {
+        let mut m = isolated();
+        heartbeat(&mut m);
+        assert_eq!(m.replica().node().leader(), Some(2));
+        let (req, out) = m.read().unwrap();
+        let asks = |out: &Out| {
+            (out.messages.iter())
+                .filter(|e| matches!(&e.body, Body::ReadIndex { req: r } if *r == req))
+                .count()
+        };
+        assert_eq!(asks(&out), 1, "sent at once to the known leader");
+        assert_eq!(READ_EXPIRY_TICKS % RETRY_TICKS, 0, "test premise");
+        for t in 1..READ_EXPIRY_TICKS {
+            heartbeat(&mut m);
+            let out = m.tick().unwrap();
+            assert!(out.reads.is_empty(), "expired early at tick {t}");
+        }
+        heartbeat(&mut m);
+        let out = m.tick().unwrap();
+        assert_eq!(out.reads, vec![(req, Err(Error::Expired))]);
+        assert_eq!(asks(&out), 0, "an expired read must not be re-sent");
+    }
+
+    #[test]
+    fn pending_reads_are_capped_and_overflow_fails_at_once() {
+        let mut m = isolated();
+        for _ in 0..MAX_PENDING_READS {
+            let (_, out) = m.read().unwrap();
+            assert!(out.reads.is_empty());
+        }
+        let (req, out) = m.read().unwrap();
+        assert_eq!(out.reads, vec![(req, Err(Error::Expired))]);
+        assert_eq!(m.reads.len(), MAX_PENDING_READS, "overflow is not queued");
+        // Expiry frees the slots again.
+        for _ in 0..READ_EXPIRY_TICKS {
+            m.tick().unwrap();
+        }
+        assert!(m.reads.is_empty());
+        let (_, out) = m.read().unwrap();
+        assert!(out.reads.is_empty(), "room again after expiry");
     }
 
     #[test]

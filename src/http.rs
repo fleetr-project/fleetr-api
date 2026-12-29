@@ -269,7 +269,7 @@ struct Replicated {
     host: Box<dyn Host>,
     outbox: mpsc::UnboundedSender<Envelope>,
     writes: BTreeMap<ReqId, oneshot::Sender<Result<Revision, Error>>>,
-    reads: BTreeMap<ReqId, oneshot::Sender<Revision>>,
+    reads: BTreeMap<ReqId, oneshot::Sender<Result<Revision, Error>>>,
 }
 
 impl Replicated {
@@ -284,9 +284,9 @@ impl Replicated {
                 let _ = tx.send(result);
             }
         }
-        for (req, rev) in out.reads {
+        for (req, result) in out.reads {
             if let Some(tx) = self.reads.remove(&req) {
-                let _ = tx.send(rev);
+                let _ = tx.send(result);
             }
         }
     }
@@ -1465,7 +1465,10 @@ impl Server {
             r.settle(out);
         }
         match tokio::time::timeout(CLUSTER_TIMEOUT, rx).await {
-            Ok(Ok(rev)) => Ok(Some(rev)),
+            Ok(Ok(Ok(rev))) => Ok(Some(rev)),
+            // An expired read (no leader answered, or too many pending) maps
+            // through `Error::Expired` to 503, like an expired write.
+            Ok(Ok(Err(e))) => Err(ClientError::Api(e)),
             _ => Err(ClientError::Unavailable(
                 "read not confirmed in time".into(),
             )),
