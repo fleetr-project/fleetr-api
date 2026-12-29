@@ -361,10 +361,13 @@ fn crash_seed(seed: u64, stats: &mut Stats) {
     );
     for id in 1..=N {
         let m = net.up(id).unwrap();
-        let recs = m.replica().audit(&AuditQuery {
-            key_prefix: b"Lease/k".to_vec(),
-            ..AuditQuery::default()
-        });
+        let recs = m
+            .replica()
+            .audit(&AuditQuery {
+                key_prefix: b"Lease/k".to_vec(),
+                ..AuditQuery::default()
+            })
+            .unwrap();
         let got: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
         let want: Vec<Revision> = revs.iter().map(|(r, _)| *r).collect();
         assert_eq!(got, want, "seed {seed}: node {id} history");
@@ -513,7 +516,7 @@ fn linearizable_reads_never_go_back_under_faults() {
             .filter_map(|id| net.up(id))
             .max_by_key(|m| m.store().current_revision())
             .unwrap();
-        let history = m.replica().audit(&AuditQuery::default());
+        let history = m.replica().audit(&AuditQuery::default()).unwrap();
         let value_at = |key: &str, rev| m.store().get(key.as_bytes(), Some(rev)).unwrap();
         for (req, res) in &net.all_writes() {
             let (key, value) = &submitted[req];
@@ -840,10 +843,13 @@ fn bind_crash_seed(seed: u64, stats: &mut Stats) {
     for id in 1..=N {
         let m = net.up(id).unwrap();
         for (key, at_rev) in [("Pod/p1", p1_rv), ("Node/n1", node_rv)] {
-            let recs = m.replica().audit(&AuditQuery {
-                key_prefix: key.as_bytes().to_vec(),
-                ..AuditQuery::default()
-            });
+            let recs = m
+                .replica()
+                .audit(&AuditQuery {
+                    key_prefix: key.as_bytes().to_vec(),
+                    ..AuditQuery::default()
+                })
+                .unwrap();
             let got: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
             assert_eq!(got, [at_rev, rev], "seed {seed}: node {id} {key} history");
         }

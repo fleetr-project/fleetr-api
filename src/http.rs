@@ -1897,7 +1897,7 @@ impl Server {
             (&Method::POST, ["v1", "audit"]) => {
                 let f: AuditFilter =
                     serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
-                Ok(json_resp(StatusCode::OK, &self.audit(&f)))
+                Ok(json_resp(StatusCode::OK, &self.audit(&f)?))
             }
             (&Method::POST, ["v1", "Pod", name, "bind"]) => {
                 let b: BindRequest =
@@ -1941,7 +1941,7 @@ impl Server {
         }
     }
 
-    fn audit(&self, f: &AuditFilter) -> Vec<AuditEntry> {
+    fn audit(&self, f: &AuditFilter) -> Result<Vec<AuditEntry>, ClientError> {
         self.flush_denials();
         let q = AuditQuery {
             key_prefix: f.prefix.as_bytes().to_vec(),
@@ -1950,10 +1950,13 @@ impl Server {
             ..AuditQuery::default()
         };
         let records = match &*self.lock() {
-            Core::Local(api) => api.audit(&q),
-            Core::Replicated(r) => r.host.audit(&q),
+            Core::Local(api) => api.audit(&q).map_err(ClientError::Api)?,
+            Core::Replicated(r) => r
+                .host
+                .audit(&q)
+                .map_err(|e| ClientError::Api(Error::Io(e.to_string())))?,
         };
-        records
+        Ok(records
             .into_iter()
             .map(|r| AuditEntry {
                 revision: r.revision,
@@ -1964,7 +1967,7 @@ impl Server {
                 time_ms: r.time_ms,
                 denial: r.denial.as_ref().map(DenialInfo::from),
             })
-            .collect()
+            .collect())
     }
 
     fn watch(self: Arc<Self>, actor: &str, query: &str) -> Result<Resp, ClientError> {

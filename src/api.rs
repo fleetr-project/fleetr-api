@@ -513,10 +513,7 @@ impl<A: AuditSegment> std::fmt::Debug for Api<A> {
         f.debug_struct("Api")
             .field("current_revision", &self.current_revision())
             .field("compacted_revision", &self.compacted_revision())
-            .field(
-                "archived_audit_records",
-                &self.store.segment().records().len(),
-            )
+            .field("archived_audit_records", &self.store.segment().len())
             .finish()
     }
 }
@@ -645,19 +642,19 @@ impl<A: AuditSegment> Api<A> {
 
     /// Audit records of the writes matching `q`, in revision order, including records of
     /// compacted revisions archived to the segment.
-    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
-        self.store.audit(q)
+    pub fn audit(&self, q: &AuditQuery) -> Result<Vec<AuditRecord>, Error> {
+        self.store.audit(q).map_err(|e| Error::Io(e.to_string()))
     }
 
     /// Audit records after `from` (all of them when `None`) as events,
     /// denial records included (fleetr#139). `from` is a cursor, as in a
     /// watch: records at or below it are not returned.
-    pub fn audit_events(&self, from: Option<Revision>) -> Vec<Event> {
+    pub fn audit_events(&self, from: Option<Revision>) -> Result<Vec<Event>, Error> {
         let q = AuditQuery {
             revisions: from.map_or(0, |r| r.saturating_add(1))..=Revision::MAX,
             ..AuditQuery::default()
         };
-        self.audit(&q).iter().filter_map(audit_event).collect()
+        Ok(self.audit(&q)?.iter().filter_map(audit_event).collect())
     }
 
     /// Record a coalesced RBAC denial as a dedicated audit record
@@ -800,7 +797,7 @@ impl<A: AuditSegment> Api<A> {
     }
 
     pub fn reader(&self) -> Reader<'_> {
-        Reader::with_archived(self.store(), self.store.segment().records())
+        Reader::with_archived(self.store(), self.store.segment())
     }
 
     /// The policy snapshot built from the stored `Role`/`Binding` objects
@@ -931,25 +928,49 @@ impl<A: AuditSegment> Api<A> {
 #[derive(Clone, Copy)]
 pub struct Reader<'a> {
     store: &'a Store,
-    /// Audit records of compacted revisions, in revision order (empty when the host
-    /// keeps none, as on a replicated member read through [`Reader::new`]).
-    archived: &'a [AuditRecord],
+    /// The host's audit segment holding records of compacted revisions (`None` when
+    /// the host keeps none, as on a replicated member read through [`Reader::new`]).
+    /// Queried with a revision range narrowed to the archived window, so a
+    /// file-backed segment reads only the frames that can match.
+    archived: Option<&'a dyn AuditSegment>,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(store: &'a Store) -> Self {
-        Self::with_archived(store, &[])
+        Reader {
+            store,
+            archived: None,
+        }
     }
 
-    /// A Reader that also answers audit queries and watch polls from `archived`, the
-    /// records of compacted revisions held by the host's audit segment.
-    pub fn with_archived(store: &'a Store, archived: &'a [AuditRecord]) -> Self {
-        Reader { store, archived }
+    /// A Reader that also answers audit queries from `segment`, the host's audit
+    /// segment holding records of compacted revisions.
+    pub fn with_archived(store: &'a Store, segment: &'a dyn AuditSegment) -> Self {
+        Reader {
+            store,
+            archived: Some(segment),
+        }
     }
 
     /// Audit records matching `q` in revision order, archived records included.
-    pub fn audit(&self, q: &AuditQuery) -> Vec<AuditRecord> {
-        self.store.audit(self.archived, q)
+    /// The segment is queried only for the archived part of `q`'s revision range
+    /// (below the compacted revision; live records answer the rest), so the
+    /// whole segment is never materialized for a bounded query.
+    pub fn audit(&self, q: &AuditQuery) -> Result<Vec<AuditRecord>, Error> {
+        let compacted = self.store.compacted_revision();
+        let archived = match self.archived {
+            Some(segment) if compacted > 0 && *q.revisions.start() < compacted => {
+                let narrowed = AuditQuery {
+                    revisions: *q.revisions.start()..=(*q.revisions.end()).min(compacted - 1),
+                    ..q.clone()
+                };
+                segment
+                    .query(&narrowed)
+                    .map_err(|e| Error::Io(e.to_string()))?
+            }
+            _ => Vec::new(),
+        };
+        Ok(self.store.audit(&archived, q))
     }
 
     /// The two Txn ops of a bind of Pod `pod_name` to Node `node_name` and the bound Pod
@@ -1085,7 +1106,7 @@ impl<'a> Reader<'a> {
             ..AuditQuery::default()
         };
         let mut out = Vec::new();
-        for rec in self.store.audit(self.archived, &query) {
+        for rec in self.store.audit(&[], &query) {
             // Denial records changed no object; audit queries surface them,
             // watch polls do not.
             if rec.op == AuditOp::Denied {

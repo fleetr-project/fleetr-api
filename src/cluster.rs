@@ -1650,7 +1650,13 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             _ => Err(()),
         };
         let mut unknown = false;
-        for r in (self.replica.audit(&q).into_iter())
+        // An unreadable audit segment is like compacted-away history: whether
+        // the write applied cannot be told from it.
+        let Ok(records) = self.replica.audit(&q) else {
+            return Applied::Unknown;
+        };
+        for r in records
+            .into_iter()
             .filter(|r| r.key == w.key && r.actor == w.audit.actor && r.reason == w.audit.reason)
         {
             // A two-key write also has to have moved its second key in that revision;
@@ -1699,7 +1705,7 @@ pub trait Host: Send {
     fn receive(&mut self, env: Envelope) -> io::Result<Out>;
     fn store(&self) -> &Store;
     /// Audit records matching `q`, including archived ones.
-    fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord>;
+    fn audit(&self, q: &AuditQuery) -> io::Result<Vec<fleetr_store::AuditRecord>>;
     /// Set RBAC mode + snapshot for leader-side write re-evaluation.
     fn set_rbac(&mut self, _mode: RbacMode, _policy: PolicySnapshot) {}
     /// Evaluate against the stored Role/Binding objects (fleetr-api#80).
@@ -1732,7 +1738,7 @@ impl<W: Wal + Send, A: AuditSegment + Send> Host for Member<W, A> {
     fn store(&self) -> &Store {
         Member::store(self)
     }
-    fn audit(&self, q: &AuditQuery) -> Vec<fleetr_store::AuditRecord> {
+    fn audit(&self, q: &AuditQuery) -> io::Result<Vec<fleetr_store::AuditRecord>> {
         self.replica.audit(q)
     }
     fn set_rbac(&mut self, mode: RbacMode, policy: PolicySnapshot) {
@@ -2315,7 +2321,7 @@ mod tests {
             assert!(m.store().get(&key, Some(4)).unwrap().is_some());
             assert!(m.store().get(&key, None).unwrap().is_some());
             // Audit of compacted revisions was archived, not dropped.
-            let recs = m.replica().audit(&AuditQuery::default());
+            let recs = m.replica().audit(&AuditQuery::default()).unwrap();
             let revs: Vec<Revision> = recs.iter().map(|r| r.revision).collect();
             assert_eq!(revs, vec![1, 2, 3, 4, 5], "member {}", m.id());
         }

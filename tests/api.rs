@@ -249,9 +249,9 @@ fn audit_records_survive_compaction() {
         actor: Some("alice".into()),
         ..AuditQuery::default()
     };
-    let before = api.audit(&all);
+    let before = api.audit(&all).unwrap();
     assert_eq!(before.len(), 5);
-    let alice_before = api.audit(&by_alice);
+    let alice_before = api.audit(&by_alice).unwrap();
     assert_eq!(alice_before.len(), 2);
 
     // A watch replay across the range about to be compacted.
@@ -264,23 +264,27 @@ fn audit_records_survive_compaction() {
 
     // Compacting up to the cursor: the replay across the compacted range is unchanged.
     api.compact(3).unwrap();
-    assert_eq!(api.audit(&all), before, "audit lost compacted records");
-    assert_eq!(api.audit(&by_alice), alice_before);
+    assert_eq!(
+        api.audit(&all).unwrap(),
+        before,
+        "audit lost compacted records"
+    );
+    assert_eq!(api.audit(&by_alice).unwrap(), alice_before);
     // The Reader the HTTP layer polls through sees the archived records too.
-    assert_eq!(api.reader().audit(&all), before);
+    assert_eq!(api.reader().audit(&all).unwrap(), before);
     let mut w = api.watch(None, 3).unwrap();
     assert_eq!(api.poll(&mut w).unwrap(), events_before);
 
     api.compact(5).unwrap();
     assert_eq!(api.compacted_revision(), 5);
-    assert_eq!(api.audit(&all), before);
+    assert_eq!(api.audit(&all).unwrap(), before);
     assert_eq!(api.watch(None, 3), Err(Error::TooOld { compacted: 5 }));
     let mut w = api.watch(None, 5).unwrap();
     assert!(api.poll(&mut w).unwrap().is_empty());
 
     // A second compaction archives only the new records: no loss, no duplicates.
     api.delete::<Pod>("other", None, who("carol")).unwrap(); // rev 6
-    let before = api.audit(&all);
+    let before = api.audit(&all).unwrap();
     assert_eq!(before.len(), 6);
     let events = api.poll(&mut w).unwrap();
     assert_eq!(events.len(), 1);
@@ -293,8 +297,13 @@ fn audit_records_survive_compaction() {
         (6, EventType::Delete, "carol")
     );
     api.compact(6).unwrap();
-    assert_eq!(api.audit(&all), before);
-    let revs: Vec<_> = api.audit(&all).iter().map(|r| r.revision).collect();
+    assert_eq!(api.audit(&all).unwrap(), before);
+    let revs: Vec<_> = api
+        .audit(&all)
+        .unwrap()
+        .iter()
+        .map(|r| r.revision)
+        .collect();
     assert_eq!(revs, [1, 2, 3, 4, 5, 6]);
 }
 
@@ -307,14 +316,14 @@ fn audit_segment_file_survives_reopen() {
     let mut api = Api::with_audit_segment(FileAudit::open(&path).unwrap());
     api.create(pod("web", "a"), who("alice")).unwrap();
     api.create(node("n1"), who("bob")).unwrap();
-    let before = api.audit(&AuditQuery::default());
+    let before = api.audit(&AuditQuery::default()).unwrap();
     api.compact(2).unwrap();
-    assert_eq!(api.audit(&AuditQuery::default()), before);
+    assert_eq!(api.audit(&AuditQuery::default()).unwrap(), before);
     let (store, segment) = api.into_parts();
     drop(segment);
 
     let api = Api::from_parts(store, FileAudit::open(&path).unwrap());
-    assert_eq!(api.audit(&AuditQuery::default()), before);
+    assert_eq!(api.audit(&AuditQuery::default()).unwrap(), before);
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -327,20 +336,93 @@ fn audit_segment_failure_leaves_store_untouched() {
         fn append(&mut self, _recs: &[AuditRecord]) -> std::io::Result<()> {
             Err(std::io::Error::other("disk full"))
         }
-        fn records(&self) -> &[AuditRecord] {
-            &[]
+        fn last_revision(&self) -> u64 {
+            0
+        }
+        fn len(&self) -> u64 {
+            0
+        }
+        fn query(&self, _q: &AuditQuery) -> std::io::Result<Vec<AuditRecord>> {
+            Ok(Vec::new())
+        }
+        fn for_each(
+            &self,
+            _f: &mut dyn FnMut(&AuditRecord) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            Ok(())
         }
     }
     let mut api = Api::with_audit_segment(Full);
     api.create(pod("web", "a"), who("alice")).unwrap();
     api.create(node("n1"), who("bob")).unwrap();
-    let before = api.audit(&AuditQuery::default());
+    let before = api.audit(&AuditQuery::default()).unwrap();
     assert_eq!(api.compact(2), Err(Error::Io("disk full".into())));
     assert_eq!(api.compacted_revision(), 0);
-    assert_eq!(api.audit(&AuditQuery::default()), before);
+    assert_eq!(api.audit(&AuditQuery::default()).unwrap(), before);
     // Writes that need no archiving still work.
     api.create(pod("other", "a"), who("carol")).unwrap();
     assert_eq!(api.current_revision(), 3);
+}
+
+/// A segment that archives but cannot be read back: an audit query covering
+/// compacted revisions surfaces `Error::Io` instead of silently answering
+/// from live records only, while a query entirely above the compaction
+/// point never touches the segment and still answers (fleetr-api#113).
+#[test]
+fn audit_query_surfaces_segment_read_failure() {
+    #[derive(Default)]
+    struct Unreadable {
+        last: u64,
+        len: u64,
+    }
+    impl AuditSegment for Unreadable {
+        fn append(&mut self, recs: &[AuditRecord]) -> std::io::Result<()> {
+            if let Some(r) = recs.last() {
+                self.last = r.revision;
+            }
+            self.len += recs.len() as u64;
+            Ok(())
+        }
+        fn last_revision(&self) -> u64 {
+            self.last
+        }
+        fn len(&self) -> u64 {
+            self.len
+        }
+        fn query(&self, _q: &AuditQuery) -> std::io::Result<Vec<AuditRecord>> {
+            Err(std::io::Error::other("segment unreadable"))
+        }
+        fn for_each(
+            &self,
+            _f: &mut dyn FnMut(&AuditRecord) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::other("segment unreadable"))
+        }
+    }
+    let mut api = Api::with_audit_segment(Unreadable::default());
+    api.create(pod("web", "a"), who("alice")).unwrap(); // rev 1
+    api.create(node("n1"), who("bob")).unwrap(); // rev 2
+                                                 // Nothing compacted yet: the segment is not queried.
+    assert_eq!(api.audit(&AuditQuery::default()).unwrap().len(), 2);
+    api.compact(2).unwrap();
+    api.create(pod("other", "a"), who("carol")).unwrap(); // rev 3, live
+    assert_eq!(
+        api.audit(&AuditQuery::default()),
+        Err(Error::Io("segment unreadable".into()))
+    );
+    assert_eq!(
+        api.reader().audit(&AuditQuery::default()),
+        Err(Error::Io("segment unreadable".into()))
+    );
+    // Bounded above the compaction point: live records only, no segment read.
+    let live = AuditQuery {
+        revisions: 3..=u64::MAX,
+        ..AuditQuery::default()
+    };
+    let recs = api.audit(&live).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].revision, 3);
+    assert_eq!(api.reader().audit(&live).unwrap(), recs);
 }
 
 /// Wrap a command the way `Api` does: audit around a stamp around the CAS.
