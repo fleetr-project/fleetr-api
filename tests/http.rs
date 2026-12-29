@@ -372,10 +372,9 @@ async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
 }
 
 fn assert_timed_out(e: ClientError) {
-    match e {
-        ClientError::Transport(m) => assert!(m.contains("timed out"), "{m}"),
-        e => panic!("expected a timeout, got {e:?}"),
-    }
+    // Exact variant and duration: a timeout reported as `Transport` (the old
+    // behavior) or carrying some other duration fails here.
+    assert_eq!(e, ClientError::Timeout(SHORT));
 }
 
 #[tokio::test]

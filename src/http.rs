@@ -192,6 +192,10 @@ pub enum ClientError {
     BadRequest(String),
     /// Connection, TLS or protocol failure (never sent by the server).
     Transport(String),
+    /// The request did not complete within the client's per-request timeout
+    /// (never sent by the server). The request may still have been applied:
+    /// read before retrying a write.
+    Timeout(Duration),
     /// A replicated server could not complete the request in time, e.g. no leader or no
     /// quorum. The request may still apply later; read before retrying a write.
     Unavailable(String),
@@ -461,6 +465,7 @@ fn status_of(e: &ClientError) -> StatusCode {
         },
         ClientError::BadRequest(_) => StatusCode::BAD_REQUEST,
         ClientError::Transport(_) => StatusCode::BAD_GATEWAY,
+        ClientError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         ClientError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         ClientError::Forbidden(_) => StatusCode::FORBIDDEN,
     }
@@ -2455,12 +2460,11 @@ impl Client {
 
     /// Sets the per-request timeout (default [`DEFAULT_REQUEST_TIMEOUT`]). It covers connect,
     /// TLS and HTTP handshakes, sending the request and reading the whole response. Expiry is
-    /// reported as `ClientError::Transport("request timed out ...")`, so callers that fail over
-    /// on `Transport` keep working. The request may still have been applied: read before
+    /// reported as [`ClientError::Timeout`] carrying this timeout, distinct from
+    /// [`ClientError::Transport`]; callers that fail over on `Transport` must also fail over on
+    /// `Timeout` to keep that behavior. The request may still have been applied: read before
     /// retrying a write. For [`Client::watch`] the timeout covers only connection setup and the
     /// response head, never `WatchStream::next`.
-    // shortcut: timeouts are `Transport` errors, not a typed variant, so downstream exhaustive
-    // matches on `ClientError` keep compiling; add a variant when callers need to tell them apart.
     pub fn with_timeout(mut self, timeout: Duration) -> Client {
         self.timeout = timeout;
         self
@@ -2472,10 +2476,7 @@ impl Client {
     ) -> Result<T, ClientError> {
         match tokio::time::timeout(self.timeout, f).await {
             Ok(r) => r,
-            Err(_) => Err(ClientError::Transport(format!(
-                "request timed out after {:?}",
-                self.timeout
-            ))),
+            Err(_) => Err(ClientError::Timeout(self.timeout)),
         }
     }
 
