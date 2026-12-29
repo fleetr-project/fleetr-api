@@ -239,6 +239,33 @@ pub struct Node {
     pub status: NodeStatus,
 }
 
+/// What the agent does when a container exits (`spec.restartPolicy`,
+/// fleetr-agent#43). `Always` is the default, so manifests and stored
+/// objects without the field keep the historical behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RestartPolicy {
+    /// Restart after every exit, whatever the code.
+    #[default]
+    Always,
+    /// Restart only after a non-zero exit; exit 0 completes the Pod.
+    OnFailure,
+    /// Never restart; the first exit decides the Pod phase.
+    Never,
+}
+
+impl RestartPolicy {
+    /// Whether an exit with `code` is restarted under this policy. A
+    /// non-restarted exit is terminal for that container: exit 0
+    /// completes it, a non-zero exit fails it.
+    pub fn restarts_on_exit(self, code: i32) -> bool {
+        match self {
+            RestartPolicy::Always => true,
+            RestartPolicy::OnFailure => code != 0,
+            RestartPolicy::Never => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PodSpec {
@@ -261,6 +288,12 @@ pub struct PodSpec {
     /// their own netns.
     #[serde(default)]
     pub host_network: bool,
+    /// Restart policy for the Pod's containers; absent means `Always`
+    /// (see [`RestartPolicy`]). Serialized even when `Always`, like the
+    /// other defaulted fields, so the generated KCL schema keeps it
+    /// omittable.
+    #[serde(default)]
+    pub restart_policy: RestartPolicy,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1733,6 +1766,7 @@ mod tests {
                         node_selector: labels(&[("disk", "ssd")]),
                         volume_claims: vec!["data".into()],
                         host_network: false,
+                        restart_policy: RestartPolicy::Always,
                     },
                 },
             },
@@ -2812,6 +2846,7 @@ mod tests {
                 node_selector: labels(&[("disk", "ssd")]),
                 volume_claims: vec!["data".into()],
                 host_network: false,
+                restart_policy: RestartPolicy::Always,
             },
             status: PodStatus {
                 phase: PodPhase::Running,
@@ -3275,7 +3310,7 @@ mod tests {
 
     #[test]
     fn node_selector_json_round_trip() {
-        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"},"volumeClaims":[],"hostNetwork":false}"#;
+        let json = r#"{"containers":[],"nodeName":null,"nodeSelector":{"disk":"ssd","zone":"a"},"volumeClaims":[],"hostNetwork":false,"restartPolicy":"Always"}"#;
         let spec: PodSpec = serde_json::from_str(json).unwrap();
         assert_eq!(
             spec.node_selector,
@@ -3308,6 +3343,43 @@ mod tests {
         assert!(serde_json::to_string(&opted)
             .unwrap()
             .contains(r#""hostNetwork":true"#));
+    }
+
+    /// fleetr-agent#43: `restartPolicy` defaults to `Always`, each
+    /// declared value round-trips and validates, and an unknown value
+    /// is rejected at parse time (the enum is the validation).
+    #[test]
+    fn restart_policy_defaults_always_and_round_trips() {
+        let bare: PodSpec = serde_json::from_str(r#"{"containers":[]}"#).unwrap();
+        assert_eq!(bare.restart_policy, RestartPolicy::Always);
+        assert!(serde_json::to_string(&bare)
+            .unwrap()
+            .contains(r#""restartPolicy":"Always""#));
+        for (json, policy) in [
+            ("Always", RestartPolicy::Always),
+            ("OnFailure", RestartPolicy::OnFailure),
+            ("Never", RestartPolicy::Never),
+        ] {
+            let spec: PodSpec =
+                serde_json::from_str(&format!(r#"{{"containers":[],"restartPolicy":"{json}"}}"#))
+                    .unwrap();
+            assert_eq!(spec.restart_policy, policy);
+            assert!(serde_json::to_string(&spec)
+                .unwrap()
+                .contains(&format!(r#""restartPolicy":"{json}""#)));
+        }
+        assert!(
+            serde_json::from_str::<PodSpec>(r#"{"containers":[],"restartPolicy":"Sometimes"}"#)
+                .is_err(),
+            "unknown restartPolicy must not parse"
+        );
+        // The restart decision itself, per policy and exit code.
+        assert!(RestartPolicy::Always.restarts_on_exit(0));
+        assert!(RestartPolicy::Always.restarts_on_exit(1));
+        assert!(!RestartPolicy::OnFailure.restarts_on_exit(0));
+        assert!(RestartPolicy::OnFailure.restarts_on_exit(1));
+        assert!(!RestartPolicy::Never.restarts_on_exit(0));
+        assert!(!RestartPolicy::Never.restarts_on_exit(1));
     }
 
     #[test]
