@@ -325,10 +325,26 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// affected.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Pause after a failed `accept()` before trying again, so a persistent error (for example
-/// EMFILE) cannot spin the loop at 100% CPU. 50ms is long enough to shed a hot loop and short
-/// enough to recover almost immediately once fds free up.
+/// Base pause after a failed `accept()` before trying again, so a persistent error (for
+/// example EMFILE) cannot spin the loop at 100% CPU. 50ms is long enough to shed a hot loop
+/// and short enough to recover almost immediately once fds free up. Consecutive errors double
+/// the pause up to [`ACCEPT_BACKOFF_MAX`]; a successful accept resets it to this base.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Cap on the exponential accept-error backoff: a persistent failure retries at most this
+/// often, while recovery after the cause clears is delayed by at most this long.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Delay before retrying `accept()` after `consecutive_errors` failures in a row (the first
+/// error waits [`ACCEPT_BACKOFF`], each further error doubles it, capped at
+/// [`ACCEPT_BACKOFF_MAX`]). A successful accept resets the caller's count to zero, so the
+/// next error starts from the base again.
+fn accept_backoff(consecutive_errors: u32) -> Duration {
+    let doublings = consecutive_errors.saturating_sub(1).min(16);
+    ACCEPT_BACKOFF
+        .saturating_mul(1u32 << doublings)
+        .min(ACCEPT_BACKOFF_MAX)
+}
 
 /// Connection-level limits for [`Server::serve_with`].
 ///
@@ -1679,11 +1695,10 @@ impl Server {
     ///
     /// Never returns: an `accept()` error is transient in practice (EMFILE under fd pressure,
     /// ECONNABORTED for a peer that left the backlog), and this crate cannot tell the rare
-    /// fatal one apart, so the loop sleeps [`ACCEPT_BACKOFF`] and tries again. The
-    /// `io::Result` return type is kept for callers that `?` it.
-    // shortcut: accept errors are retried forever with a fixed 50ms backoff and not logged
-    // (this crate has no logging dependency); revisit with exponential backoff and a log line
-    // when a logging facade is adopted.
+    /// fatal one apart, so the loop sleeps with exponential backoff (see [`accept_backoff`])
+    /// and tries again. The `io::Result` return type is kept for callers that `?` it.
+    // shortcut: accept errors are retried forever and not logged (this crate has no logging
+    // dependency); revisit with a log line when a logging facade is adopted.
     pub async fn serve_with(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1693,11 +1708,16 @@ impl Server {
         let acceptor = TlsAcceptor::from(tls);
         let permits = Arc::new(Semaphore::new(limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(limits.max_handshakes));
+        let mut consecutive_accept_errors = 0u32;
         loop {
             let tcp = match listener.accept().await {
-                Ok((tcp, _)) => tcp,
+                Ok((tcp, _)) => {
+                    consecutive_accept_errors = 0;
+                    tcp
+                }
                 Err(_) => {
-                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    consecutive_accept_errors = consecutive_accept_errors.saturating_add(1);
+                    tokio::time::sleep(accept_backoff(consecutive_accept_errors)).await;
                     continue;
                 }
             };
@@ -2747,6 +2767,33 @@ impl WatchStream {
                 Err(e) => return Some(Err(transport(e))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod accept_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_to_the_cap_and_resets_after_success() {
+        // First error waits the base delay; each consecutive error doubles it.
+        assert_eq!(accept_backoff(1), ACCEPT_BACKOFF);
+        assert_eq!(accept_backoff(2), ACCEPT_BACKOFF * 2);
+        assert_eq!(accept_backoff(3), ACCEPT_BACKOFF * 4);
+        assert_eq!(accept_backoff(4), ACCEPT_BACKOFF * 8);
+        // The cap holds however long the failure persists (50ms * 2^6 = 3.2s
+        // is the last step under it; 2^7 would overshoot).
+        assert_eq!(accept_backoff(7), Duration::from_millis(3200));
+        assert_eq!(accept_backoff(8), ACCEPT_BACKOFF_MAX);
+        assert_eq!(accept_backoff(100), ACCEPT_BACKOFF_MAX);
+        assert_eq!(accept_backoff(u32::MAX), ACCEPT_BACKOFF_MAX);
+        // A successful accept resets the caller's count to zero, so the next
+        // error is again the first and waits only the base delay.
+        let mut consecutive = 8u32;
+        assert_eq!(accept_backoff(consecutive), ACCEPT_BACKOFF_MAX);
+        consecutive = 0; // successful accept
+        consecutive = consecutive.saturating_add(1); // next error
+        assert_eq!(accept_backoff(consecutive), ACCEPT_BACKOFF);
     }
 }
 
