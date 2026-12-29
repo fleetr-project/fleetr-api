@@ -826,13 +826,14 @@ async fn status_call<T: Resource>(
     Ok((StatusCode::OK, js(&obj)))
 }
 
-/// `json` (canonical, any version) parsed back as `T` with `resourceVersion` = `rev`
-/// and `createRevision` = `create_rev` (the write's revision on create, the stored
-/// incarnation's on update).
+/// `json` (canonical, any version) parsed back as `T` with `resourceVersion` = `rev`,
+/// `createRevision` = `create_rev` (the write's revision on create, the stored
+/// incarnation's on update) and `uid` filled from it.
 fn at_rev<T: Resource>(json: &str, rev: Revision, create_rev: Revision) -> Result<T, ClientError> {
     let mut obj: T = crate::types::from_json(json).map_err(|e| bad(e.to_string()))?;
     obj.meta_mut().resource_version = rev;
     obj.meta_mut().create_revision = create_rev;
+    obj.meta_mut().fill_uid(T::KIND);
     Ok(obj)
 }
 

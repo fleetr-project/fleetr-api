@@ -6,7 +6,10 @@
 //! write is a store CAS on that revision (optimistic concurrency). Its
 //! `createRevision` is the store revision that created this incarnation of the
 //! object: read-only, kept across updates, and larger after a delete and re-create
-//! under the same name. Both are filled from the store on reads and stored as 0.
+//! under the same name. Its `uid` names that incarnation (`Kind/name@createRevision`,
+//! see `ObjectMeta::uid`): also read-only and kept across updates, and different
+//! after a delete and re-create, so consumers can key state by incarnation instead
+//! of by name. All three are filled from the store on reads and stored as 0/empty.
 //!
 //! Events are derived from the store's own history, not from a log kept here: each
 //! write revision has an audit record (key, operation, actor, reason) and the value at
@@ -24,11 +27,11 @@
 //!
 //! | Kind | spec (client) | status (agent/controller) | server-owned |
 //! |------|---------------|---------------------------|--------------|
-//! | Node | `spec` | `status.{ready,logAddress}` | `resourceVersion`, `createRevision`, `status.podCidr` (Admin/Node-role status writes only) |
-//! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `spec.nodeName` (only through [`Api::bind`]) |
-//! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision` |
-//! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `status.clusterIp` (Admin/Node-role status writes only) |
-//! | Ingress, Lease, Volume, VolumeClaim, Role, Binding | `spec` | none (spec-only) | `resourceVersion`, `createRevision` |
+//! | Node | `spec` | `status.{ready,logAddress}` | `resourceVersion`, `createRevision`, `uid`, `status.podCidr` (Admin/Node-role status writes only) |
+//! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `uid`, `spec.nodeName` (only through [`Api::bind`]) |
+//! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision`, `uid` |
+//! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `uid`, `status.clusterIp` (Admin/Node-role status writes only) |
+//! | Ingress, Lease, Volume, VolumeClaim, Role, Binding | `spec` | none (spec-only) | `resourceVersion`, `createRevision`, `uid` |
 //!
 //! * **Create** discards any submitted `status` (it is reset to its default). It does not
 //!   fail, so a manifest that round-trips a status from `get` still applies.
@@ -43,7 +46,7 @@
 //!   addresses the controller allocated) is the exception: unless the caller may set server-owned fields —
 //!   over HTTP only Admin/Node-role identities may, so an agent cannot forge or erase
 //!   its own slice or a cluster IP — the stored value is carried over and the submitted one silently
-//!   ignored, like `createRevision` on writes.
+//!   ignored, like `createRevision` and `uid` on writes.
 //! * Both update paths keep the CAS rule: `resourceVersion` must be the stored version, and
 //!   the carried-over fields are those of exactly that version.
 //!
@@ -385,7 +388,7 @@ pub struct Event {
     pub name: String,
     pub event_type: EventType,
     /// Canonical JSON with `resourceVersion == rev` and the object's
-    /// `createRevision`; `None` for deletes and denials.
+    /// `createRevision` and `uid`; `None` for deletes and denials.
     pub object: Option<String>,
     pub audit: Audit,
     /// Set exactly for [`EventType::Denied`].
@@ -549,8 +552,8 @@ pub(crate) fn split_key(k: &[u8]) -> Option<(Kind, String)> {
     Some((kind, name.to_string()))
 }
 
-/// Canonical JSON of the stored `value` with `resourceVersion` set to `rev` and
-/// `createRevision` set to `create_rev`.
+/// Canonical JSON of the stored `value` with `resourceVersion` set to `rev`,
+/// `createRevision` set to `create_rev` and `uid` filled from it.
 fn canonical_at(
     kind: Kind,
     value: &[u8],
@@ -576,6 +579,7 @@ fn decode<T: Resource>(value: &[u8], rev: Revision, create_rev: Revision) -> Res
     let mut obj: T = from_json(s).map_err(|e| Error::Corrupt(e.to_string()))?;
     obj.meta_mut().resource_version = rev;
     obj.meta_mut().create_revision = create_rev;
+    obj.meta_mut().fill_uid(T::KIND);
     Ok(obj)
 }
 
@@ -891,6 +895,7 @@ impl<A: AuditSegment> Api<A> {
         // Stored with version 0 so the bytes do not depend on the revision they land at.
         obj.meta_mut().resource_version = 0;
         obj.meta_mut().create_revision = 0;
+        obj.meta_mut().uid.clear();
         let rev = self.apply_write(
             Command::Cas {
                 key: key(T::KIND, &name),
@@ -901,6 +906,7 @@ impl<A: AuditSegment> Api<A> {
         )?;
         obj.meta_mut().resource_version = rev;
         obj.meta_mut().create_revision = stored_create_rev.unwrap_or(rev);
+        obj.meta_mut().fill_uid(T::KIND);
         Ok(obj)
     }
 
@@ -947,7 +953,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The two Txn ops of a bind of Pod `pod_name` to Node `node_name` and the bound Pod
-    /// (its `resourceVersion` still 0, its `createRevision` the stored one), checked
+    /// (its `resourceVersion` still 0, its `createRevision` and `uid` the stored
+    /// ones), checked
     /// against the objects read at `at`. Shared by
     /// the local [`Api::bind`] and the replicated origin, which then submits the same ops
     /// as one CAS transaction, so the stored result is identical in both modes.
@@ -977,6 +984,7 @@ impl<'a> Reader<'a> {
         pod.spec.node_name = Some(node_name.to_string());
         pod.check().map_err(Error::Invalid)?;
         let create_revision = pod.metadata.create_revision;
+        let uid = std::mem::take(&mut pod.metadata.uid);
         pod.metadata.resource_version = 0;
         pod.metadata.create_revision = 0;
         let ops = [
@@ -993,6 +1001,7 @@ impl<'a> Reader<'a> {
             },
         ];
         pod.metadata.create_revision = create_revision;
+        pod.metadata.uid = uid;
         Ok((pod, ops))
     }
 
@@ -1136,7 +1145,8 @@ impl<'a> Reader<'a> {
 
 /// Check that `value` is the canonical stored form of the `name` object of kind `T`:
 /// parses, passes `check()`, carries `name`, and has `resourceVersion` and
-/// `createRevision` 0 (both are filled from the store on reads, never stored).
+/// `createRevision` 0 and an empty `uid` (all three are filled from the store on
+/// reads, never stored).
 fn check_stored<T: Resource>(name: &str, value: &[u8]) -> Result<(), Error> {
     let s = std::str::from_utf8(value).map_err(|e| Error::Rejected(format!("value: {e}")))?;
     let obj: T = from_json(s).map_err(|e| Error::Rejected(format!("value: {e}")))?;
@@ -1156,6 +1166,9 @@ fn check_stored<T: Resource>(name: &str, value: &[u8]) -> Result<(), Error> {
         return Err(Error::Rejected(
             "stored createRevision must be 0".to_string(),
         ));
+    }
+    if !obj.meta().uid.is_empty() {
+        return Err(Error::Rejected("stored uid must be empty".to_string()));
     }
     Ok(())
 }
