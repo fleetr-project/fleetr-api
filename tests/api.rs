@@ -658,7 +658,7 @@ fn lease_validation_and_unknown_fields() {
     let l: Lease = from_json(r#"{"spec":{"renewTimeMs":7},"metadata":{"name":"n1"}}"#).unwrap();
     assert_eq!(
         to_canonical_json(&l),
-        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"renewTimeMs":7}}"#
+        r#"{"metadata":{"name":"n1","labels":{},"resourceVersion":0,"createRevision":0,"uid":"","dependsOn":[],"owner":null},"spec":{"renewTimeMs":7}}"#
     );
 }
 
@@ -1451,4 +1451,131 @@ fn create_revision_submitted_by_a_writer_is_ignored() {
     let stored: Pod = from_json(std::str::from_utf8(&kv.value).unwrap()).unwrap();
     assert_eq!(stored.metadata.create_revision, 0);
     assert_eq!(kv.create_rev, 1);
+}
+
+#[test]
+fn uid_is_assigned_on_create_and_kept_across_updates() {
+    let mut api = Api::new();
+    let v1 = api.create(pod("web", "a"), who("alice")).unwrap();
+    assert_eq!(v1.metadata.create_revision, 1);
+    assert_eq!(v1.metadata.uid, "Pod/web@1");
+    // Get, list and watch all report the same uid for the incarnation.
+    assert_eq!(
+        api.get::<Pod>("web", None).unwrap().metadata.uid,
+        v1.metadata.uid
+    );
+    let (listed, _) = api.list::<Pod>(None).unwrap();
+    assert_eq!(listed[0].metadata.uid, v1.metadata.uid);
+    let mut w = api.watch(Some(Kind::Pod), 0).unwrap();
+    let events = api.poll(&mut w).unwrap();
+    let watched: Pod = from_json(events[0].object.as_deref().unwrap()).unwrap();
+    assert_eq!(watched.metadata.uid, v1.metadata.uid);
+    // Spec update, status update and bind move resourceVersion, never the uid.
+    let mut edit = v1.clone();
+    edit.spec.containers[0].image = "b".into();
+    let v2 = api.update(edit, who("alice")).unwrap();
+    assert_eq!(v2.metadata.uid, v1.metadata.uid);
+    let mut st = v2.clone();
+    st.status.ready = true;
+    let v3 = api.update_status(st, who("agent")).unwrap();
+    assert_eq!(v3.metadata.uid, v1.metadata.uid);
+    api.create(node("n1"), who("alice")).unwrap();
+    let bound = api
+        .bind(
+            "web",
+            v3.metadata.resource_version,
+            "n1",
+            api.get::<Node>("n1", None)
+                .unwrap()
+                .metadata
+                .resource_version,
+            who("sched"),
+        )
+        .unwrap();
+    assert_eq!(bound.metadata.uid, v1.metadata.uid);
+    assert_eq!(
+        api.get::<Pod>("web", None).unwrap().metadata.uid,
+        v1.metadata.uid
+    );
+}
+
+#[test]
+fn uid_differs_across_delete_and_recreate_and_time_travel_keeps_the_old_one() {
+    let mut api = Api::new();
+    let first = api.create(pod("web", "a"), who("alice")).unwrap();
+    api.delete::<Pod>("web", None, who("alice")).unwrap();
+    let second = api.create(pod("web", "a"), who("alice")).unwrap();
+    assert!(!first.metadata.uid.is_empty());
+    assert_ne!(
+        second.metadata.uid, first.metadata.uid,
+        "re-created incarnation must not reuse the uid"
+    );
+    assert_eq!(
+        second.metadata.uid,
+        format!("Pod/web@{}", second.metadata.create_revision)
+    );
+    // Time travel still sees the first incarnation with its own uid.
+    let old: Pod = api
+        .get("web", Some(first.metadata.resource_version))
+        .unwrap();
+    assert_eq!(old.metadata.uid, first.metadata.uid);
+    assert_eq!(old.metadata.create_revision, first.metadata.create_revision);
+}
+
+#[test]
+fn uid_submitted_by_a_writer_is_ignored() {
+    let mut api = Api::new();
+    let mut forged = pod("web", "a");
+    forged.metadata.uid = "Pod/web@999".into();
+    let v1 = api.create(forged, who("mallory")).unwrap();
+    assert_eq!(v1.metadata.uid, "Pod/web@1");
+    // An update cannot change the uid either: the submitted value is ignored,
+    // like createRevision, so the field is never client-writable.
+    let mut edit = v1.clone();
+    edit.metadata.uid = "forged".into();
+    edit.spec.containers[0].image = "b".into();
+    let v2 = api.update(edit, who("mallory")).unwrap();
+    assert_eq!(v2.metadata.uid, v1.metadata.uid);
+    assert_eq!(
+        api.get::<Pod>("web", None).unwrap().metadata.uid,
+        v1.metadata.uid
+    );
+    // The persisted bytes carry an empty uid: the store is the source.
+    let kv = api.store().get(b"Pod/web", None).unwrap().expect("stored");
+    let stored: Pod = from_json(std::str::from_utf8(&kv.value).unwrap()).unwrap();
+    assert_eq!(stored.metadata.uid, "");
+}
+
+#[test]
+fn uids_are_distinct_for_objects_created_in_one_revision() {
+    // Seeding creates every Role and Binding in one transaction, so they share
+    // a createRevision; their uids must still differ.
+    let mut api = Api::new();
+    assert!(api.seed_policy(who("admin")).unwrap());
+    let (roles, _) = api.list::<fleetr_api::types::Role>(None).unwrap();
+    let (bindings, _) = api.list::<fleetr_api::types::Binding>(None).unwrap();
+    let mut uids: Vec<&str> = roles
+        .iter()
+        .map(|r| r.metadata.uid.as_str())
+        .chain(bindings.iter().map(|b| b.metadata.uid.as_str()))
+        .collect();
+    assert!(uids.len() > 1 && uids.iter().all(|u| !u.is_empty()));
+    uids.sort_unstable();
+    uids.dedup();
+    assert_eq!(
+        uids.len(),
+        roles.len() + bindings.len(),
+        "uids must be unique"
+    );
+}
+
+#[test]
+fn old_serialized_object_without_uid_or_create_revision_still_loads() {
+    // A pre-uid stored object: neither field present.
+    let old: Pod = from_json(
+        r#"{"metadata":{"name":"web"},"spec":{"containers":[{"name":"c","image":"i"}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(old.metadata.uid, "");
+    assert_eq!(old.metadata.create_revision, 0);
 }

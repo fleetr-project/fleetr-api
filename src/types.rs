@@ -61,6 +61,17 @@ pub struct ObjectMeta {
     /// `resource_version` (which moves on every write) cannot.
     #[serde(default)]
     pub create_revision: u64,
+    /// Server-assigned identity of this incarnation of the object, unique per
+    /// incarnation and never reused after a delete and re-create of the same
+    /// name; empty means "not stored yet" (or a pre-uid serialized object).
+    /// Server-owned and read-only, like `create_revision`: derived by the
+    /// server from the kind, name and `create_revision` (see
+    /// [`ObjectMeta::fill_uid`]), filled on reads, ignored on writes, and
+    /// stored empty. Deriving it instead of minting a random value keeps the
+    /// core sans-IO and makes every replica, restart and time-travel read
+    /// agree on the same uid for the same incarnation.
+    #[serde(default)]
+    pub uid: String,
     #[serde(default)]
     pub depends_on: Vec<DependsOn>,
     /// The object that owns this one (for example the Deployment of a Pod). Immutable
@@ -70,14 +81,34 @@ pub struct ObjectMeta {
     pub owner: Option<OwnerRef>,
 }
 
+impl ObjectMeta {
+    /// Fill `uid` from this object's `kind`, `name` and `create_revision`:
+    /// `Kind/name@createRevision`, or empty when `create_revision` is 0 (not
+    /// stored yet). The triple is unique per incarnation -- the kind and name
+    /// separate objects created in one transaction, and the create revision
+    /// separates incarnations of the same name -- and it never repeats,
+    /// because store revisions only grow. Parsing the kind up to the first
+    /// `/` and the revision after the last `@` recovers the triple, so no
+    /// two triples collide even if a name contains those characters.
+    pub(crate) fn fill_uid(&mut self, kind: Kind) {
+        self.uid = if self.create_revision == 0 {
+            String::new()
+        } else {
+            format!("{kind:?}/{}@{}", self.name, self.create_revision)
+        };
+    }
+}
+
 /// Reference to an owning object, used by controllers for garbage collection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OwnerRef {
     pub kind: Kind,
     pub name: String,
-    /// The owner's `resource_version` when the child was created. fleetr-api has no uid,
-    /// so this tells a child of a previous same-name incarnation from a current one.
+    /// The owner's `resource_version` when the child was created. This tells a
+    /// child of a previous same-name incarnation from a current one (the
+    /// owner's `uid` names the same incarnation; migrating to it is follow-up
+    /// work in the controller).
     pub incarnation: u64,
 }
 
@@ -2750,7 +2781,7 @@ mod tests {
         assert_eq!(to_canonical_json(&a), to_canonical_json(&b));
         assert_eq!(
             to_canonical_json(&a),
-            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null,"serviceActivity":null,"conditions":null}}"#
+            r#"{"metadata":{"name":"n1","labels":{"a":"2","z":"1"},"resourceVersion":0,"createRevision":0,"uid":"","dependsOn":[],"owner":null},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":2},"unschedulable":false},"status":{"ready":false,"logAddress":null,"podCidr":null,"address":null,"serviceActivity":null,"conditions":null}}"#
         );
     }
 

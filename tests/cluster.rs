@@ -590,6 +590,14 @@ fn malformed_forwarded_writes_are_rejected_before_proposal() {
         nonzero_create_revision.value, good.value,
         "test must change the bytes"
     );
+    let mut nonempty_uid = good.clone();
+    nonempty_uid.value = Some(
+        String::from_utf8(good.value.clone().unwrap())
+            .unwrap()
+            .replace("\"uid\":\"\"", "\"uid\":\"Lease/a@5\"")
+            .into_bytes(),
+    );
+    assert_ne!(nonempty_uid.value, good.value, "test must change the bytes");
     let mut invalid_name = write("A_b", 0, "x");
     invalid_name.key = b"Lease/A_b".to_vec();
     let mut no_actor = good.clone();
@@ -620,6 +628,9 @@ fn malformed_forwarded_writes_are_rejected_before_proposal() {
             matches!(e, Error::Rejected(_))
         }),
         ("nonzero createRevision", nonzero_create_revision, |e| {
+            matches!(e, Error::Rejected(_))
+        }),
+        ("nonempty uid", nonempty_uid, |e| {
             matches!(e, Error::Rejected(_))
         }),
         (
