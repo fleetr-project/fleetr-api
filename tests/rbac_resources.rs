@@ -149,10 +149,12 @@ fn role_binding_crud_watch_audit_and_time_travel() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, Some(Kind::Role));
     assert_eq!(events[0].event_type, EventType::Put);
-    let records = api.audit(&AuditQuery {
-        key_prefix: b"Role/".to_vec(),
-        ..Default::default()
-    });
+    let records = api
+        .audit(&AuditQuery {
+            key_prefix: b"Role/".to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].actor, "admin");
     let at = api.get::<Role>("reader", Some(rev)).unwrap();
