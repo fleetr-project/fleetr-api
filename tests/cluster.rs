@@ -92,8 +92,11 @@ impl Wrapped {
                 "write answered twice"
             );
         }
-        for (req, rev) in out.reads {
+        for (req, result) in out.reads {
             let tag = self.pending_reads.remove(&req).expect("unknown read");
+            // No scenario here leaves a read unanswered past its deadline, so
+            // an expiry would be a bug, not an answer to record.
+            let rev = result.expect("read expired in a scenario that answers it");
             assert!(
                 answers.reads.insert((id, tag), rev).is_none(),
                 "read answered twice"
