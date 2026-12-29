@@ -2046,7 +2046,7 @@ pub struct BindRequest {
 
 /// Objects a dry run would apply, matched by name within a kind (mirrors
 /// `fleetr_ctrl::plan::Proposed`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlanRequest {
     #[serde(default)]
@@ -2077,7 +2077,7 @@ impl PlanRequest {
 }
 
 /// The cluster state a plan is computed against, all read at `revision`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub revision: Revision,
     pub nodes: Vec<Node>,

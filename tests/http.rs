@@ -56,6 +56,7 @@ fn deployment(name: &str, replicas: i64) -> Deployment {
         spec: DeploymentSpec {
             replicas,
             scale_to_zero: None,
+            rollout: None,
             selector: labels.clone(),
             template: PodTemplate {
                 labels,

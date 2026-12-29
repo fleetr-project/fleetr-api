@@ -901,6 +901,7 @@ fn absurd_replicas_are_rejected_on_create_and_update_without_a_write() {
         spec: DeploymentSpec {
             replicas: 1_000_000_000_000,
             scale_to_zero: None,
+            rollout: None,
             selector: labels.clone(),
             template: PodTemplate {
                 labels,
@@ -1049,6 +1050,7 @@ mod ownership {
             spec: DeploymentSpec {
                 replicas: 1,
                 scale_to_zero: None,
+                rollout: None,
                 selector: labels.clone(),
                 template: PodTemplate {
                     labels,
