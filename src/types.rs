@@ -344,7 +344,43 @@ fn default_wake_replicas() -> i64 {
     1
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Rollout-analysis rule declared on a Deployment (`spec.rollout.analysis`,
+/// fleetr-api#108): the controller evaluates the named indicator over
+/// `window_ms` and only verdicts once at least `min_samples` samples are in.
+/// Mirrors `fleetr-metrics`' `AnalysisRule` plus the indicator name, without
+/// depending on that crate; converting to the metrics rule is the
+/// controller's job. Signed integers so a negative input is a validation
+/// error, not a parse error.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnalysisSpec {
+    /// Indicator to evaluate (e.g. an error ratio or a latency quantile);
+    /// must be non-empty (checked in `validate()`).
+    pub indicator: String,
+    /// Breach when the measured value is strictly above this; must be
+    /// finite (checked in `validate()`), since a NaN threshold would
+    /// declare every rollout healthy.
+    pub threshold: f64,
+    /// Evaluation window in milliseconds; must be positive (checked in
+    /// `validate()`).
+    pub window_ms: i64,
+    /// Minimum samples before any verdict other than insufficient-data;
+    /// must be at least 1 (checked in `validate()`), so a rule can never
+    /// verdict on no data.
+    pub min_samples: i64,
+}
+
+/// Rollout block on a Deployment (`spec.rollout`). Only `analysis` exists
+/// today; absent means no rollout analysis.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RolloutSpec {
+    #[serde(default)]
+    pub analysis: Option<AnalysisSpec>,
+}
+
+// No `Eq`: `rollout.analysis.threshold` is an `f64`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeploymentSpec {
     /// Signed so that a negative input is a validation error, not a parse error.
@@ -358,6 +394,12 @@ pub struct DeploymentSpec {
     /// the field as omittable.
     #[serde(default)]
     pub scale_to_zero: Option<ScaleToZero>,
+    /// Rollout-analysis opt-in; `None` (the default, and what objects
+    /// stored before fleetr-api#108 parse as) means no analysis.
+    /// Serialized as `null` when absent, like `scale_to_zero`, so the KCL
+    /// schema probe sees the field as omittable.
+    #[serde(default)]
+    pub rollout: Option<RolloutSpec>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,7 +426,8 @@ pub struct DeploymentStatus {
     pub wake_ready_since_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// No `Eq`: see `DeploymentSpec`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Deployment {
     pub metadata: ObjectMeta,
@@ -820,6 +863,8 @@ pub enum Reason {
     /// An RBAC policy rule/binding shape the design rejects (see
     /// `crate::policy`); the string says which shape and why.
     InvalidPolicy(String),
+    /// A float that must be finite was NaN or infinite.
+    NotFinite,
     /// A list whose length must match another field.
     LengthMismatch {
         expected: u64,
@@ -1312,6 +1357,45 @@ impl Deployment {
                 );
             }
         }
+        if let Some(analysis) = s.rollout.as_ref().and_then(|r| r.analysis.as_ref()) {
+            if analysis.indicator.is_empty() {
+                e.push("spec.rollout.analysis.indicator", Reason::Empty);
+            }
+            e.cap_str("spec.rollout.analysis.indicator", &analysis.indicator);
+            if !analysis.threshold.is_finite() {
+                e.push("spec.rollout.analysis.threshold", Reason::NotFinite);
+            }
+            if analysis.window_ms < 0 {
+                e.push(
+                    "spec.rollout.analysis.windowMs",
+                    Reason::Negative(analysis.window_ms),
+                );
+            } else if analysis.window_ms == 0 {
+                e.push(
+                    "spec.rollout.analysis.windowMs",
+                    Reason::OutOfRange {
+                        min: 1,
+                        max: u64::MAX,
+                        actual: 0,
+                    },
+                );
+            }
+            if analysis.min_samples < 0 {
+                e.push(
+                    "spec.rollout.analysis.minSamples",
+                    Reason::Negative(analysis.min_samples),
+                );
+            } else if analysis.min_samples == 0 {
+                e.push(
+                    "spec.rollout.analysis.minSamples",
+                    Reason::OutOfRange {
+                        min: 1,
+                        max: u64::MAX,
+                        actual: 0,
+                    },
+                );
+            }
+        }
         if s.selector.is_empty() {
             e.push("spec.selector", Reason::Empty);
         }
@@ -1627,6 +1711,7 @@ mod tests {
             spec: DeploymentSpec {
                 replicas: 2,
                 scale_to_zero: None,
+                rollout: None,
                 selector: labels(&[("app", name)]),
                 template: PodTemplate {
                     labels: labels(&[("app", name), ("tier", "web")]),
@@ -3038,6 +3123,154 @@ mod tests {
         );
         d.spec.scale_to_zero = None;
         assert_eq!(check(&d), vec![]);
+    }
+
+    /// fleetr-api#108: objects stored before `rollout` parse unchanged
+    /// (absent = no analysis), and `rollout.analysis` round-trips.
+    #[test]
+    fn rollout_analysis_defaults_absent_and_round_trips() {
+        let old = r#"{"replicas":2,"selector":{"app":"web"},"template":{"labels":{"app":"web"},"spec":{"containers":[]}}}"#;
+        let spec: DeploymentSpec = serde_json::from_str(old).unwrap();
+        assert_eq!(spec.rollout, None);
+        assert!(serde_json::to_string(&spec)
+            .unwrap()
+            .contains(r#""rollout":null"#));
+
+        let opted: DeploymentSpec = serde_json::from_str(
+            r#"{"replicas":3,"selector":{"app":"web"},"template":{"labels":{"app":"web"},"spec":{"containers":[]}},"rollout":{"analysis":{"indicator":"errorRatio","threshold":0.05,"windowMs":60000,"minSamples":100}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            opted.rollout,
+            Some(RolloutSpec {
+                analysis: Some(AnalysisSpec {
+                    indicator: "errorRatio".into(),
+                    threshold: 0.05,
+                    window_ms: 60_000,
+                    min_samples: 100,
+                }),
+            })
+        );
+        let json = serde_json::to_string(&opted).unwrap();
+        assert!(json.contains(
+            r#""rollout":{"analysis":{"indicator":"errorRatio","threshold":0.05,"windowMs":60000,"minSamples":100}}"#
+        ));
+        assert_eq!(
+            serde_json::from_str::<DeploymentSpec>(&json).unwrap(),
+            opted
+        );
+        // A rollout block without analysis is allowed and means no rule.
+        let bare: DeploymentSpec = serde_json::from_str(
+            r#"{"replicas":1,"selector":{"app":"web"},"template":{"labels":{"app":"web"},"spec":{"containers":[]}},"rollout":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(bare.rollout, Some(RolloutSpec { analysis: None }));
+    }
+
+    /// fleetr-api#108: each invalid analysis rule is rejected with its
+    /// `spec.rollout.analysis.*` path; boundary values pass. Removing the
+    /// validation block makes every rejection case fail.
+    #[test]
+    fn rollout_analysis_validation() {
+        let mut d = deployment("web");
+        let rule = AnalysisSpec {
+            indicator: "errorRatio".into(),
+            threshold: 0.05,
+            window_ms: 1,
+            min_samples: 1,
+        };
+        d.spec.rollout = Some(RolloutSpec {
+            analysis: Some(rule.clone()),
+        });
+        assert_eq!(reasons(d.validate()), vec![]);
+        // No rollout block at all also validates.
+        d.spec.rollout = None;
+        assert_eq!(reasons(d.validate()), vec![]);
+
+        let cases: Vec<(AnalysisSpec, &str, Reason)> = vec![
+            (
+                AnalysisSpec {
+                    indicator: String::new(),
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.indicator",
+                Reason::Empty,
+            ),
+            (
+                AnalysisSpec {
+                    threshold: f64::NAN,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.threshold",
+                Reason::NotFinite,
+            ),
+            (
+                AnalysisSpec {
+                    threshold: f64::INFINITY,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.threshold",
+                Reason::NotFinite,
+            ),
+            (
+                AnalysisSpec {
+                    threshold: f64::NEG_INFINITY,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.threshold",
+                Reason::NotFinite,
+            ),
+            (
+                AnalysisSpec {
+                    window_ms: 0,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.windowMs",
+                Reason::OutOfRange {
+                    min: 1,
+                    max: u64::MAX,
+                    actual: 0,
+                },
+            ),
+            (
+                AnalysisSpec {
+                    window_ms: -5,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.windowMs",
+                Reason::Negative(-5),
+            ),
+            (
+                AnalysisSpec {
+                    min_samples: 0,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.minSamples",
+                Reason::OutOfRange {
+                    min: 1,
+                    max: u64::MAX,
+                    actual: 0,
+                },
+            ),
+            (
+                AnalysisSpec {
+                    min_samples: -1,
+                    ..rule.clone()
+                },
+                "spec.rollout.analysis.minSamples",
+                Reason::Negative(-1),
+            ),
+        ];
+        for (bad, path, reason) in cases {
+            d.spec.rollout = Some(RolloutSpec {
+                analysis: Some(bad),
+            });
+            assert_eq!(
+                reasons(d.validate()),
+                vec![(path.into(), reason)],
+                "path={path}"
+            );
+        }
     }
 
     #[test]
