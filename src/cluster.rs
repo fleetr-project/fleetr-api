@@ -300,6 +300,15 @@ pub enum Body {
         record: DenialRecord,
         at_ms: u64,
     },
+    /// Member -> leader: this member failed to install or apply the
+    /// Raft snapshot at `snapshot_index` (fleetr#248), so its snapshot
+    /// state is inconsistent with the leader's. No reply; the leader
+    /// records it for its self-healing monitor and clears it once the
+    /// member proves it holds that index (see
+    /// [`Member::snapshot_inconsistent_at`]).
+    PeerHealth {
+        snapshot_index: Index,
+    },
 }
 
 /// Why bytes are not an [`Envelope`].
@@ -341,6 +350,8 @@ const T_READ_AT: u8 = 4;
 const T_FORWARD_VERB: u8 = 5;
 /// A coalesced denial audit record for the leader to propose (fleetr#139).
 const T_DENIAL_AUDIT: u8 = 6;
+/// A peer-health report (snapshot install failure, fleetr#248).
+const T_PEER_HEALTH: u8 = 7;
 
 fn put_u64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_be_bytes());
@@ -513,6 +524,7 @@ impl Envelope {
             Body::ReadIndex { .. } => T_READ_INDEX,
             Body::ReadAt { .. } => T_READ_AT,
             Body::DenialAudit { .. } => T_DENIAL_AUDIT,
+            Body::PeerHealth { .. } => T_PEER_HEALTH,
         });
         put_u64(&mut b, self.from);
         put_u64(&mut b, self.to);
@@ -563,6 +575,7 @@ impl Envelope {
                 put_u64(&mut b, record.count);
                 put_u64(&mut b, *at_ms);
             }
+            Body::PeerHealth { snapshot_index } => put_u64(&mut b, *snapshot_index),
         }
         b
     }
@@ -614,6 +627,9 @@ impl Envelope {
                     count: r.u64()?,
                 },
                 at_ms: r.u64()?,
+            },
+            T_PEER_HEALTH => Body::PeerHealth {
+                snapshot_index: r.u64()?,
             },
             t => return Err(DecodeError::BadTag(t)),
         };
@@ -722,6 +738,13 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     /// 50 ms), never by a timestamp a peer supplies, so a forged `at_ms`
     /// cannot reset a peer's window early.
     peer_denial_now_ms: u64,
+    /// Leader side: peers that reported a snapshot install/apply
+    /// failure (fleetr#248), by the snapshot index they failed on.
+    /// Only current members are recorded, so the map is bounded by
+    /// the membership; an entry clears once the peer proves it holds
+    /// that index (a successful `AppendResp` or a done `SnapshotResp`
+    /// at or past it), never on a timer.
+    snapshot_inconsistent: BTreeMap<NodeId, Index>,
 }
 
 /// A leader write denial: the 403 message plus the fields the denial audit
@@ -764,6 +787,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             denial_overflow_dropped: 0,
             peer_denial_windows: BTreeMap::new(),
             peer_denial_now_ms: 0,
+            snapshot_inconsistent: BTreeMap::new(),
         }
     }
 
@@ -865,6 +889,14 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// for a linearizable revision.
     pub fn store(&self) -> &Store {
         self.replica.store()
+    }
+    /// The snapshot index `peer` reported failing to install or
+    /// apply (fleetr#248), if that report is still outstanding: the
+    /// peer has not since proven it holds that index. `None` means
+    /// no outstanding report, never a fabricated healthy claim about
+    /// a peer that simply never reported.
+    pub fn snapshot_inconsistent_at(&self, peer: NodeId) -> Option<Index> {
+        self.snapshot_inconsistent.get(&peer).copied()
     }
     /// Give the replica back, e.g. to take its WAL after a simulated crash.
     pub fn into_replica(self) -> Replica<W, A> {
@@ -1171,8 +1203,42 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         let from = env.from;
         match env.body {
             Body::Raft(m) => {
+                // A peer that proves it holds the snapshot index it
+                // once failed on clears its report (fleetr#248):
+                // only a successful AppendResp at or past the index,
+                // or a done SnapshotResp at or past it, is proof; a
+                // failure reply or progress ack is not.
+                let proven = match m.body {
+                    fleetr_raft::Body::AppendResp {
+                        success: true,
+                        index,
+                    } => Some(index),
+                    fleetr_raft::Body::SnapshotResp {
+                        index, done: true, ..
+                    } => Some(index),
+                    _ => None,
+                };
+                if let Some(index) = proven {
+                    if self
+                        .snapshot_inconsistent
+                        .get(&from)
+                        .is_some_and(|failed| index >= *failed)
+                    {
+                        self.snapshot_inconsistent.remove(&from);
+                    }
+                }
                 let ready = self.replica.step(Input::Message(m))?;
                 self.absorb(ready, &mut out);
+            }
+            Body::PeerHealth { snapshot_index } => {
+                // Record only current members other than ourselves:
+                // the transport authenticates the sender, and the
+                // membership bound keeps the map membership-sized
+                // however many ids a buggy peer invents.
+                if from != self.id() && self.replica.node().membership().contains(from) {
+                    let entry = self.snapshot_inconsistent.entry(from).or_insert(0);
+                    *entry = (*entry).max(snapshot_index);
+                }
             }
             Body::Forward { req, write } => self.propose(from, req, write, &mut out)?,
             Body::Written { req, result } => self.written(req, result, &mut out),
@@ -2179,6 +2245,7 @@ mod tests {
                 },
                 at_ms: 1_700,
             },
+            Body::PeerHealth { snapshot_index: 77 },
             Body::DenialAudit {
                 record: DenialRecord {
                     identity: "mallory".into(),
@@ -2249,6 +2316,75 @@ mod tests {
                 .collect();
             let _ = Envelope::decode(&junk);
         }
+    }
+
+    #[test]
+    fn peer_health_report_records_until_the_peer_proves_the_index() {
+        let mut m = isolated();
+        let report = |from, snapshot_index| Envelope {
+            from,
+            to: 1,
+            body: Body::PeerHealth { snapshot_index },
+        };
+        // A non-member and a self-report are not recorded.
+        m.receive(report(9, 10)).unwrap();
+        m.receive(report(1, 10)).unwrap();
+        assert_eq!(m.snapshot_inconsistent_at(9), None);
+        assert_eq!(m.snapshot_inconsistent_at(1), None);
+        // A member report records, and a later report only raises it.
+        m.receive(report(2, 10)).unwrap();
+        m.receive(report(2, 7)).unwrap();
+        assert_eq!(m.snapshot_inconsistent_at(2), Some(10));
+        let raft = |body| Envelope {
+            from: 2,
+            to: 1,
+            body: Body::Raft(Message {
+                from: 2,
+                to: 1,
+                term: 1,
+                body,
+            }),
+        };
+        // Neither a failure reply nor success short of the index is proof.
+        m.receive(raft(fleetr_raft::Body::AppendResp {
+            success: false,
+            index: 10,
+        }))
+        .unwrap();
+        m.receive(raft(fleetr_raft::Body::AppendResp {
+            success: true,
+            index: 9,
+        }))
+        .unwrap();
+        assert_eq!(m.snapshot_inconsistent_at(2), Some(10));
+        // Success at the index clears it.
+        m.receive(raft(fleetr_raft::Body::AppendResp {
+            success: true,
+            index: 10,
+        }))
+        .unwrap();
+        assert_eq!(m.snapshot_inconsistent_at(2), None);
+        // A done SnapshotResp at the index clears a fresh report too;
+        // a progress ack does not.
+        m.receive(report(2, 12)).unwrap();
+        m.receive(raft(fleetr_raft::Body::SnapshotResp {
+            index: 12,
+            term: 1,
+            received: 5,
+            gap: false,
+            done: false,
+        }))
+        .unwrap();
+        assert_eq!(m.snapshot_inconsistent_at(2), Some(12));
+        m.receive(raft(fleetr_raft::Body::SnapshotResp {
+            index: 12,
+            term: 1,
+            received: 5,
+            gap: false,
+            done: true,
+        }))
+        .unwrap();
+        assert_eq!(m.snapshot_inconsistent_at(2), None);
     }
 
     /// Three members with manual message delivery (no faults).
