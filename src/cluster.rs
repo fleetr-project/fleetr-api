@@ -56,10 +56,12 @@
 //! so a leader that steps down before proposing it does not lose it. Each record carries
 //! a stable origin id; the leader dedupes on it and acks a duplicate instead of proposing
 //! it again, and before a re-forward the origin checks its own audit log for the record
-//! (an earlier copy may have committed under a previous leader whose ack never arrived),
-//! so a retried record is recorded once. Retention is bounded by
-//! [`DENIAL_CAP_PER_WINDOW`]; overflow and budget expiry are dropped and counted in
-//! [`Member::denial_dropped`].
+//! (an earlier copy may have committed under a previous leader whose ack never arrived).
+//! A duplicate re-forwarded to a *new* leader, which holds no dedupe entry for it, is
+//! likewise acked from that leader's audit log (bounded by the origin's queue-time
+//! revision floor carried in the forward), so a retried record is recorded once.
+//! Retention is bounded by [`DENIAL_CAP_PER_WINDOW`]; overflow and budget expiry
+//! are dropped and counted in [`Member::denial_dropped`].
 
 use crate::api::{
     check_audit, check_write, key, seed_ops, split_key, Audit, Error, Reader as ApiReader, Resource,
@@ -316,12 +318,17 @@ pub enum Body {
     /// (fleetr#139). A system write, not subject to RBAC. `id` is the
     /// origin's stable per-record id (its incarnation and a sequence
     /// number): the leader dedupes on `(origin, id)` and answers with
-    /// [`Body::DenialAck`]. `(0, 0)` is the legacy form from a peer that
-    /// predates the id; it is proposed without dedupe or ack, as before.
+    /// [`Body::DenialAck`]. `floor` is the origin's store revision when
+    /// the record was queued: a leader with no dedupe entry for the id
+    /// (it was proposed by a previous leader) checks its audit log past
+    /// `floor` for the exact record and acks instead of re-proposing.
+    /// `(0, 0)` is the legacy form from a peer that predates the id; it
+    /// is proposed without dedupe or ack, as before.
     DenialAudit {
         id: ReqId,
         record: DenialRecord,
         at_ms: u64,
+        floor: Revision,
     },
     /// Leader -> denying member: the denial record `id` is settled.
     /// `recorded` is true once the record has applied (committed) at the
@@ -603,9 +610,15 @@ impl Envelope {
                     }
                 }
             }
-            Body::DenialAudit { id, record, at_ms } => {
+            Body::DenialAudit {
+                id,
+                record,
+                at_ms,
+                floor,
+            } => {
                 if *id != (0, 0) {
                     put_req(&mut b, *id);
+                    put_u64(&mut b, *floor);
                 }
                 put_bytes(&mut b, record.identity.as_bytes());
                 b.push(verb_tag(record.verb));
@@ -668,6 +681,11 @@ impl Envelope {
                     r.req()?
                 } else {
                     (0, 0)
+                },
+                floor: if tag == T_DENIAL_AUDIT_ID {
+                    r.u64()?
+                } else {
+                    0
                 },
                 record: DenialRecord {
                     identity: r.string()?,
@@ -1180,7 +1198,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             .filter(|p| p.attempts > 0 && self.denial_recorded(&p.record, p.at_ms, p.floor))
             .map(|p| p.id)
             .collect();
-        let mut send: Vec<(ReqId, DenialRecord, u64)> = Vec::new();
+        let mut send: Vec<(ReqId, DenialRecord, u64, Revision)> = Vec::new();
         let mut settled: Vec<ReqId> = Vec::new();
         for pending in &mut self.pending_denials {
             let due = match pending.sent {
@@ -1203,15 +1221,25 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             }
             pending.attempts += 1;
             pending.sent = Some((leader, now));
-            send.push((pending.id, pending.record.clone(), pending.at_ms));
+            send.push((
+                pending.id,
+                pending.record.clone(),
+                pending.at_ms,
+                pending.floor,
+            ));
         }
         self.pending_denials.retain(|p| !settled.contains(&p.id));
-        for (id, record, at_ms) in send {
+        for (id, record, at_ms, floor) in send {
             if leader == self.id() {
                 let me = self.id();
-                self.receive_denial(me, id, record, at_ms, out)?;
+                self.receive_denial(me, id, record, at_ms, floor, out)?;
             } else {
-                let body = Body::DenialAudit { id, record, at_ms };
+                let body = Body::DenialAudit {
+                    id,
+                    record,
+                    at_ms,
+                    floor,
+                };
                 out.messages.push(self.envelope(leader, body));
             }
         }
@@ -1225,7 +1253,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// still applies.
     fn denial_recorded(&self, record: &DenialRecord, at_ms: u64, floor: Revision) -> bool {
         let q = AuditQuery {
-            revisions: floor + 1..=Revision::MAX,
+            revisions: floor.saturating_add(1)..=Revision::MAX,
             ..AuditQuery::default()
         };
         let Ok(records) = self.replica.audit(&q) else {
@@ -1249,7 +1277,10 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// Leader side: a denial record arrived from `from` (or was
     /// originated here). Dedupe on `(from, id)`: a duplicate of an
     /// applied record is acked, not proposed again; a duplicate of one
-    /// still in flight in this term waits for its ack. A fresh record is
+    /// still in flight in this term waits for its ack. With no dedupe
+    /// entry (a previous leader proposed it and its ack was lost), the
+    /// audit log past the origin's queue-time `floor` decides: an exact
+    /// record there is acked, not proposed again. A fresh record is
     /// proposed subject to the per-peer cap, and acked once it applies
     /// (see `absorb`). No ack at all means "not settled": not leader, a
     /// fresh store, or Raft refused the proposal — the origin retains
@@ -1261,6 +1292,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         id: ReqId,
         record: DenialRecord,
         at_ms: u64,
+        floor: Revision,
         out: &mut Out,
     ) -> io::Result<()> {
         if record.identity.is_empty() || record.count == 0 {
@@ -1303,6 +1335,18 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                 // A stale proposal from an older term that never applied
                 // here: fall through and propose it again.
             }
+        }
+        if id != (0, 0) && self.denial_recorded(&record, at_ms, floor) {
+            // Already in the replicated audit log past the origin's
+            // queue-time floor: an earlier copy committed (under a
+            // previous leader, whose ack never arrived) and this member
+            // holds no dedupe entry for it. Ack instead of proposing a
+            // second copy; this also covers a stale proposal above that
+            // never applied here while another copy did. The floor keeps
+            // a genuinely distinct identical record queued after the
+            // logged one from being settled by it.
+            self.ack_denial(from, id, true, out);
+            return Ok(());
         }
         if !self.denial_proposable(&record) {
             return Ok(());
@@ -1563,8 +1607,13 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             Body::Written { req, result } => self.written(req, result, &mut out),
             Body::ReadIndex { req } => self.read_index(from, req, &mut out)?,
             Body::ReadAt { req, index } => self.read_at(req, index, &mut out),
-            Body::DenialAudit { id, record, at_ms } => {
-                self.receive_denial(from, id, record, at_ms, &mut out)?;
+            Body::DenialAudit {
+                id,
+                record,
+                at_ms,
+                floor,
+            } => {
+                self.receive_denial(from, id, record, at_ms, floor, &mut out)?;
             }
             Body::DenialAck { id, .. } => {
                 // Settled either way: recorded, or refused with the drop
@@ -2572,6 +2621,7 @@ mod tests {
                     count: 3,
                 },
                 at_ms: 1_700,
+                floor: 41,
             },
             Body::PeerHealth { snapshot_index: 77 },
             Body::DenialAck {
@@ -2594,6 +2644,7 @@ mod tests {
                     count: 1,
                 },
                 at_ms: 1_800,
+                floor: 0,
             },
         ];
         for body in bodies {
@@ -2963,6 +3014,7 @@ mod tests {
                     id: (1, i as u64 + 1),
                     record: denial_record("mallory"),
                     at_ms: i as u64 * DENIAL_WINDOW_MS,
+                    floor: m.store().current_revision(),
                 },
             };
             m.receive(env).unwrap();
@@ -2982,6 +3034,7 @@ mod tests {
                 id: (2, 1),
                 record: denial_record("alice"),
                 at_ms: 0,
+                floor: m.store().current_revision(),
             },
         };
         m.receive(env).unwrap();
@@ -3002,6 +3055,7 @@ mod tests {
                 id: (1, 10_000),
                 record: denial_record("mallory"),
                 at_ms: 0,
+                floor: m.store().current_revision(),
             },
         };
         m.receive(env).unwrap();
@@ -3163,6 +3217,7 @@ mod tests {
                 id,
                 record: denial_record("mallory"),
                 at_ms: 1_234,
+                floor: 1,
             },
         };
         let out = ms[l].receive(dup).unwrap();
@@ -3192,6 +3247,122 @@ mod tests {
         for m in &ms {
             assert_eq!(denial_audit_count(m), 1);
         }
+    }
+
+    #[test]
+    fn denial_duplicate_reforwarded_to_a_new_leader_is_acked_not_reproposed() {
+        let (mut ms, old) = seeded_three();
+        let origin = (0..3).filter(|&i| i != old).nth(1).unwrap();
+        let out = ms[origin]
+            .submit_denial(denial_record("mallory"), 1_234)
+            .unwrap();
+        let forward = out
+            .messages
+            .iter()
+            .find(|e| matches!(e.body, Body::DenialAudit { .. }))
+            .expect("forwarded to the old leader")
+            .clone();
+        let id = match forward.body {
+            Body::DenialAudit { id, .. } => id,
+            _ => unreachable!(),
+        };
+        // The old leader proposes and commits it (revision 2 everywhere);
+        // pretend its ack was lost, so the origin still holds the record.
+        deliver(&mut ms, vec![out]);
+        for _ in 0..200 {
+            if ms.iter().all(|m| m.store().current_revision() == 2) {
+                break;
+            }
+            let outs: Vec<Out> = ms.iter_mut().map(|m| m.tick().unwrap()).collect();
+            deliver(&mut ms, outs);
+        }
+        assert!(ms.iter().all(|m| m.store().current_revision() == 2));
+        // Partition the old leader away; the other two elect a new leader,
+        // which has the record in its audit log but never proposed it, so
+        // it holds no dedupe entry for `(origin, id)`.
+        let mut new = None;
+        for _ in 0..500 {
+            if let Some(i) = (0..3)
+                .filter(|&i| i != old)
+                .find(|&i| ms[i].replica().node().role() == Role::Leader)
+            {
+                new = Some(i);
+                break;
+            }
+            let outs: Vec<Out> = (0..3)
+                .filter(|&i| i != old)
+                .map(|i| ms[i].tick().unwrap())
+                .collect();
+            let mut queue: Vec<Envelope> = outs.into_iter().flat_map(|o| o.messages).collect();
+            while let Some(env) = queue.pop() {
+                let to = (env.to - 1) as usize;
+                if to == old {
+                    continue; // partitioned
+                }
+                let out = ms[to].receive(env).unwrap();
+                queue.extend(out.messages);
+            }
+        }
+        let new = new.expect("the remaining two elect a leader");
+        assert_ne!(new, origin, "test premise: ack travels on the wire");
+        // The lost-ack re-forward reaches the new leader: it must ack the
+        // record as already recorded, not propose it a second time.
+        let dup = Envelope {
+            to: ms[new].id(),
+            ..forward
+        };
+        let out = ms[new].receive(dup).unwrap();
+        assert!(
+            out.messages.iter().any(|e| matches!(
+                e.body,
+                Body::DenialAck { id: acked, recorded: true } if acked == id
+            )),
+            "duplicate to the new leader is acked as recorded"
+        );
+        assert_eq!(
+            ms[new].store().current_revision(),
+            2,
+            "duplicate not proposed again"
+        );
+        assert_eq!(denial_audit_count(&ms[new]), 1, "recorded exactly once");
+        // A genuinely distinct record with identical fields, queued after
+        // the logged one (floor at revision 2), is not settled by it: the
+        // new leader proposes it.
+        let distinct = Envelope {
+            from: ms[origin].id(),
+            to: ms[new].id(),
+            body: Body::DenialAudit {
+                id: (id.0, id.1 + 1),
+                record: denial_record("mallory"),
+                at_ms: 1_234,
+                floor: 2,
+            },
+        };
+        ms[new].receive(distinct).unwrap();
+        for _ in 0..200 {
+            if ms[new].store().current_revision() == 3 {
+                break;
+            }
+            let outs: Vec<Out> = (0..3)
+                .filter(|&i| i != old)
+                .map(|i| ms[i].tick().unwrap())
+                .collect();
+            let mut queue: Vec<Envelope> = outs.into_iter().flat_map(|o| o.messages).collect();
+            while let Some(env) = queue.pop() {
+                let to = (env.to - 1) as usize;
+                if to == old {
+                    continue; // partitioned
+                }
+                let out = ms[to].receive(env).unwrap();
+                queue.extend(out.messages);
+            }
+        }
+        assert_eq!(
+            ms[new].store().current_revision(),
+            3,
+            "distinct identical record proposed, not settled by the earlier one"
+        );
+        assert_eq!(denial_audit_count(&ms[new]), 2);
     }
 
     #[test]
