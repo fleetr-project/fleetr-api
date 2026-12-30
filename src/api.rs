@@ -39,6 +39,7 @@
 //!   metadata and carries over the stored `status`; a submitted status is ignored.
 //!   `metadata.owner`, a Pod's `spec.nodeName` and a Deployment's `spec.selector` must equal
 //!   the stored values, else the write fails with [`Error::Invalid`] (`Reason::Immutable`).
+//!   [`validate_update`] runs that same check without writing, for dry-run callers.
 //! * **Status update** ([`Api::update_status`], `PUT /v1/{Kind}/{name}/status`) stores the
 //!   submitted `status` onto the stored object and keeps its spec and metadata; the
 //!   submitted spec is ignored. Spec-only kinds fail with [`Error::Rejected`]. A
@@ -326,6 +327,20 @@ pub(crate) fn merge_update<T: Resource>(
             Ok(out)
         }
     }
+}
+
+/// Check an update of `stored` to `new` against the immutable-field rules
+/// [`Api::update`] enforces (`metadata.owner` on every kind, a Pod's
+/// `spec.nodeName`, a Deployment's `spec.selector`; see the module docs),
+/// without writing anything. This is the dry-run counterpart of the merge
+/// path: it runs the same code, so the [`Error::Invalid`] it returns is
+/// exactly the one `Api::update` would produce for the same pair, and
+/// clients never need to mirror the rules. It checks nothing else: the
+/// object's own validation, the `resourceVersion` CAS and the audit actor
+/// are separate checks ([`Resource::check`], the write itself,
+/// [`check_audit`]).
+pub fn validate_update<T: Resource>(stored: &T, new: &T) -> Result<(), Error> {
+    merge_update(UpdateKind::Spec, stored, new.clone(), true).map(|_| ())
 }
 
 /// Who made a write and why. Stored with the write's event.
@@ -1216,7 +1231,11 @@ pub(crate) fn check_write(key: &[u8], value: Option<&[u8]>) -> Result<(), Error>
     }
 }
 
-pub(crate) fn check_audit(a: &Audit) -> Result<(), Error> {
+/// The audit check every write runs first: the actor must be non-empty
+/// (after trimming), else [`Error::MissingActor`]. Exported so dry-run
+/// callers refuse exactly what a real write would, without mirroring the
+/// rule.
+pub fn check_audit(a: &Audit) -> Result<(), Error> {
     if a.actor.trim().is_empty() {
         return Err(Error::MissingActor);
     }

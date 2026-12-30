@@ -1,6 +1,6 @@
 //! In-process clients against the transport-independent `Api`.
 
-use fleetr_api::api::{Api, Audit, Error, EventType, Resource};
+use fleetr_api::api::{check_audit, validate_update, Api, Audit, Error, EventType, Resource};
 use fleetr_api::types::{
     from_json, to_canonical_json, AccessMode, Container, Endpoint, Kind, Lease, LeaseSpec, Node,
     ObjectMeta, OwnerRef, Pod, PodSpec, Protocol, Reason, Service, ServicePort, ServiceSpec,
@@ -1104,6 +1104,96 @@ fn stale_update_that_changes_owner_is_a_conflict_not_invalid() {
             actual: updated.metadata.resource_version
         })
     );
+}
+
+#[test]
+fn validate_update_reports_immutable_fields_without_writing() {
+    use fleetr_api::types::{Deployment, DeploymentSpec, PodTemplate};
+
+    let mut api = Api::new();
+    let created = api.create(owned_pod("p1", "web", 7), who("a")).unwrap();
+
+    // An owner change is Immutable at metadata.owner, with exactly the
+    // error Api::update produces for the same pair.
+    let mut changed = created.clone();
+    changed.metadata.owner.as_mut().unwrap().incarnation = 8;
+    let dry = validate_update(&created, &changed).unwrap_err();
+    assert!(
+        matches!(&dry, Error::Invalid(v)
+            if v.len() == 1 && v[0].path == "metadata.owner" && v[0].reason == Reason::Immutable),
+        "{dry:?}"
+    );
+    assert_eq!(api.update(changed, who("a")).unwrap_err(), dry);
+
+    // Unchanged, and an unrelated edit, report no errors.
+    assert_eq!(validate_update(&created, &created), Ok(()));
+    let mut edited = created.clone();
+    edited.metadata.labels.insert("k".into(), "v".into());
+    assert_eq!(validate_update(&created, &edited), Ok(()));
+
+    // A Pod nodeName change is still reported.
+    let mut bound = created.clone();
+    bound.spec.node_name = Some("n1".into());
+    let mut moved = bound.clone();
+    moved.spec.node_name = Some("n2".into());
+    assert!(matches!(
+        validate_update(&bound, &moved),
+        Err(Error::Invalid(v))
+            if v.len() == 1 && v[0].path == "spec.nodeName" && v[0].reason == Reason::Immutable
+    ));
+    // Both violations at once are both reported, kind rule first.
+    moved.metadata.owner = None;
+    assert!(matches!(
+        validate_update(&bound, &moved),
+        Err(Error::Invalid(v))
+            if v.iter().map(|e| e.path.as_str()).collect::<Vec<_>>()
+                == ["spec.nodeName", "metadata.owner"]
+    ));
+
+    // A Deployment selector change is still reported, and agrees with
+    // Api::update on the same inputs.
+    let labels = BTreeMap::from([("app".to_string(), "web".to_string())]);
+    let deployment = Deployment {
+        metadata: ObjectMeta {
+            name: "web".into(),
+            ..Default::default()
+        },
+        spec: DeploymentSpec {
+            replicas: 1,
+            scale_to_zero: None,
+            rollout: None,
+            selector: labels.clone(),
+            template: PodTemplate {
+                labels,
+                spec: pod("t", "img").spec,
+            },
+        },
+        ..Default::default()
+    };
+    let stored = api.create(deployment, who("a")).unwrap();
+    let mut reselected = stored.clone();
+    reselected.spec.selector.insert("tier".into(), "x".into());
+    let dry = validate_update(&stored, &reselected).unwrap_err();
+    assert!(matches!(&dry, Error::Invalid(v)
+        if v.len() == 1 && v[0].path == "spec.selector" && v[0].reason == Reason::Immutable));
+    assert_eq!(api.update(reselected, who("a")).unwrap_err(), dry);
+    assert_eq!(validate_update(&stored, &stored), Ok(()));
+
+    // Nothing above wrote: only the two creates consumed revisions.
+    assert_eq!(api.current_revision(), 2);
+}
+
+#[test]
+fn check_audit_rejects_empty_actor_and_accepts_named() {
+    for bad in ["", " ", "\t\n"] {
+        assert_eq!(
+            check_audit(&Audit::new(bad, None)),
+            Err(Error::MissingActor),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(check_audit(&Audit::new("alice", None)), Ok(()));
+    assert_eq!(check_audit(&who("alice")), Ok(()));
 }
 
 mod ownership {
