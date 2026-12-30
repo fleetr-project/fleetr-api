@@ -1770,3 +1770,176 @@ async fn metrics_route_is_admin_only() {
         .await
         .is_ok());
 }
+
+/// A counting TCP proxy in front of the real server: TLS passes through untouched,
+/// so the accept count is exactly how many connections the client opened. Arming it
+/// makes it forward the next client bytes, then drop the connection before any
+/// response can reach the client.
+struct Proxy {
+    addr: SocketAddr,
+    accepts: Arc<AtomicUsize>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn start_proxy(target: SocketAddr) -> Proxy {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (accepts_task, armed_task) = (accepts.clone(), armed.clone());
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            accepts_task.fetch_add(1, Ordering::SeqCst);
+            let armed = armed_task.clone();
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let armed_to_client = armed.clone();
+                let to_client = tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match server_read.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if armed_to_client.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if client_write.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = client_write.shutdown().await;
+                });
+                let mut buf = [0u8; 8192];
+                loop {
+                    match client_read.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if server_write.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = server_write.flush().await;
+                            if armed.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = server_write.shutdown().await;
+                to_client.abort();
+            });
+        }
+    });
+    Proxy {
+        addr,
+        accepts,
+        armed,
+    }
+}
+
+fn client_at(c: &Cluster, addr: SocketAddr, who: &str) -> Client {
+    let cfg = client_config(c.ca.cert(), &c.leaf(who)).unwrap();
+    Client::new(addr, "api-1", Arc::new(cfg)).unwrap()
+}
+
+#[tokio::test]
+async fn sequential_requests_reuse_one_pooled_connection() {
+    let c = start().await;
+    let proxy = start_proxy(c.addr).await;
+    let admin = client_at(&c, proxy.addr, "admin");
+
+    admin.health().await.unwrap();
+    admin.health().await.unwrap();
+    // Clones share the pool.
+    admin.clone().health().await.unwrap();
+    // Writes reuse it too, and so does a request after an error status (its body
+    // was read in full, so the connection is reusable).
+    admin.create(&pod("web", "img"), None).await.unwrap();
+    assert_eq!(
+        admin.get::<Pod>("missing", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    );
+    let got: Pod = admin.get("web", At::Latest).await.unwrap();
+    assert_eq!(got.metadata.resource_version, 1);
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 1);
+
+    // A watch opens its own connection and leaves the pool intact.
+    let mut w = admin.watch(Some(Kind::Pod), 0).await.unwrap();
+    assert_eq!(next(&mut w).await.kind, Some(Kind::Pod));
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 2);
+    admin.health().await.unwrap();
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 2);
+    drop(w);
+
+    // A watch on a client with an empty pool does not fill it: the next request
+    // still has to open its own connection.
+    let fresh = client_at(&c, proxy.addr, "admin");
+    let mut w = fresh.watch(Some(Kind::Pod), 0).await.unwrap();
+    assert_eq!(next(&mut w).await.kind, Some(Kind::Pod));
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 3);
+    fresh.health().await.unwrap();
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn request_after_server_closes_idle_pooled_connection_opens_a_fresh_one() {
+    // The server closes idle keep-alive connections after 200ms.
+    let c = start_with(ServeLimits {
+        header_timeout: Duration::from_millis(200),
+        ..ServeLimits::default()
+    })
+    .await;
+    let proxy = start_proxy(c.addr).await;
+    let admin = client_at(&c, proxy.addr, "admin");
+
+    admin.health().await.unwrap();
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // The pooled connection is dead; the GET transparently opens a fresh one.
+    admin.health().await.unwrap();
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 2);
+
+    // Same for a write: the dead pooled connection is detected before anything
+    // is written, so the create is sent exactly once, on the fresh connection.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let created = admin.create(&pod("web", "img"), None).await.unwrap();
+    assert_eq!(created.metadata.resource_version, 1);
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn write_on_a_pooled_connection_that_dies_mid_request_is_not_retried() {
+    let c = start().await;
+    let proxy = start_proxy(c.addr).await;
+    let admin = client_at(&c, proxy.addr, "admin");
+
+    // Pool one connection, then let any post-handshake TLS bytes settle before
+    // arming the proxy to drop the connection mid-request.
+    admin.health().await.unwrap();
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    proxy.armed.store(true, Ordering::SeqCst);
+
+    // The create is forwarded, then the connection dies before the response.
+    // A POST may already have reached the server, so the client must surface
+    // the error instead of retrying on a fresh connection.
+    let err = within(admin.create(&pod("web", "img"), None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Transport(_)), "{err:?}");
+    assert_eq!(proxy.accepts.load(Ordering::SeqCst), 1);
+    proxy.armed.store(false, Ordering::SeqCst);
+
+    // Written at most once: absent, or present at its first version.
+    match admin.get::<Pod>("web", At::Latest).await {
+        Err(ClientError::Api(Error::NotFound)) => {}
+        Ok(got) => assert_eq!(got.metadata.resource_version, 1),
+        other => panic!("unexpected get result: {other:?}"),
+    }
+}
