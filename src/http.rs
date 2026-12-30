@@ -62,12 +62,17 @@
 //!
 //! # Authorization
 //!
-//! The certificate identity (subject CN) selects a coarse [`Role`] ([`role_of`]), and the
+//! The certificate identity (subject CN) selects a coarse [`Role`], and the
 //! server refuses what the role does not need with 403 [`ClientError::Forbidden`] before the
 //! request reaches the [`Api`], so a denied request writes nothing and leaves no audit entry.
-//! Roles: exactly `admin` is [`Role::Admin`]; `node-<digits>` is [`Role::Node`] (a server
-//! member, whose control loop runs the controllers); an empty identity has no access; every
-//! other identity (`agent-a` in dev, with or without an `agent-` prefix) is [`Role::Agent`].
+//! The host may install an identity-to-role map with [`Server::set_identity_roles`]: a
+//! configured identity gets exactly its configured role, so a deployment can rename the
+//! admin/agent identities or add another agent identity without recompiling. Identities
+//! the map does not name keep the built-in defaults ([`role_of`]): exactly `admin` is
+//! [`Role::Admin`]; `node-<digits>` is [`Role::Node`] (a server member, whose control loop
+//! runs the controllers); every other identity (`agent-a` in dev, with or without an
+//! `agent-` prefix) is [`Role::Agent`]. An empty identity has no access, configured or not,
+//! and with no map installed behaviour is exactly the defaults.
 //! Matrix (`authorize`):
 //!
 //! | | Admin | Node | Agent |
@@ -96,9 +101,10 @@
 //! It never watches, deletes or time-travels. Authorization is enforced on the HTTP layer
 //! only: the local (non-HTTP) [`Api`] is called by in-process code, which is trusted.
 //!
-//! shortcut: the identity-to-role mapping is hard-coded in [`role_of`] and the matrix in
-//! `authorize`. Make them server configuration when a deployment needs other identity
-//! schemes; full RBAC (bindings as resources, per-object rules) is a separate epic.
+//! shortcut: the verb matrix in `authorize` is still hard-coded (the identity-to-role
+//! mapping is server configuration, see above). Make the matrix configuration when a
+//! deployment needs other verbs per role; full RBAC (bindings as resources, per-object
+//! rules, the policy path below) remains the way to express finer grants.
 //! shortcut: an Agent may still write the spec of its own Node (registration and the lease
 //! renewal rewrite use the spec routes today); drop that when the agent renews through
 //! `PUT .../status` or a Lease.
@@ -402,6 +408,9 @@ pub struct Server {
     log_fetcher: Mutex<Option<Arc<dyn LogFetcher>>>,
     metrics_fetcher: Mutex<Option<Arc<dyn MetricsFetcher>>>,
     rbac: Arc<Mutex<RbacState>>,
+    /// Host-installed identity-to-role overrides (fleetr-api#120); empty
+    /// means the built-in [`role_of`] defaults for every identity.
+    identity_roles: Mutex<BTreeMap<String, Role>>,
 }
 
 struct RbacState {
@@ -479,7 +488,9 @@ pub enum Role {
     Agent,
 }
 
-/// The role of a certificate identity, `None` (no access) for an empty one.
+/// The built-in default role of a certificate identity, `None` (no access)
+/// for an empty one. A host-installed map ([`Server::set_identity_roles`])
+/// takes precedence over these defaults for the identities it names.
 pub fn role_of(identity: &str) -> Option<Role> {
     match identity {
         "" => None,
@@ -491,23 +502,40 @@ pub fn role_of(identity: &str) -> Option<Role> {
     }
 }
 
+/// Resolve `identity` against a host-installed map: a configured identity
+/// gets its configured role, an unconfigured one the [`role_of`] default,
+/// and an empty identity no access even if the map names it (fail closed).
+fn resolve_role(identity_roles: &BTreeMap<String, Role>, identity: &str) -> Option<Role> {
+    if identity.is_empty() {
+        return None;
+    }
+    identity_roles
+        .get(identity)
+        .copied()
+        .or_else(|| role_of(identity))
+}
+
 fn forbidden<T>(msg: String) -> Result<T, ClientError> {
     Err(ClientError::Forbidden(msg))
 }
 
-/// Checks `actor` against the permission matrix of the module docs for one request.
+/// Checks `actor`, acting with the already-resolved `role` (configured
+/// map first, [`role_of`] defaults otherwise; see [`resolve_role`]),
+/// against the permission matrix of the module docs for one request.
 /// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status write
 /// (`None` when the Pod is missing or unbound); other routes ignore it.
 /// Unroutable requests pass: the router answers them with a bad request.
+#[allow(clippy::too_many_arguments)]
 fn authorize(
     actor: &str,
+    role: Option<Role>,
     method: &Method,
     segs: &[&str],
     query: &str,
     body: &[u8],
     pod_node_name: Option<&str>,
 ) -> Result<(), ClientError> {
-    let Some(role) = role_of(actor) else {
+    let Some(role) = role else {
         return forbidden("the client certificate has no identity".into());
     };
     if role == Role::Admin {
@@ -871,6 +899,7 @@ impl Server {
             log_fetcher: Mutex::new(None),
             metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
+            identity_roles: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -894,6 +923,7 @@ impl Server {
             log_fetcher: Mutex::new(None),
             metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
+            identity_roles: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -915,6 +945,32 @@ impl Server {
             .metrics_fetcher
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+    }
+
+    /// Install the identity-to-role map (fleetr-api#120), replacing any
+    /// earlier one; an empty map restores the built-in defaults for every
+    /// identity. A configured identity gets exactly its configured role
+    /// (this can rename `admin`, demote it, or add another agent identity);
+    /// identities the map does not name keep the [`role_of`] defaults, and
+    /// an empty identity never gets access. The map decides the coarse
+    /// matrix role only: the verb matrix stays hard-coded, and in
+    /// [`RbacMode::Enforce`] the policy snapshot, not this map, decides
+    /// access (full RBAC is the policy path).
+    pub fn set_identity_roles(&self, roles: BTreeMap<String, Role>) {
+        *self
+            .identity_roles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = roles;
+    }
+
+    /// The role `actor` acts with on this server: configured map first,
+    /// [`role_of`] defaults otherwise.
+    fn role(&self, actor: &str) -> Option<Role> {
+        let roles = self
+            .identity_roles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        resolve_role(&roles, actor)
     }
 
     /// Install the RBAC mode and policy snapshot (fleetr-api#79). On a
@@ -1557,7 +1613,7 @@ impl Server {
                     )
             }
             RbacMode::LogOnly => {
-                matches!(role_of(&audit.actor), Some(Role::Admin | Role::Node))
+                matches!(self.role(&audit.actor), Some(Role::Admin | Role::Node))
             }
         };
         if !self.is_replicated() {
@@ -1826,6 +1882,7 @@ impl Server {
             RbacMode::Enforce => Ok(()),
             RbacMode::LogOnly => authorize(
                 actor,
+                self.role(actor),
                 method,
                 segs,
                 query,
@@ -2823,21 +2880,109 @@ mod role_tests {
     }
 
     #[test]
+    fn configured_identity_roles_take_precedence_over_defaults() {
+        // No map installed: the defaults decide, so `ops` is a plain Agent
+        // and cannot read the audit log (Admin only in the matrix).
+        let server = Server::new(Api::new());
+        let audit = |who: &str| {
+            server
+                .authorize_request(who, &Method::POST, &["v1", "audit"], "", b"{}")
+                .is_ok()
+        };
+        assert!(!audit("ops"));
+        assert!(audit("admin"));
+
+        // A configured identity gets its configured role's access: `ops`
+        // renamed to Admin, and a second agent identity added explicitly.
+        server.set_identity_roles(BTreeMap::from([
+            ("ops".to_string(), Role::Admin),
+            ("agent-b".to_string(), Role::Agent),
+            // Demoting the default admin takes effect too: the configured
+            // entry wins over the built-in default.
+            ("admin".to_string(), Role::Agent),
+            // An empty identity stays fail-closed even when configured.
+            (String::new(), Role::Admin),
+        ]));
+        assert!(audit("ops"), "configured Admin identity must pass");
+        assert!(!audit("admin"), "configured override of admin must deny");
+        assert_eq!(server.role("agent-b"), Some(Role::Agent));
+        assert_eq!(server.role(""), None);
+        assert!(!audit(""));
+
+        // An unconfigured unknown identity keeps today's default (Agent):
+        // denied the Admin-only routes exactly as before, never promoted.
+        assert_eq!(server.role("mallory"), Some(Role::Agent));
+        assert!(!audit("mallory"));
+        // Unconfigured defaults are untouched by the map.
+        assert_eq!(server.role("node-3"), Some(Role::Node));
+
+        // Installing an empty map restores the defaults wholesale.
+        server.set_identity_roles(BTreeMap::new());
+        assert!(audit("admin"));
+        assert!(!audit("ops"));
+    }
+
+    #[test]
     fn matrix_spot_checks() {
         let get = &Method::GET;
         let ok = |who: &str, m: &Method, segs: &[&str], q: &str, b: &str| {
-            authorize(who, m, segs, q, b.as_bytes(), None).is_ok()
+            authorize(who, role_of(who), m, segs, q, b.as_bytes(), None).is_ok()
         };
         // An Agent writes Pod status only for Pods bound to its own Node
         // (fleetr-api#100): another Node's, unbound and missing Pods deny.
         let status = &Method::PUT;
         let pod_status = &["v1", "Pod", "p", "status"];
-        assert!(authorize("agent-a", status, pod_status, "", b"", Some("agent-a")).is_ok());
-        assert!(authorize("agent-a", status, pod_status, "", b"", Some("agent-b")).is_err());
-        assert!(authorize("agent-a", status, pod_status, "", b"", None).is_err());
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            status,
+            pod_status,
+            "",
+            b"",
+            Some("agent-a")
+        )
+        .is_ok());
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            status,
+            pod_status,
+            "",
+            b"",
+            Some("agent-b")
+        )
+        .is_err());
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            status,
+            pod_status,
+            "",
+            b"",
+            None
+        )
+        .is_err());
         // Other roles keep their Pod status rights regardless of binding.
-        assert!(authorize("node-1", status, pod_status, "", b"", None).is_ok());
-        assert!(authorize("admin", status, pod_status, "", b"", Some("agent-b")).is_ok());
+        assert!(authorize(
+            "node-1",
+            role_of("node-1"),
+            status,
+            pod_status,
+            "",
+            b"",
+            None
+        )
+        .is_ok());
+        assert!(authorize(
+            "admin",
+            role_of("admin"),
+            status,
+            pod_status,
+            "",
+            b"",
+            Some("agent-b")
+        )
+        .is_ok());
         assert!(ok("agent-a", get, &["v1", "Pod"], "", ""));
         // Agents read Services (proxy/DNS) but never write one; the Node-role
         // controller writes Service status (cluster IP + endpoints).
