@@ -784,11 +784,73 @@ pub struct VolumeSpec {
     pub nodes: Option<Vec<String>>,
 }
 
+/// Sync state of one Volume replica, as the volume controller observes it
+/// (fleetr-api#117). The three states are exactly what fleetr-volume can
+/// report today: a chain replica that is faulted (found diverged from the
+/// chain history, terminal until wiped) is `Diverged`; one still being
+/// verified by its predecessor (`Replica::is_verifying`) is `CatchingUp`;
+/// any other chain member is `InSync`. `CatchingUp` is the default, so a
+/// status entry written before its state was known never claims sync.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaSyncState {
+    #[default]
+    CatchingUp,
+    InSync,
+    Diverged,
+}
+
+/// One replica's entry in [`VolumeStatus`]: the Node holding the replica,
+/// its sync state, the store generation (write sequence number) it had
+/// applied when last observed -- the same generation fleetr-volume's scrub
+/// `ReplicaReport` carries -- and how many of its extents failed CRC
+/// verification in the last scrub. A replica can be `InSync` with corrupt
+/// extents (bit rot after the write landed); the count keeps that visible
+/// instead of folding it into the sync state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumeReplicaStatus {
+    /// The Node holding this replica; matches a `spec.nodes` entry while
+    /// the chain is stable.
+    pub node: String,
+    #[serde(default)]
+    pub state: ReplicaSyncState,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub corrupt_extents: u64,
+}
+
+/// Observed state of a [`Volume`], written by the volume controller through
+/// the status path (see the field-ownership docs in `api`): controller-owned
+/// like a Deployment's status, not server-owned -- no field here is
+/// allocated by the server, so there is nothing for a status write to forge
+/// beyond what the status role itself may claim. Spec-route writes cannot
+/// set it: create resets it and a spec update carries the stored status.
+///
+/// `ready` is the summary consumers gate on, like `NodeStatus::ready`: the
+/// writer sets it only when the chain is complete and every replica is
+/// `InSync` with no corrupt extents. No existing kind carries an
+/// observed-revision field, so none is invented here; `replicas` is the
+/// per-replica detail behind `ready`, empty until the controller first
+/// reports (which is also what objects stored before fleetr-api#117 parse
+/// as). Always serialized (no `skip_serializing_if`) so the generated KCL
+/// schema keeps the field optional (see fleetr-project/fleetr-api#24).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VolumeStatus {
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub replicas: Vec<VolumeReplicaStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Volume {
     pub metadata: ObjectMeta,
     pub spec: VolumeSpec,
+    #[serde(default)]
+    pub status: VolumeStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -885,6 +947,10 @@ pub const MAX_INGRESS_RULES: usize = 64;
 /// Services in one Node activity report: one entry per Service the
 /// agent proxies, so the bound is on cluster Service count.
 pub const MAX_ACTIVITY_SERVICES: usize = 4096;
+/// Replica entries in one Volume status. `spec.replicas` is at most 5, but
+/// a chain replacement may briefly report the old and new members together;
+/// the bound only stops an unbounded status write.
+pub const MAX_VOLUME_STATUS_REPLICAS: usize = 16;
 
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1264,6 +1330,24 @@ impl Volume {
                 if !seen.insert(n) {
                     e.push(format!("spec.nodes[{i}]"), Reason::Duplicate(n.clone()));
                 }
+            }
+        }
+        // The status is validated on its own, not against `spec.nodes`: a
+        // chain change must not fail because the stored status still names
+        // the old members (the controller rewrites it on its next pass).
+        e.cap_len(
+            "status.replicas",
+            self.status.replicas.len(),
+            MAX_VOLUME_STATUS_REPLICAS,
+        );
+        let mut seen = BTreeSet::new();
+        for (i, r) in self.status.replicas.iter().enumerate() {
+            e.name(format!("status.replicas[{i}].node"), &r.node);
+            if !seen.insert(&r.node) {
+                e.push(
+                    format!("status.replicas[{i}].node"),
+                    Reason::Duplicate(r.node.clone()),
+                );
             }
         }
         e.finish()
@@ -1814,6 +1898,7 @@ mod tests {
                 access_mode: AccessMode::ReadWriteOnce,
                 nodes: Some(vec!["n1".into(), "n2".into(), "n3".into()]),
             },
+            status: VolumeStatus::default(),
         }
     }
 
@@ -1908,8 +1993,92 @@ mod tests {
             r#"{"metadata":{"name":"v1"},"spec":{"sizeBytes":10,"accessMode":"Other"}}"#
         )
         .is_err());
-        assert_unknown_fields_rejected(&volume("v1"), &["", "/metadata", "/spec"]);
+        assert_unknown_fields_rejected(&volume("v1"), &["", "/metadata", "/spec", "/status"]);
         assert_unknown_fields_rejected(&claim("c1"), &["", "/metadata", "/spec"]);
+    }
+
+    #[test]
+    fn volume_status_defaults_and_validates() {
+        // A Volume stored before fleetr-api#117 has no `status`: it parses
+        // with the default (not ready, no replica entries), and the status
+        // is always emitted so the KCL schema keeps it omittable.
+        let v: Volume = from_json(
+            r#"{"metadata":{"name":"v1"},"spec":{"sizeBytes":10,"accessMode":"ReadWriteOnce"}}"#,
+        )
+        .unwrap();
+        assert_eq!(v.status, VolumeStatus::default());
+        assert!(!v.status.ready);
+        let json = to_canonical_json(&v);
+        assert!(
+            json.contains(r#""status":{"ready":false,"replicas":[]}"#),
+            "{json}"
+        );
+        assert_eq!(from_json::<Volume>(&json).unwrap(), v);
+
+        // A replica entry without a state never claims sync.
+        let v: Volume = from_json(
+            r#"{"metadata":{"name":"v1"},"spec":{"sizeBytes":10,"accessMode":"ReadWriteOnce"},
+                "status":{"ready":true,"replicas":[{"node":"n1","generation":7}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(v.status.replicas[0].state, ReplicaSyncState::CatchingUp);
+        assert_eq!(v.status.replicas[0].corrupt_extents, 0);
+        assert_eq!(v.validate(), Ok(()));
+
+        // Bad node names and duplicate entries are reported with field
+        // paths, all at once.
+        let mut v = volume("v1");
+        v.status.replicas = vec![
+            VolumeReplicaStatus {
+                node: "Bad_Node".into(),
+                ..Default::default()
+            },
+            VolumeReplicaStatus {
+                node: "n1".into(),
+                state: ReplicaSyncState::InSync,
+                generation: 3,
+                corrupt_extents: 0,
+            },
+            VolumeReplicaStatus {
+                node: "n1".into(),
+                state: ReplicaSyncState::Diverged,
+                generation: 1,
+                corrupt_extents: 2,
+            },
+        ];
+        assert_eq!(
+            reasons(v.validate()),
+            vec![
+                (
+                    "status.replicas[0].node".into(),
+                    Reason::InvalidName("Bad_Node".into())
+                ),
+                (
+                    "status.replicas[2].node".into(),
+                    Reason::Duplicate("n1".into())
+                ),
+            ]
+        );
+
+        // The entry count is capped.
+        let mut v = volume("v1");
+        v.status.replicas = (0..=MAX_VOLUME_STATUS_REPLICAS)
+            .map(|i| VolumeReplicaStatus {
+                node: format!("n{i}"),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            reasons(v.validate()),
+            vec![(
+                "status.replicas".into(),
+                Reason::OutOfRange {
+                    min: 0,
+                    max: MAX_VOLUME_STATUS_REPLICAS as u64,
+                    actual: MAX_VOLUME_STATUS_REPLICAS as u64 + 1,
+                }
+            )]
+        );
     }
 
     #[test]

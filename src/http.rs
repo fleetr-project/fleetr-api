@@ -76,7 +76,7 @@
 //! | `?rev=` / `?time=` reads, watch, audit, plan, metrics | yes | no | no |
 //! | create | all kinds | Pod | its own Node and Lease (name = identity) |
 //! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
-//! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service | Pods bound to its own Node, its own Node |
+//! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service, Volume | Pods bound to its own Node, its own Node |
 //! | delete | all kinds | Pod | no |
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
 //! | `GET /v1/Pod/{name}/logs` | yes | no | no |
@@ -538,7 +538,7 @@ fn authorize(
             let ok = match role {
                 Role::Node => matches!(
                     kind,
-                    Kind::Pod | Kind::Node | Kind::Deployment | Kind::Service
+                    Kind::Pod | Kind::Node | Kind::Deployment | Kind::Service | Kind::Volume
                 ),
                 _ => {
                     (kind == Kind::Pod && pod_node_name == Some(actor))
@@ -2870,6 +2870,22 @@ mod role_tests {
             "node-1",
             &Method::PUT,
             &["v1", "Service", "web", "status"],
+            "",
+            ""
+        ));
+        // Volume status is written by the volume controller in the Node
+        // control loop (fleetr-api#117); agents may not write it.
+        assert!(ok(
+            "node-1",
+            &Method::PUT,
+            &["v1", "Volume", "data", "status"],
+            "",
+            ""
+        ));
+        assert!(!ok(
+            "agent-a",
+            &Method::PUT,
+            &["v1", "Volume", "data", "status"],
             "",
             ""
         ));

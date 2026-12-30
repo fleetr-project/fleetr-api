@@ -31,7 +31,8 @@
 //! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `uid`, `spec.nodeName` (only through [`Api::bind`]) |
 //! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision`, `uid` |
 //! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `uid`, `status.clusterIp` (Admin/Node-role status writes only) |
-//! | Ingress, Lease, Volume, VolumeClaim, Role, Binding | `spec` | none (spec-only) | `resourceVersion`, `createRevision`, `uid` |
+//! | Volume | `spec` | `status.{ready,replicas}` | `resourceVersion`, `createRevision`, `uid` |
+//! | Ingress, Lease, VolumeClaim, Role, Binding | `spec` | none (spec-only) | `resourceVersion`, `createRevision`, `uid` |
 //!
 //! * **Create** discards any submitted `status` (it is reset to its default). It does not
 //!   fail, so a manifest that round-trips a status from `get` still applies.
@@ -178,13 +179,7 @@ resource!(
     |_n, _o| {}
 );
 resource!(Lease, Kind::Lease, false, |_n, _o| Vec::new(), |_n, _o| {});
-resource!(
-    Volume,
-    Kind::Volume,
-    false,
-    |_n, _o| Vec::new(),
-    |_n, _o| {}
-);
+resource!(Volume, Kind::Volume, true, |_n, _o| Vec::new(), |_n, _o| {});
 resource!(
     VolumeClaim,
     Kind::VolumeClaim,

@@ -879,7 +879,7 @@ pub fn seeded_policy() -> Policy {
                     rule(vec![V::Update], vec![K::Pod, K::Node], Scope::All),
                     rule(
                         vec![V::Status],
-                        vec![K::Pod, K::Node, K::Deployment, K::Service],
+                        vec![K::Pod, K::Node, K::Deployment, K::Service, K::Volume],
                         Scope::All,
                     ),
                 ],
@@ -1729,6 +1729,20 @@ mod tests {
         // node-*: reads everything latest, writes Pods, status all (so it
         // may set server-owned fields); no watch/logs/plan/audit/history.
         assert!(ok(get("node-3", PolicyKind::Volume, "v")));
+        // The volume controller runs in the Node control loop, so the node
+        // role may write Volume status (fleetr-api#117); agents may not.
+        assert!(ok(Request::kinded(
+            "node-3",
+            Verb::Status,
+            PolicyKind::Volume,
+            Some("v")
+        )));
+        assert!(!ok(Request::kinded(
+            "agent-a",
+            Verb::Status,
+            PolicyKind::Volume,
+            Some("v")
+        )));
         assert!(ok(Request::kinded(
             "node-3",
             Verb::Bind,

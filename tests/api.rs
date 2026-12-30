@@ -3,8 +3,9 @@
 use fleetr_api::api::{check_audit, validate_update, Api, Audit, Error, EventType, Resource};
 use fleetr_api::types::{
     from_json, to_canonical_json, AccessMode, Container, Endpoint, Kind, Lease, LeaseSpec, Node,
-    ObjectMeta, OwnerRef, Pod, PodSpec, Protocol, Reason, Service, ServicePort, ServiceSpec,
-    Volume, VolumeClaim, VolumeClaimSpec, VolumeSpec,
+    ObjectMeta, OwnerRef, Pod, PodSpec, Protocol, Reason, ReplicaSyncState, Service, ServicePort,
+    ServiceSpec, Volume, VolumeClaim, VolumeClaimSpec, VolumeReplicaStatus, VolumeSpec,
+    VolumeStatus,
 };
 use fleetr_store::{AuditQuery, AuditRecord, AuditSegment, Command, FileAudit, Store};
 use std::collections::BTreeMap;
@@ -881,6 +882,7 @@ fn volume(name: &str) -> Volume {
             access_mode: AccessMode::ReadWriteOnce,
             nodes: Some(vec!["n1".into(), "n2".into(), "n3".into()]),
         },
+        status: VolumeStatus::default(),
     }
 }
 
@@ -1253,6 +1255,44 @@ mod ownership {
             api.create(d, who("mallory")).unwrap().status,
             Default::default()
         );
+    }
+
+    #[test]
+    fn volume_status_is_controller_owned() {
+        // fleetr-api#117: a spec-route write cannot forge Volume status;
+        // only the status path sets it, and a later spec write keeps it.
+        let mut api = Api::new();
+        let synced = VolumeStatus {
+            ready: true,
+            replicas: vec![VolumeReplicaStatus {
+                node: "n1".into(),
+                state: ReplicaSyncState::InSync,
+                generation: 7,
+                corrupt_extents: 0,
+            }],
+        };
+        let mut forged = volume("data");
+        forged.status = synced.clone();
+        let created = api.create(forged, who("mallory")).unwrap();
+        assert_eq!(created.status, VolumeStatus::default());
+
+        let mut spec = created.clone();
+        spec.status = synced.clone();
+        spec.spec.size_bytes = 2 << 30;
+        let after = api.update(spec, who("mallory")).unwrap();
+        assert_eq!(after.status, VolumeStatus::default());
+
+        let mut report = after.clone();
+        report.status = synced.clone();
+        let reported = api.update_status(report, who("ctrl")).unwrap();
+        assert_eq!(reported.status, synced);
+
+        let mut spec = reported.clone();
+        spec.status = VolumeStatus::default();
+        spec.spec.size_bytes = 3 << 30;
+        let after = api.update(spec, who("alice")).unwrap();
+        assert_eq!(after.status, synced, "stored status is carried over");
+        assert_eq!(api.get::<Volume>("data", None).unwrap(), after);
     }
 
     #[test]
