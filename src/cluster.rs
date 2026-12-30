@@ -49,6 +49,17 @@
 //! [`MAX_PENDING_READS`] wait at once, and a late leader answer for an expired read is
 //! ignored. Expiry never yields a revision, so it can never be mistaken for a completed
 //! read; the client simply retries.
+//!
+//! Denial audit. A coalesced denial record is retained by its origin member until the
+//! leader acknowledges it as applied (or a bounded retry budget expires): it is
+//! re-forwarded when the known leader changes and every [`RETRY_TICKS`] ticks otherwise,
+//! so a leader that steps down before proposing it does not lose it. Each record carries
+//! a stable origin id; the leader dedupes on it and acks a duplicate instead of proposing
+//! it again, and before a re-forward the origin checks its own audit log for the record
+//! (an earlier copy may have committed under a previous leader whose ack never arrived),
+//! so a retried record is recorded once. Retention is bounded by
+//! [`DENIAL_CAP_PER_WINDOW`]; overflow and budget expiry are dropped and counted in
+//! [`Member::denial_dropped`].
 
 use crate::api::{
     check_audit, check_write, key, seed_ops, split_key, Audit, Error, Reader as ApiReader, Resource,
@@ -97,6 +108,13 @@ pub const READ_EXPIRY_TICKS: u64 = WRITE_EXPIRY_TICKS;
 /// Most linearizable reads an origin keeps pending; further reads fail at
 /// once with [`Error::Expired`] instead of queueing.
 pub const MAX_PENDING_READS: usize = 1024;
+
+/// Most times an origin forwards one denial-audit record to a leader
+/// before giving up and counting it dropped. Re-forwards happen on a
+/// leader change and every [`RETRY_TICKS`] ticks, so this rides out
+/// sustained leader churn but never retries forever. A record still
+/// waiting for a first known leader consumes no attempts.
+pub const DENIAL_MAX_ATTEMPTS: u32 = 60;
 
 /// Whether RBAC evaluation (docs/rbac.md section 5, landing step 2)
 /// denies or only records would-deny decisions. The default is
@@ -295,10 +313,24 @@ pub enum Body {
         index: Option<Index>,
     },
     /// Denying member -> leader: record this coalesced RBAC denial in audit
-    /// (fleetr#139). A system write, not subject to RBAC; no reply.
+    /// (fleetr#139). A system write, not subject to RBAC. `id` is the
+    /// origin's stable per-record id (its incarnation and a sequence
+    /// number): the leader dedupes on `(origin, id)` and answers with
+    /// [`Body::DenialAck`]. `(0, 0)` is the legacy form from a peer that
+    /// predates the id; it is proposed without dedupe or ack, as before.
     DenialAudit {
+        id: ReqId,
         record: DenialRecord,
         at_ms: u64,
+    },
+    /// Leader -> denying member: the denial record `id` is settled.
+    /// `recorded` is true once the record has applied (committed) at the
+    /// leader, false when the leader refused it for good (malformed, or
+    /// over the per-peer cap; the drop is counted at the leader). Either
+    /// way the origin stops retaining and re-forwarding it.
+    DenialAck {
+        id: ReqId,
+        recorded: bool,
     },
     /// Member -> leader: this member failed to install or apply the
     /// Raft snapshot at `snapshot_index` (fleetr#248), so its snapshot
@@ -352,6 +384,11 @@ const T_FORWARD_VERB: u8 = 5;
 const T_DENIAL_AUDIT: u8 = 6;
 /// A peer-health report (snapshot install failure, fleetr#248).
 const T_PEER_HEALTH: u8 = 7;
+/// A denial audit record carrying its origin id; the older
+/// `T_DENIAL_AUDIT` form (no id) still decodes, with id `(0, 0)`.
+const T_DENIAL_AUDIT_ID: u8 = 8;
+/// The leader's acknowledgement of a denial audit record.
+const T_DENIAL_ACK: u8 = 9;
 
 fn put_u64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_be_bytes());
@@ -523,7 +560,14 @@ impl Envelope {
             Body::Written { .. } => T_WRITTEN,
             Body::ReadIndex { .. } => T_READ_INDEX,
             Body::ReadAt { .. } => T_READ_AT,
-            Body::DenialAudit { .. } => T_DENIAL_AUDIT,
+            Body::DenialAudit { id, .. } => {
+                if *id == (0, 0) {
+                    T_DENIAL_AUDIT
+                } else {
+                    T_DENIAL_AUDIT_ID
+                }
+            }
+            Body::DenialAck { .. } => T_DENIAL_ACK,
             Body::PeerHealth { .. } => T_PEER_HEALTH,
         });
         put_u64(&mut b, self.from);
@@ -559,7 +603,10 @@ impl Envelope {
                     }
                 }
             }
-            Body::DenialAudit { record, at_ms } => {
+            Body::DenialAudit { id, record, at_ms } => {
+                if *id != (0, 0) {
+                    put_req(&mut b, *id);
+                }
                 put_bytes(&mut b, record.identity.as_bytes());
                 b.push(verb_tag(record.verb));
                 b.push(kind_tag(record.kind));
@@ -576,6 +623,10 @@ impl Envelope {
                 put_u64(&mut b, *at_ms);
             }
             Body::PeerHealth { snapshot_index } => put_u64(&mut b, *snapshot_index),
+            Body::DenialAck { id, recorded } => {
+                put_req(&mut b, *id);
+                b.push(u8::from(*recorded));
+            }
         }
         b
     }
@@ -612,7 +663,12 @@ impl Envelope {
                 };
                 Body::ReadAt { req, index }
             }
-            T_DENIAL_AUDIT => Body::DenialAudit {
+            T_DENIAL_AUDIT | T_DENIAL_AUDIT_ID => Body::DenialAudit {
+                id: if tag == T_DENIAL_AUDIT_ID {
+                    r.req()?
+                } else {
+                    (0, 0)
+                },
                 record: DenialRecord {
                     identity: r.string()?,
                     verb: verb_of(r.u8()?)?,
@@ -630,6 +686,14 @@ impl Envelope {
             },
             T_PEER_HEALTH => Body::PeerHealth {
                 snapshot_index: r.u64()?,
+            },
+            T_DENIAL_ACK => Body::DenialAck {
+                id: r.req()?,
+                recorded: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    t => return Err(DecodeError::BadTag(t)),
+                },
             },
             t => return Err(DecodeError::BadTag(t)),
         };
@@ -682,10 +746,62 @@ struct Proposal {
 /// tracking map itself stays bounded however many sender ids arrive.
 const MAX_DENIAL_PEERS: usize = 64;
 
+/// A coalesced denial record this member originated and still retains:
+/// forwarded to the known leader, re-forwarded on a leader change or
+/// after [`RETRY_TICKS`] ticks without an ack, and dropped (counted)
+/// once [`DENIAL_MAX_ATTEMPTS`] forwards go unacknowledged.
+struct PendingDenial {
+    id: ReqId,
+    record: DenialRecord,
+    at_ms: u64,
+    /// Store revision when queued; the audit-log check before a
+    /// re-forward only looks at later revisions.
+    floor: Revision,
+    attempts: u32,
+    /// Leader last forwarded to and the tick of that forward.
+    sent: Option<(NodeId, u64)>,
+}
+
+/// A denial record this member proposed as leader, kept so a duplicate
+/// forward of the same `(origin, id)` is acked instead of proposed
+/// again, and so the ack goes out once the proposal applies.
+struct DenialProposal {
+    origin: NodeId,
+    id: ReqId,
+    record: DenialRecord,
+    at_ms: u64,
+    /// Store revision when first proposed; the audit-log confirmation
+    /// for a stale proposal only looks at later revisions, so an
+    /// identical record from an earlier window cannot ack this one.
+    floor: Revision,
+    index: Index,
+    term: Term,
+    acked: bool,
+}
+
+/// Most denial proposals a leader remembers for dedupe; the oldest
+/// acknowledged entries are evicted first. An origin stops re-forwarding
+/// once acked, so evicting an acked entry cannot double-record unless
+/// its ack was lost and the origin retries after eviction — the
+/// origin's audit-log check before a re-forward covers that.
+const MAX_DENIAL_DEDUPE: usize = 1024;
+
 /// One peer's denial-audit allowance in the current window (fleetr-api#89).
 struct PeerDenialWindow {
     window_start_ms: u64,
     accepted: usize,
+}
+
+/// The store-side audit shape of a coalesced denial record.
+fn denial_audit_of(record: &DenialRecord) -> DenialAudit {
+    DenialAudit {
+        verb: record.verb.as_str().to_string(),
+        kind: record.kind.map(|k| k.as_str().to_string()),
+        name: record.name.clone(),
+        reason: record.reason.clone(),
+        policy_revision: record.policy_revision,
+        count: record.count,
+    }
 }
 
 /// One API member: a store replica plus request routing. See the module docs.
@@ -724,10 +840,12 @@ pub struct Member<W: Wal, A: AuditSegment = MemAudit> {
     /// The coalescer's clock: the newest denied write's stamp, advanced by
     /// the assumed 50 ms tick (see [`WRITE_EXPIRY_TICKS`]).
     denial_now_ms: u64,
-    /// Coalesced denial records waiting for a known leader to forward to.
-    /// Bounded by [`DENIAL_CAP_PER_WINDOW`] on every push path
-    /// (fleetr-api#89); overflow is dropped and counted.
-    pending_denials: Vec<(DenialRecord, u64)>,
+    /// Coalesced denial records originated here and not yet acknowledged
+    /// by a leader. Bounded by [`DENIAL_CAP_PER_WINDOW`] on every push
+    /// path (fleetr-api#89); overflow is dropped and counted.
+    pending_denials: Vec<PendingDenial>,
+    /// Denial records proposed here as leader, for dedupe and ack.
+    denial_proposals: Vec<DenialProposal>,
     /// Denials dropped by the pending-queue bound and by the leader-side
     /// peer cap, on top of the coalescer's own drops.
     denial_overflow_dropped: u64,
@@ -784,6 +902,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             denial_coalescer: DenialCoalescer::new(),
             denial_now_ms: 0,
             pending_denials: Vec::new(),
+            denial_proposals: Vec::new(),
             denial_overflow_dropped: 0,
             peer_denial_windows: BTreeMap::new(),
             peer_denial_now_ms: 0,
@@ -945,11 +1064,14 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
 
     /// Record a coalesced denial decided at this member (a read denial at
     /// the serving member; write denials are recorded by the leader in
-    /// `propose`). Proposes it when leader, forwards it to the known leader
-    /// otherwise, and queues it while no leader is known. Best-effort: a
-    /// forwarded record whose leader stepped down is dropped (the coalescer
-    /// cap already makes denial audit lossy under flood; shortcut: add an
-    /// ack/retry if denial audit must survive leader churn).
+    /// `propose`). The record is retained until a leader acknowledges it
+    /// as applied: proposed here when leader, forwarded to the known
+    /// leader otherwise, queued while no leader is known, and
+    /// re-forwarded on a leader change or after [`RETRY_TICKS`] ticks
+    /// without an ack, up to [`DENIAL_MAX_ATTEMPTS`] forwards. A leader
+    /// that steps down before proposing it therefore does not lose it;
+    /// the stable per-record id plus the audit-log check before a
+    /// re-forward keep a retried record from being recorded twice.
     pub fn submit_denial(&mut self, record: DenialRecord, at_ms: u64) -> io::Result<Out> {
         let mut out = Out::default();
         self.queue_denial(record, at_ms);
@@ -973,17 +1095,27 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         Ok(out)
     }
 
-    /// Queue one coalesced denial record for the leader, bounded: while no
-    /// leader is known the queue holds at most [`DENIAL_CAP_PER_WINDOW`]
-    /// records however many windows flush into it, and overflow is dropped
-    /// and counted in [`Member::denial_dropped`] (fleetr-api#89). Every
-    /// push into `pending_denials` goes through here.
+    /// Queue one coalesced denial record for the leader, bounded: the
+    /// retained set holds at most [`DENIAL_CAP_PER_WINDOW`] records
+    /// however many windows flush into it, and overflow is dropped and
+    /// counted in [`Member::denial_dropped`] (fleetr-api#89). Every push
+    /// into `pending_denials` goes through here, and each record gets its
+    /// stable id here.
     fn queue_denial(&mut self, record: DenialRecord, at_ms: u64) {
         if self.pending_denials.len() >= DENIAL_CAP_PER_WINDOW {
             self.count_denial_drop(&record);
             return;
         }
-        self.pending_denials.push((record, at_ms));
+        let id = self.new_req();
+        let floor = self.store().current_revision();
+        self.pending_denials.push(PendingDenial {
+            id,
+            record,
+            at_ms,
+            floor,
+            attempts: 0,
+            sent: None,
+        });
     }
 
     fn count_denial_drop(&mut self, record: &DenialRecord) {
@@ -1030,21 +1162,79 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         true
     }
 
-    /// Send queued denial records to the leader, or propose them here.
+    /// Forward every retained denial record that is due: never sent,
+    /// sent to a leader that is no longer the known leader, or sent
+    /// [`RETRY_TICKS`] ticks ago without an ack. Before a re-forward,
+    /// drop a record the local audit log already shows (an earlier copy
+    /// committed under a previous leader whose ack never arrived), and
+    /// drop one whose retry budget is spent, counting the drop.
     fn route_denials(&mut self, out: &mut Out) -> io::Result<()> {
         let Some(leader) = self.replica.node().leader() else {
             return Ok(());
         };
-        let pending = std::mem::take(&mut self.pending_denials);
-        for (record, at_ms) in pending {
+        let now = self.tick;
+        // Audit-log check up front, before the mutable borrow below.
+        let recorded: Vec<ReqId> = self
+            .pending_denials
+            .iter()
+            .filter(|p| p.attempts > 0 && self.denial_recorded(&p.record, p.at_ms, p.floor))
+            .map(|p| p.id)
+            .collect();
+        let mut send: Vec<(ReqId, DenialRecord, u64)> = Vec::new();
+        let mut settled: Vec<ReqId> = Vec::new();
+        for pending in &mut self.pending_denials {
+            let due = match pending.sent {
+                None => true,
+                Some((sent_to, at)) => sent_to != leader || now >= at + RETRY_TICKS,
+            };
+            if !due {
+                continue;
+            }
+            if recorded.contains(&pending.id) {
+                settled.push(pending.id);
+                continue;
+            }
+            if pending.attempts >= DENIAL_MAX_ATTEMPTS {
+                settled.push(pending.id);
+                self.denial_overflow_dropped = self
+                    .denial_overflow_dropped
+                    .saturating_add(pending.record.count.max(1));
+                continue;
+            }
+            pending.attempts += 1;
+            pending.sent = Some((leader, now));
+            send.push((pending.id, pending.record.clone(), pending.at_ms));
+        }
+        self.pending_denials.retain(|p| !settled.contains(&p.id));
+        for (id, record, at_ms) in send {
             if leader == self.id() {
-                self.propose_denial(&record, at_ms, out)?;
+                let me = self.id();
+                self.receive_denial(me, id, record, at_ms, out)?;
             } else {
-                let body = Body::DenialAudit { record, at_ms };
+                let body = Body::DenialAudit { id, record, at_ms };
                 out.messages.push(self.envelope(leader, body));
             }
         }
         Ok(())
+    }
+
+    /// Whether the audit log past `floor` already holds this exact
+    /// denial record (same identity, verb, kind, name, reason, policy
+    /// revision, count and stamp). An unreadable audit segment answers
+    /// false: re-forwarding is the safe side, and the leader's dedupe
+    /// still applies.
+    fn denial_recorded(&self, record: &DenialRecord, at_ms: u64, floor: Revision) -> bool {
+        let q = AuditQuery {
+            revisions: floor + 1..=Revision::MAX,
+            ..AuditQuery::default()
+        };
+        let Ok(records) = self.replica.audit(&q) else {
+            return false;
+        };
+        let want = denial_audit_of(record);
+        records.iter().any(|r| {
+            r.actor == record.identity && r.time_ms == at_ms && r.denial.as_ref() == Some(&want)
+        })
     }
 
     /// Whether a denial record would be proposed here at all (leader, a
@@ -1056,35 +1246,164 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             && record.count != 0
     }
 
-    /// Leader side: propose a denial audit record. Never recorded into a
-    /// fresh store (revision 0): seeding depends on never having been
-    /// written, and a startup denial must not block it.
+    /// Leader side: a denial record arrived from `from` (or was
+    /// originated here). Dedupe on `(from, id)`: a duplicate of an
+    /// applied record is acked, not proposed again; a duplicate of one
+    /// still in flight in this term waits for its ack. A fresh record is
+    /// proposed subject to the per-peer cap, and acked once it applies
+    /// (see `absorb`). No ack at all means "not settled": not leader, a
+    /// fresh store, or Raft refused the proposal — the origin retains
+    /// the record and re-forwards it. A refusal ack (`recorded: false`)
+    /// is final and its drop is counted here.
+    fn receive_denial(
+        &mut self,
+        from: NodeId,
+        id: ReqId,
+        record: DenialRecord,
+        at_ms: u64,
+        out: &mut Out,
+    ) -> io::Result<()> {
+        if record.identity.is_empty() || record.count == 0 {
+            self.count_denial_drop(&record);
+            self.ack_denial(from, id, false, out);
+            return Ok(());
+        }
+        if id != (0, 0) {
+            // Confirm against the record as proposed, not as re-sent.
+            let recorded = self
+                .denial_proposals
+                .iter()
+                .find(|p| p.origin == from && p.id == id)
+                .is_some_and(|p| self.denial_recorded(&p.record, p.at_ms, p.floor));
+            if let Some(p) = self
+                .denial_proposals
+                .iter_mut()
+                .find(|p| p.origin == from && p.id == id)
+            {
+                if p.acked {
+                    self.ack_denial(from, id, true, out);
+                    return Ok(());
+                }
+                if p.index <= self.replica.applied()
+                    && (p.term == self.replica.node().term() || recorded)
+                {
+                    // Applied here: in this term the entry at `index` is
+                    // the proposal; from an older term the audit log
+                    // confirms the record itself landed.
+                    p.acked = true;
+                    self.ack_denial(from, id, true, out);
+                    return Ok(());
+                }
+                if p.index > self.replica.applied()
+                    && p.term == self.replica.node().term()
+                    && self.replica.node().role() == Role::Leader
+                {
+                    return Ok(()); // in flight; the ack follows on apply
+                }
+                // A stale proposal from an older term that never applied
+                // here: fall through and propose it again.
+            }
+        }
+        if !self.denial_proposable(&record) {
+            return Ok(());
+        }
+        // The peer channel is authenticated, but the coalescer cap only
+        // binds an honest denying member: bound what one peer can make
+        // this leader propose, counting the drops, so a buggy or hostile
+        // member cannot flood the Raft log with denial records
+        // (fleetr-api#89). Records originated here already passed this
+        // member's own coalescer and retention bound.
+        if from != self.id() && !self.accept_peer_denial(from) {
+            self.count_denial_drop(&record);
+            self.ack_denial(from, id, false, out);
+            return Ok(());
+        }
+        let floor = self.store().current_revision();
+        let Some(index) = self.propose_denial(&record, at_ms, out)? else {
+            return Ok(()); // Raft refused; the origin retries
+        };
+        if id == (0, 0) {
+            return Ok(()); // legacy peer: no dedupe, no ack
+        }
+        let applied = index <= self.replica.applied();
+        let term = self.replica.node().term();
+        match self
+            .denial_proposals
+            .iter_mut()
+            .find(|p| p.origin == from && p.id == id)
+        {
+            Some(p) => {
+                p.index = index;
+                p.term = term;
+                p.acked = applied;
+            }
+            None => {
+                // Bound the dedupe memory: evict the oldest acknowledged
+                // entry first, else the oldest entry.
+                if self.denial_proposals.len() >= MAX_DENIAL_DEDUPE {
+                    let evict = self
+                        .denial_proposals
+                        .iter()
+                        .position(|p| p.acked)
+                        .unwrap_or(0);
+                    self.denial_proposals.remove(evict);
+                }
+                self.denial_proposals.push(DenialProposal {
+                    origin: from,
+                    id,
+                    record,
+                    at_ms,
+                    floor,
+                    index,
+                    term,
+                    acked: applied,
+                });
+            }
+        }
+        if applied {
+            self.ack_denial(from, id, true, out);
+        }
+        Ok(())
+    }
+
+    /// Send a denial ack to its origin, or settle it locally when the
+    /// origin is this member. The legacy id `(0, 0)` is never acked.
+    fn ack_denial(&mut self, origin: NodeId, id: ReqId, recorded: bool, out: &mut Out) {
+        if id == (0, 0) {
+            return;
+        }
+        if origin == self.id() {
+            self.pending_denials.retain(|p| p.id != id);
+            return;
+        }
+        out.messages
+            .push(self.envelope(origin, Body::DenialAck { id, recorded }));
+    }
+
+    /// Leader side: propose a denial audit record, returning its log
+    /// index. Never recorded into a fresh store (revision 0): seeding
+    /// depends on never having been written, and a startup denial must
+    /// not block it.
     fn propose_denial(
         &mut self,
         record: &DenialRecord,
         at_ms: u64,
         out: &mut Out,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Index>> {
         if !self.denial_proposable(record) {
-            return Ok(());
+            return Ok(None);
         }
         let cmd = Command::Stamped {
             at_ms,
             cmd: Box::new(Command::Denial {
                 actor: record.identity.clone(),
-                denial: DenialAudit {
-                    verb: record.verb.as_str().to_string(),
-                    kind: record.kind.map(|k| k.as_str().to_string()),
-                    name: record.name.clone(),
-                    reason: record.reason.clone(),
-                    policy_revision: record.policy_revision,
-                    count: record.count,
-                },
+                denial: denial_audit_of(record),
             }),
         };
         let ready = self.replica.propose(&cmd)?;
+        let proposed = ready.proposed;
         self.absorb(ready, out);
-        Ok(())
+        Ok(proposed)
     }
 
     pub fn tick(&mut self) -> io::Result<Out> {
@@ -1244,21 +1563,14 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             Body::Written { req, result } => self.written(req, result, &mut out),
             Body::ReadIndex { req } => self.read_index(from, req, &mut out)?,
             Body::ReadAt { req, index } => self.read_at(req, index, &mut out),
-            Body::DenialAudit { record, at_ms } => {
-                // The peer channel is authenticated, but the coalescer cap
-                // only binds an honest denying member: bound what one peer
-                // can make this leader propose, counting the drops, so a
-                // buggy or hostile member cannot flood the Raft log with
-                // denial records (fleetr-api#89). A record that would not
-                // be proposed anyway (not leader, fresh store, malformed)
-                // consumes no allowance.
-                if self.denial_proposable(&record) {
-                    if self.accept_peer_denial(from) {
-                        self.propose_denial(&record, at_ms, &mut out)?;
-                    } else {
-                        self.count_denial_drop(&record);
-                    }
-                }
+            Body::DenialAudit { id, record, at_ms } => {
+                self.receive_denial(from, id, record, at_ms, &mut out)?;
+            }
+            Body::DenialAck { id, .. } => {
+                // Settled either way: recorded, or refused with the drop
+                // already counted at the leader. A late ack for a record
+                // no longer retained is ignored.
+                self.pending_denials.retain(|p| p.id != id);
             }
         }
         Ok(out)
@@ -1629,6 +1941,21 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         // by an entry without a command (a leader's no-op or a membership change).
         let applied = self.replica.applied();
         self.proposals.retain(|&i, _| i > applied);
+        // Denial proposals that applied in the term they were proposed
+        // are settled: ack their origins so they stop re-forwarding. A
+        // proposal from an older term is left for the duplicate check in
+        // `receive_denial`, which confirms it against the audit log.
+        let term = self.replica.node().term();
+        let mut acks: Vec<(NodeId, ReqId)> = Vec::new();
+        for p in &mut self.denial_proposals {
+            if !p.acked && p.index <= applied && p.term == term {
+                p.acked = true;
+                acks.push((p.origin, p.id));
+            }
+        }
+        for (origin, id) in acks {
+            self.ack_denial(origin, id, true, out);
+        }
         for rs in ready.reads {
             if let Some((origin, req)) = self.read_ctx.remove(&rs.ctx) {
                 let body = Body::ReadAt {
@@ -2234,6 +2561,7 @@ mod tests {
                 index: None,
             },
             Body::DenialAudit {
+                id: (7, 8),
                 record: DenialRecord {
                     identity: "mallory".into(),
                     verb: Verb::Delete,
@@ -2246,7 +2574,16 @@ mod tests {
                 at_ms: 1_700,
             },
             Body::PeerHealth { snapshot_index: 77 },
+            Body::DenialAck {
+                id: (7, 8),
+                recorded: true,
+            },
+            Body::DenialAck {
+                id: (7, 9),
+                recorded: false,
+            },
             Body::DenialAudit {
+                id: (0, 0),
                 record: DenialRecord {
                     identity: "mallory".into(),
                     verb: Verb::Audit,
@@ -2282,9 +2619,9 @@ mod tests {
     #[test]
     fn envelope_decode_rejects_garbage_without_panicking() {
         assert_eq!(Envelope::decode(&[]), Err(DecodeError::Truncated));
-        let mut b = vec![9u8];
+        let mut b = vec![200u8];
         b.extend_from_slice(&[0; 16]);
-        assert_eq!(Envelope::decode(&b), Err(DecodeError::BadTag(9)));
+        assert_eq!(Envelope::decode(&b), Err(DecodeError::BadTag(200)));
         // A length prefix far beyond the input must not allocate or panic.
         let mut b = vec![T_FORWARD];
         b.extend_from_slice(&[0; 32]);
@@ -2623,6 +2960,7 @@ mod tests {
                 from: 2,
                 to: 1,
                 body: Body::DenialAudit {
+                    id: (1, i as u64 + 1),
                     record: denial_record("mallory"),
                     at_ms: i as u64 * DENIAL_WINDOW_MS,
                 },
@@ -2641,6 +2979,7 @@ mod tests {
             from: 3,
             to: 1,
             body: Body::DenialAudit {
+                id: (2, 1),
                 record: denial_record("alice"),
                 at_ms: 0,
             },
@@ -2660,6 +2999,7 @@ mod tests {
             from: 2,
             to: 1,
             body: Body::DenialAudit {
+                id: (1, 10_000),
                 record: denial_record("mallory"),
                 at_ms: 0,
             },
@@ -2702,5 +3042,188 @@ mod tests {
         }
         assert_eq!(m.pending_denials.len(), DENIAL_CAP_PER_WINDOW);
         assert_eq!(m.denial_dropped(), 3 + flushed as u64);
+    }
+    fn denial_audit_count(m: &Member<MemWal>) -> usize {
+        m.replica()
+            .audit(&AuditQuery::default())
+            .unwrap()
+            .iter()
+            .filter(|r| r.denial.is_some())
+            .count()
+    }
+
+    /// Seed a three-member cluster to revision 1 and return the leader index.
+    fn seeded_three() -> (Vec<Member<MemWal>>, usize) {
+        let mut ms = three();
+        settle(&mut ms, |m| m.replica().node().leader().is_some());
+        let l = leader(&ms);
+        let (_, out) = ms[l].submit(w(0, "x")).unwrap();
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| m.store().current_revision() == 1);
+        let l = leader(&ms);
+        (ms, l)
+    }
+
+    #[test]
+    fn denial_forwarded_to_a_leader_that_steps_down_is_recorded_once_by_the_next() {
+        let (mut ms, old) = seeded_three();
+        let origin = (0..3).find(|&i| i != old).unwrap();
+        // Forward to the old leader, then drop the forward: the leader
+        // steps down (partitioned away below) before proposing it.
+        let out = ms[origin]
+            .submit_denial(denial_record("mallory"), 1_234)
+            .unwrap();
+        assert!(
+            out.messages
+                .iter()
+                .any(|e| matches!(e.body, Body::DenialAudit { .. }) && e.to == ms[old].id()),
+            "forwarded to the known leader first"
+        );
+        assert_eq!(ms[origin].pending_denials.len(), 1, "retained until acked");
+        // Partition the old leader away: tick and deliver only among the
+        // other two until they elect a leader, the origin re-forwards,
+        // and the record lands.
+        for _ in 0..500 {
+            if ms[origin].pending_denials.is_empty()
+                && (0..3)
+                    .filter(|&i| i != old)
+                    .all(|i| ms[i].store().current_revision() == 2)
+            {
+                break;
+            }
+            let outs: Vec<Out> = (0..3)
+                .filter(|&i| i != old)
+                .map(|i| ms[i].tick().unwrap())
+                .collect();
+            let mut queue: Vec<Envelope> = outs.into_iter().flat_map(|o| o.messages).collect();
+            while let Some(env) = queue.pop() {
+                let to = (env.to - 1) as usize;
+                if to == old {
+                    continue; // partitioned: never reaches the old leader
+                }
+                let out = ms[to].receive(env).unwrap();
+                queue.extend(out.messages);
+            }
+        }
+        assert!(
+            ms[origin].pending_denials.is_empty(),
+            "acked by the new leader"
+        );
+        for i in (0..3).filter(|&i| i != old) {
+            assert_eq!(ms[i].store().current_revision(), 2, "member {}", ms[i].id());
+            assert_eq!(denial_audit_count(&ms[i]), 1, "recorded exactly once");
+        }
+        // The old leader rejoins: still exactly one record everywhere.
+        settle(&mut ms, |m| m.store().current_revision() == 2);
+        for _ in 0..30 {
+            let outs: Vec<Out> = ms.iter_mut().map(|m| m.tick().unwrap()).collect();
+            deliver(&mut ms, outs);
+        }
+        for m in &ms {
+            assert_eq!(m.store().current_revision(), 2);
+            assert_eq!(denial_audit_count(m), 1, "no double record after rejoin");
+        }
+    }
+
+    #[test]
+    fn denial_acknowledged_by_the_first_leader_is_not_re_forwarded_or_doubled() {
+        let (mut ms, l) = seeded_three();
+        let origin = (0..3).find(|&i| i != l).unwrap();
+        let out = ms[origin]
+            .submit_denial(denial_record("mallory"), 1_234)
+            .unwrap();
+        let id = out
+            .messages
+            .iter()
+            .find_map(|e| match e.body {
+                Body::DenialAudit { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("forwarded with an id");
+        deliver(&mut ms, vec![out]);
+        for _ in 0..200 {
+            if ms[origin].pending_denials.is_empty()
+                && ms.iter().all(|m| m.store().current_revision() == 2)
+            {
+                break;
+            }
+            let outs: Vec<Out> = ms.iter_mut().map(|m| m.tick().unwrap()).collect();
+            deliver(&mut ms, outs);
+        }
+        assert!(
+            ms[origin].pending_denials.is_empty(),
+            "ack settled the record"
+        );
+        // A duplicate forward of the same id (ack lost on the wire) is
+        // acked again, not proposed again.
+        let dup = Envelope {
+            from: ms[origin].id(),
+            to: ms[l].id(),
+            body: Body::DenialAudit {
+                id,
+                record: denial_record("mallory"),
+                at_ms: 1_234,
+            },
+        };
+        let out = ms[l].receive(dup).unwrap();
+        assert!(
+            out.messages.iter().any(|e| matches!(
+                e.body,
+                Body::DenialAck { id: acked, recorded: true } if acked == id
+            )),
+            "duplicate is acked"
+        );
+        assert_eq!(
+            ms[l].store().current_revision(),
+            2,
+            "duplicate not proposed"
+        );
+        // And the origin never re-forwards it on later ticks.
+        for _ in 0..30 {
+            let outs: Vec<Out> = ms.iter_mut().map(|m| m.tick().unwrap()).collect();
+            assert!(
+                outs.iter()
+                    .flat_map(|o| &o.messages)
+                    .all(|e| !matches!(e.body, Body::DenialAudit { .. })),
+                "acknowledged record re-forwarded"
+            );
+            deliver(&mut ms, outs);
+        }
+        for m in &ms {
+            assert_eq!(denial_audit_count(m), 1);
+        }
+    }
+
+    #[test]
+    fn denial_retry_budget_expires_and_counts_the_drop() {
+        let mut m = isolated();
+        heartbeat(&mut m);
+        let out = m.submit_denial(denial_record("mallory"), 0).unwrap();
+        let mut forwards = out
+            .messages
+            .iter()
+            .filter(|e| matches!(e.body, Body::DenialAudit { .. }))
+            .count();
+        assert_eq!(forwards, 1, "sent at once to the known leader");
+        // The leader never acks (every forward is dropped here): the
+        // origin re-forwards on the retry cadence, then gives up.
+        for _ in 0..10_000 {
+            if m.pending_denials.is_empty() {
+                break;
+            }
+            heartbeat(&mut m);
+            let out = m.tick().unwrap();
+            forwards += out
+                .messages
+                .iter()
+                .filter(|e| matches!(e.body, Body::DenialAudit { .. }))
+                .count();
+        }
+        assert!(
+            m.pending_denials.is_empty(),
+            "budget expiry drops the record"
+        );
+        assert_eq!(forwards, DENIAL_MAX_ATTEMPTS as usize);
+        assert_eq!(m.denial_dropped(), 1, "the expiry drop is counted");
     }
 }
