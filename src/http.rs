@@ -356,6 +356,40 @@ fn accept_backoff(consecutive_errors: u32) -> Duration {
         .min(ACCEPT_BACKOFF_MAX)
 }
 
+/// Attempts a blind (no-precondition) replicated delete makes before surfacing
+/// `Conflict`: each attempt re-reads the stored version and CAS-deletes at it, so a
+/// write landing between the read and the delete only costs one attempt. Bounded so
+/// a hot object cannot spin the delete forever; a delete with an explicit
+/// precondition never retries (its caller asked for exactly that version).
+const BLIND_DELETE_ATTEMPTS: u32 = 3;
+
+/// Run one blind-delete `attempt` (read the current version, CAS-delete at it),
+/// retrying only a `Conflict` against a still-existing object, up to
+/// [`BLIND_DELETE_ATTEMPTS`] attempts in total. A vanished object
+/// (`Conflict { actual: 0 }`) maps to `NotFound` at once, and every other outcome
+/// (success, `NotFound` from the version read, `Forbidden`, `Unavailable`, ...)
+/// returns immediately: retrying those could double-apply or mask a real refusal.
+async fn retry_blind_delete<F, Fut>(mut attempt: F) -> Result<Revision, ClientError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Revision, ClientError>>,
+{
+    let mut attempts_left = BLIND_DELETE_ATTEMPTS;
+    loop {
+        attempts_left -= 1;
+        match attempt().await {
+            Err(ClientError::Api(Error::Conflict { actual: 0 })) => {
+                return Err(ClientError::Api(Error::NotFound));
+            }
+            Err(e @ ClientError::Api(Error::Conflict { .. })) if attempts_left == 0 => {
+                return Err(e);
+            }
+            Err(ClientError::Api(Error::Conflict { .. })) => {}
+            result => return result,
+        }
+    }
+}
+
 /// Accept failures recorded by [`Server::serve_with`] since startup, readable
 /// through [`Server::accept_errors`] while it runs. `count` is monotonic: a
 /// successful accept resets only the consecutive-error backoff, never the
@@ -1782,26 +1816,39 @@ impl Server {
                 })
                 .map_err(ClientError::Api);
         }
-        // shortcut: a delete without a precondition reads the version, then CAS-deletes at
-        // it, so a write landing in between yields Conflict where the single-node Api never
-        // does; revisit if clients need a blind delete (needs a store-level delete).
         let api = ClientError::Api;
-        let expected = match expected {
-            Some(e) if e != 0 => e,
-            // No precondition (or the impossible 0): delete what is stored now, or report it.
-            given => {
-                let actual = self.version_of::<T>(name).await?;
-                if given.is_some() {
-                    return Err(api(Error::Conflict { actual }));
-                }
-                actual
+        match expected {
+            // An explicit precondition deletes exactly that version or conflicts;
+            // it never retries, however the object moved in between.
+            Some(e) if e != 0 => {
+                let write = Write::delete::<T>(name, e, audit, now_ms()).map_err(api)?;
+                self.replicated_write(write).await.map_err(|e| match e {
+                    ClientError::Api(Error::Conflict { actual: 0 }) => api(Error::NotFound),
+                    e => e,
+                })
             }
-        };
-        let write = Write::delete::<T>(name, expected, audit, now_ms()).map_err(api)?;
-        self.replicated_write(write).await.map_err(|e| match e {
-            ClientError::Api(Error::Conflict { actual: 0 }) => ClientError::Api(Error::NotFound),
-            e => e,
-        })
+            // The impossible precondition 0: report what is stored, delete nothing.
+            Some(_) => {
+                let actual = self.version_of::<T>(name).await?;
+                Err(api(Error::Conflict { actual }))
+            }
+            // No precondition: delete what is stored, like the single-node Api. Each
+            // attempt reads the version then CAS-deletes at it; a write landing in
+            // between is retried against the new version (bounded, see
+            // `retry_blind_delete`) instead of surfacing a spurious Conflict.
+            None => {
+                retry_blind_delete(|| {
+                    let audit = audit.clone();
+                    async move {
+                        let expected = self.version_of::<T>(name).await?;
+                        let write =
+                            Write::delete::<T>(name, expected, audit, now_ms()).map_err(api)?;
+                        self.replicated_write(write).await
+                    }
+                })
+                .await
+            }
+        }
     }
 
     /// Accepts mutual-TLS connections on `listener` forever with the default
@@ -3007,6 +3054,92 @@ impl WatchStream {
                 }
                 Err(e) => return Some(Err(transport(e))),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod blind_delete_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn conflict(actual: Revision) -> Result<Revision, ClientError> {
+        Err(ClientError::Api(Error::Conflict { actual }))
+    }
+
+    #[tokio::test]
+    async fn a_write_between_read_and_delete_is_retried_not_a_conflict() {
+        // First attempt loses the CAS to a concurrent write (actual moved to 2);
+        // the retry re-reads and deletes at the new version.
+        let calls = Cell::new(0);
+        let rev = retry_blind_delete(|| {
+            calls.set(calls.get() + 1);
+            let first = calls.get() == 1;
+            async move {
+                if first {
+                    conflict(2)
+                } else {
+                    Ok(3)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(rev, 3);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_the_last_conflict_surfaces() {
+        let calls = Cell::new(0);
+        let err = retry_blind_delete(|| {
+            calls.set(calls.get() + 1);
+            let actual = calls.get() as Revision;
+            async move { conflict(actual) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::Api(Error::Conflict {
+                actual: BLIND_DELETE_ATTEMPTS as Revision
+            })
+        );
+        assert_eq!(calls.get(), BLIND_DELETE_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_vanished_object_is_not_found_without_retrying() {
+        let calls = Cell::new(0);
+        let err = retry_blind_delete(|| {
+            calls.set(calls.get() + 1);
+            async move { conflict(0) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, ClientError::Api(Error::NotFound));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn other_errors_return_immediately() {
+        // NotFound from the version read, Forbidden and Unavailable must not be
+        // retried: only a Conflict against a live object is.
+        for want in [
+            ClientError::Api(Error::NotFound),
+            ClientError::Forbidden("no".into()),
+            ClientError::Unavailable("no leader".into()),
+        ] {
+            let calls = Cell::new(0);
+            let err = retry_blind_delete(|| {
+                calls.set(calls.get() + 1);
+                let want = want.clone();
+                async move { Err(want) }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err, want);
+            assert_eq!(calls.get(), 1);
         }
     }
 }
