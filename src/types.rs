@@ -121,12 +121,70 @@ pub struct Resources {
 }
 
 /// How to check a container's health.
+///
+/// Every variant carries the same optional per-probe timing fields
+/// (`periodMs`, `timeoutMs`, `successThreshold`, `failureThreshold` in
+/// JSON). An absent field (`None`) means the agent's global default
+/// applies; a present field overrides it for this probe only. The
+/// thresholds are counts of *consecutive* successes/failures. What a
+/// threshold crossing means -- readiness gating traffic versus liveness
+/// requesting a restart -- stays the agent's interpretation, based on
+/// which slot (`readiness`/`liveness`) the probe sits in. Absent fields
+/// are omitted when serializing, so manifests and stored objects without
+/// them keep their exact previous JSON form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Probe {
-    Tcp { port: u16 },
-    Http { path: String, port: u16 },
-    Exec { command: Vec<String> },
+    Tcp {
+        port: u16,
+        /// Time between two runs of this probe, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period_ms: Option<u64>,
+        /// A run that has not finished after this many milliseconds fails.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        /// Consecutive successes before the probe counts as succeeding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success_threshold: Option<u32>,
+        /// Consecutive failures before the probe counts as failing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<u32>,
+    },
+    Http {
+        path: String,
+        port: u16,
+        /// Time between two runs of this probe, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period_ms: Option<u64>,
+        /// A run that has not finished after this many milliseconds fails.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        /// Consecutive successes before the probe counts as succeeding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success_threshold: Option<u32>,
+        /// Consecutive failures before the probe counts as failing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<u32>,
+    },
+    Exec {
+        command: Vec<String>,
+        /// Time between two runs of this probe, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        period_ms: Option<u64>,
+        /// A run that has not finished after this many milliseconds fails.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        /// Consecutive successes before the probe counts as succeeding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success_threshold: Option<u32>,
+        /// Consecutive failures before the probe counts as failing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -951,6 +1009,18 @@ pub const MAX_ACTIVITY_SERVICES: usize = 4096;
 /// a chain replacement may briefly report the old and new members together;
 /// the bound only stops an unbounded status write.
 pub const MAX_VOLUME_STATUS_REPLICAS: usize = 16;
+/// Per-probe period and timeout in milliseconds: at most one day, the same
+/// horizon as [`MAX_IDLE_AFTER_SECONDS`]. A probe checked less often than
+/// daily is not a health check, and the bound keeps agent scheduling
+/// arithmetic far from overflow. Both must also be non-zero when present.
+pub const MAX_PROBE_PERIOD_MS: u64 = 86_400_000;
+/// See [`MAX_PROBE_PERIOD_MS`].
+pub const MAX_PROBE_TIMEOUT_MS: u64 = 86_400_000;
+/// Per-probe success/failure threshold (consecutive results): far above
+/// any sane hysteresis (agent defaults are 1 and 3), small enough that a
+/// threshold can always be reached within a bounded number of periods.
+/// Must also be at least 1 when present.
+pub const MAX_PROBE_THRESHOLD: u64 = 1_000;
 
 /// Why a field is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1157,27 +1227,113 @@ fn validate_args(e: &mut Errors, path: &str, args: &[String]) {
     }
 }
 
+/// A present per-probe timing/threshold field must lie in `1..=max`; the
+/// error path names the field (e.g. `...readiness.periodMs`).
+fn validate_probe_field(e: &mut Errors, path: &str, field: &str, value: Option<u64>, max: u64) {
+    if let Some(actual) = value {
+        if actual == 0 || actual > max {
+            e.push(
+                format!("{path}.{field}"),
+                Reason::OutOfRange {
+                    min: 1,
+                    max,
+                    actual,
+                },
+            );
+        }
+    }
+}
+
+fn validate_probe_timing(
+    e: &mut Errors,
+    path: &str,
+    period_ms: Option<u64>,
+    timeout_ms: Option<u64>,
+    success_threshold: Option<u32>,
+    failure_threshold: Option<u32>,
+) {
+    validate_probe_field(e, path, "periodMs", period_ms, MAX_PROBE_PERIOD_MS);
+    validate_probe_field(e, path, "timeoutMs", timeout_ms, MAX_PROBE_TIMEOUT_MS);
+    validate_probe_field(
+        e,
+        path,
+        "successThreshold",
+        success_threshold.map(u64::from),
+        MAX_PROBE_THRESHOLD,
+    );
+    validate_probe_field(
+        e,
+        path,
+        "failureThreshold",
+        failure_threshold.map(u64::from),
+        MAX_PROBE_THRESHOLD,
+    );
+}
+
 fn validate_probe(e: &mut Errors, path: String, p: &Probe) {
     match p {
-        Probe::Tcp { port } => {
+        Probe::Tcp {
+            port,
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+        } => {
             if *port == 0 {
-                e.push(path, Reason::InvalidPort);
+                e.push(path.clone(), Reason::InvalidPort);
             }
+            validate_probe_timing(
+                e,
+                &path,
+                *period_ms,
+                *timeout_ms,
+                *success_threshold,
+                *failure_threshold,
+            );
         }
-        Probe::Http { port, path: p } => {
+        Probe::Http {
+            port,
+            path: p,
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+        } => {
             if *port == 0 {
                 e.push(path.clone(), Reason::InvalidPort);
             }
             if !p.starts_with('/') {
                 e.push(path.clone(), Reason::InvalidPath(p.clone()));
             }
-            e.cap_str(path, p);
+            e.cap_str(path.clone(), p);
+            validate_probe_timing(
+                e,
+                &path,
+                *period_ms,
+                *timeout_ms,
+                *success_threshold,
+                *failure_threshold,
+            );
         }
-        Probe::Exec { command } => {
+        Probe::Exec {
+            command,
+            period_ms,
+            timeout_ms,
+            success_threshold,
+            failure_threshold,
+        } => {
             if command.is_empty() {
                 e.push(path.clone(), Reason::Empty);
             }
             validate_args(e, &path, command);
+            validate_probe_timing(
+                e,
+                &path,
+                *period_ms,
+                *timeout_ms,
+                *success_threshold,
+                *failure_threshold,
+            );
         }
     }
 }
@@ -1770,7 +1926,17 @@ mod tests {
     #[test]
     fn empty_exec_probe_is_rejected() {
         let mut e = Errors(Vec::new());
-        validate_probe(&mut e, "p".into(), &Probe::Exec { command: vec![] });
+        validate_probe(
+            &mut e,
+            "p".into(),
+            &Probe::Exec {
+                command: vec![],
+                period_ms: None,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None,
+            },
+        );
         assert_eq!(
             e.0,
             vec![ValidationError {
@@ -1789,6 +1955,10 @@ mod tests {
             &Probe::Http {
                 path: "bad".into(),
                 port: 0,
+                period_ms: None,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None,
             },
         );
         assert_eq!(
@@ -1811,6 +1981,10 @@ mod tests {
             &Probe::Http {
                 path: "/healthz".into(),
                 port: 80,
+                period_ms: None,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None,
             },
         );
         validate_probe(
@@ -1818,9 +1992,165 @@ mod tests {
             "p".into(),
             &Probe::Exec {
                 command: vec!["true".into()],
+                period_ms: None,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None,
             },
         );
         assert!(ok.0.is_empty());
+    }
+
+    #[test]
+    fn probe_timing_fields_round_trip_on_every_variant() {
+        // All four fields set: parse, check the values, and re-serialize
+        // byte-identically (camelCase names, no field dropped or renamed).
+        let cases = [
+            (
+                r#"{"tcp":{"port":5432,"periodMs":5000,"timeoutMs":500,"successThreshold":2,"failureThreshold":3}}"#,
+                Probe::Tcp {
+                    port: 5432,
+                    period_ms: Some(5000),
+                    timeout_ms: Some(500),
+                    success_threshold: Some(2),
+                    failure_threshold: Some(3),
+                },
+            ),
+            (
+                r#"{"http":{"path":"/healthz","port":80,"periodMs":5000,"timeoutMs":500,"successThreshold":2,"failureThreshold":3}}"#,
+                Probe::Http {
+                    path: "/healthz".into(),
+                    port: 80,
+                    period_ms: Some(5000),
+                    timeout_ms: Some(500),
+                    success_threshold: Some(2),
+                    failure_threshold: Some(3),
+                },
+            ),
+            (
+                r#"{"exec":{"command":["true"],"periodMs":5000,"timeoutMs":500,"successThreshold":2,"failureThreshold":3}}"#,
+                Probe::Exec {
+                    command: vec!["true".into()],
+                    period_ms: Some(5000),
+                    timeout_ms: Some(500),
+                    success_threshold: Some(2),
+                    failure_threshold: Some(3),
+                },
+            ),
+        ];
+        for (json, want) in cases {
+            let p: Probe = from_json(json).unwrap();
+            assert_eq!(p, want);
+            assert_eq!(to_canonical_json(&p), json);
+            let mut e = Errors(Vec::new());
+            validate_probe(&mut e, "p".into(), &p);
+            assert!(e.0.is_empty(), "{json}: {:?}", e.0);
+        }
+    }
+
+    #[test]
+    fn probe_without_timing_fields_is_byte_identical() {
+        // Manifests/stored objects from before the fields existed: parse
+        // with `None`s and serialize back to the exact same bytes.
+        for json in [
+            r#"{"tcp":{"port":5432}}"#,
+            r#"{"http":{"path":"/healthz","port":80}}"#,
+            r#"{"exec":{"command":["true"]}}"#,
+        ] {
+            let p: Probe = from_json(json).unwrap();
+            assert_eq!(to_canonical_json(&p), json);
+        }
+        // A partial set stays partial: only the set field appears.
+        let p: Probe = from_json(r#"{"tcp":{"port":1,"periodMs":1000}}"#).unwrap();
+        assert_eq!(
+            to_canonical_json(&p),
+            r#"{"tcp":{"port":1,"periodMs":1000}}"#
+        );
+    }
+
+    #[test]
+    fn probe_timing_fields_are_range_checked() {
+        // (field name, cap) for each timing field; zero and cap+1 are
+        // rejected with the field named in the path, on two variants.
+        let fields: [(&str, u64); 4] = [
+            ("periodMs", MAX_PROBE_PERIOD_MS),
+            ("timeoutMs", MAX_PROBE_TIMEOUT_MS),
+            ("successThreshold", MAX_PROBE_THRESHOLD),
+            ("failureThreshold", MAX_PROBE_THRESHOLD),
+        ];
+        let make = |variant: u8, idx: usize, value: u64| {
+            let mut v = [None, None, None, None];
+            v[idx] = Some(value);
+            let (period_ms, timeout_ms) = (v[0], v[1]);
+            let success_threshold = v[2].map(|n| n as u32);
+            let failure_threshold = v[3].map(|n| n as u32);
+            match variant {
+                0 => Probe::Tcp {
+                    port: 80,
+                    period_ms,
+                    timeout_ms,
+                    success_threshold,
+                    failure_threshold,
+                },
+                _ => Probe::Http {
+                    path: "/healthz".into(),
+                    port: 80,
+                    period_ms,
+                    timeout_ms,
+                    success_threshold,
+                    failure_threshold,
+                },
+            }
+        };
+        for variant in [0u8, 1] {
+            for (idx, (field, cap)) in fields.iter().enumerate() {
+                for bad in [0, cap + 1] {
+                    let mut e = Errors(Vec::new());
+                    validate_probe(&mut e, "p".into(), &make(variant, idx, bad));
+                    assert_eq!(
+                        e.0,
+                        vec![ValidationError {
+                            path: format!("p.{field}"),
+                            reason: Reason::OutOfRange {
+                                min: 1,
+                                max: *cap,
+                                actual: bad,
+                            },
+                        }],
+                        "variant {variant} {field}={bad}"
+                    );
+                }
+                // Both ends of the allowed range pass.
+                for good in [1, *cap] {
+                    let mut e = Errors(Vec::new());
+                    validate_probe(&mut e, "p".into(), &make(variant, idx, good));
+                    assert!(e.0.is_empty(), "variant {variant} {field}={good}");
+                }
+            }
+        }
+        // Exec is checked too, and every bad field is reported at once.
+        let mut e = Errors(Vec::new());
+        validate_probe(
+            &mut e,
+            "p".into(),
+            &Probe::Exec {
+                command: vec!["true".into()],
+                period_ms: Some(0),
+                timeout_ms: Some(MAX_PROBE_TIMEOUT_MS + 1),
+                success_threshold: Some(0),
+                failure_threshold: Some((MAX_PROBE_THRESHOLD + 1) as u32),
+            },
+        );
+        let paths: Vec<&str> = e.0.iter().map(|err| err.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "p.periodMs",
+                "p.timeoutMs",
+                "p.successThreshold",
+                "p.failureThreshold"
+            ]
+        );
     }
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1868,8 +2198,18 @@ mod tests {
                             readiness: Some(Probe::Http {
                                 path: "/healthz".into(),
                                 port: 8080,
+                                period_ms: None,
+                                timeout_ms: None,
+                                success_threshold: None,
+                                failure_threshold: None,
                             }),
-                            liveness: Some(Probe::Tcp { port: 8080 }),
+                            liveness: Some(Probe::Tcp {
+                                port: 8080,
+                                period_ms: None,
+                                timeout_ms: None,
+                                success_threshold: None,
+                                failure_threshold: None,
+                            }),
                             env: labels(&[("DB_URL", "tcp://db:5432")]),
                             resources: Resources {
                                 cpu_millis: 250,
@@ -2585,6 +2925,10 @@ mod tests {
                 containers: vec![Container {
                     readiness: Some(Probe::Exec {
                         command: vec!["/check".into()],
+                        period_ms: None,
+                        timeout_ms: None,
+                        success_threshold: None,
+                        failure_threshold: None,
                     }),
                     ..container("c")
                 }],
@@ -2962,7 +3306,16 @@ mod tests {
         .is_err());
         assert!(from_json::<Resources>(r#"{"cpuMillis":-1,"memoryBytes":1}"#).is_err());
         let p: Probe = from_json(r#"{"tcp":{"port":5432}}"#).unwrap();
-        assert_eq!(p, Probe::Tcp { port: 5432 });
+        assert_eq!(
+            p,
+            Probe::Tcp {
+                port: 5432,
+                period_ms: None,
+                timeout_ms: None,
+                success_threshold: None,
+                failure_threshold: None
+            }
+        );
     }
 
     #[test]
@@ -3031,13 +3384,27 @@ mod tests {
                         readiness: Some(Probe::Http {
                             path: "/healthz".into(),
                             port: 80,
+                            period_ms: None,
+                            timeout_ms: None,
+                            success_threshold: None,
+                            failure_threshold: None,
                         }),
-                        liveness: Some(Probe::Tcp { port: 81 }),
+                        liveness: Some(Probe::Tcp {
+                            port: 81,
+                            period_ms: None,
+                            timeout_ms: None,
+                            success_threshold: None,
+                            failure_threshold: None,
+                        }),
                         ..container("a")
                     },
                     Container {
                         liveness: Some(Probe::Exec {
                             command: vec!["true".into()],
+                            period_ms: None,
+                            timeout_ms: None,
+                            success_threshold: None,
+                            failure_threshold: None,
                         }),
                         ..container("b")
                     },
@@ -3182,8 +3549,18 @@ mod tests {
         d.spec.template.spec.containers[0].readiness = Some(Probe::Http {
             path: "healthz".into(),
             port: 80,
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
         });
-        d.spec.template.spec.containers[0].liveness = Some(Probe::Tcp { port: 0 });
+        d.spec.template.spec.containers[0].liveness = Some(Probe::Tcp {
+            port: 0,
+            period_ms: None,
+            timeout_ms: None,
+            success_threshold: None,
+            failure_threshold: None,
+        });
         d.metadata.depends_on = vec![dep(Kind::Deployment, "Bad_Name")];
         let c = "spec.template.spec.containers";
         assert_eq!(
@@ -3957,6 +4334,10 @@ mod tests {
                 |d, n| {
                     d.spec.template.spec.containers[0].readiness = Some(Probe::Exec {
                         command: vec!["a".into(); n],
+                        period_ms: None,
+                        timeout_ms: None,
+                        success_threshold: None,
+                        failure_threshold: None,
                     })
                 },
             ),
@@ -3967,6 +4348,10 @@ mod tests {
                     d.spec.template.spec.containers[0].liveness = Some(Probe::Http {
                         path: format!("/{}", "x".repeat(n - 1)),
                         port: 80,
+                        period_ms: None,
+                        timeout_ms: None,
+                        success_threshold: None,
+                        failure_threshold: None,
                     })
                 },
             ),
