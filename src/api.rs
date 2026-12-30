@@ -496,6 +496,13 @@ impl From<StoreError> for Error {
             StoreError::Compacted { compacted } => Error::TooOld { compacted },
             StoreError::FutureRevision { current } => Error::FutureRevision { current },
             StoreError::CasConflict { actual } => Error::Conflict { actual },
+            // A malformed transaction, not a retryable conflict: the caller
+            // must merge the duplicate ops, so surface it as invalid input
+            // (HTTP 422 via `Error::Invalid`), naming the duplicated key.
+            StoreError::DuplicateKey { key } => Error::Invalid(vec![ValidationError {
+                path: "txn".to_string(),
+                reason: Reason::Duplicate(String::from_utf8_lossy(&key).into_owned()),
+            }]),
         }
     }
 }
@@ -1235,4 +1242,23 @@ pub fn check_audit(a: &Audit) -> Result<(), Error> {
         return Err(Error::MissingActor);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_key_maps_to_invalid_not_conflict() {
+        let e = Error::from(StoreError::DuplicateKey {
+            key: b"Pod/web".to_vec(),
+        });
+        assert_eq!(
+            e,
+            Error::Invalid(vec![ValidationError {
+                path: "txn".to_string(),
+                reason: Reason::Duplicate("Pod/web".to_string()),
+            }])
+        );
+    }
 }
