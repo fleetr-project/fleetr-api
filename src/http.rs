@@ -356,6 +356,48 @@ fn accept_backoff(consecutive_errors: u32) -> Duration {
         .min(ACCEPT_BACKOFF_MAX)
 }
 
+/// Accept failures recorded by [`Server::serve_with`] since startup, readable
+/// through [`Server::accept_errors`] while it runs. `count` is monotonic: a
+/// successful accept resets only the consecutive-error backoff, never the
+/// total or the last error, so an operator polling this can tell that
+/// accepting has been failing (for example EMFILE under fd pressure) even
+/// after it recovers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcceptErrors {
+    /// Total `accept()` errors since startup (saturating at `u64::MAX`).
+    pub count: u64,
+    /// Kind of the most recent accept error, `None` if none has occurred.
+    pub last_kind: Option<std::io::ErrorKind>,
+    /// Message of the most recent accept error, `None` if none has occurred.
+    pub last_message: Option<String>,
+}
+
+/// The shared recording state behind [`AcceptErrors`], plus the
+/// consecutive-error count that drives [`accept_backoff`].
+#[derive(Debug, Default)]
+struct AcceptErrorLog {
+    consecutive: u32,
+    errors: AcceptErrors,
+}
+
+impl AcceptErrorLog {
+    /// Record one accept failure; returns the consecutive-error count for
+    /// the backoff delay.
+    fn record_error(&mut self, e: &std::io::Error) -> u32 {
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.errors.count = self.errors.count.saturating_add(1);
+        self.errors.last_kind = Some(e.kind());
+        self.errors.last_message = Some(e.to_string());
+        self.consecutive
+    }
+
+    /// A successful accept resets the backoff, but not the recorded total
+    /// or last error (see [`AcceptErrors`]).
+    fn record_success(&mut self) {
+        self.consecutive = 0;
+    }
+}
+
 /// Connection-level limits for [`Server::serve_with`].
 ///
 /// There are two separate caps. A connection first counts against the handshake cap
@@ -411,6 +453,9 @@ pub struct Server {
     /// Host-installed identity-to-role overrides (fleetr-api#120); empty
     /// means the built-in [`role_of`] defaults for every identity.
     identity_roles: Mutex<BTreeMap<String, Role>>,
+    /// Accept failures recorded by `serve_with` (fleetr-api#127); shared
+    /// state so [`Server::accept_errors`] can read it while serving.
+    accept_errors: Mutex<AcceptErrorLog>,
 }
 
 struct RbacState {
@@ -900,6 +945,7 @@ impl Server {
             metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
             identity_roles: Mutex::new(BTreeMap::new()),
+            accept_errors: Mutex::new(AcceptErrorLog::default()),
         })
     }
 
@@ -924,6 +970,7 @@ impl Server {
             metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
             identity_roles: Mutex::new(BTreeMap::new()),
+            accept_errors: Mutex::new(AcceptErrorLog::default()),
         })
     }
 
@@ -1147,6 +1194,18 @@ impl Server {
             out.extend(r.host.would_deny());
         }
         out
+    }
+
+    /// Accept failures recorded by [`Server::serve_with`] since startup
+    /// (fleetr-api#127): a monotonic count plus the most recent error's
+    /// kind and message, so a server failing to accept (for example EMFILE
+    /// under fd pressure) is observable instead of silently retried.
+    pub fn accept_errors(&self) -> AcceptErrors {
+        self.accept_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .errors
+            .clone()
     }
 
     /// Denials dropped by this member's coalescer cap since startup
@@ -1763,7 +1822,8 @@ impl Server {
     /// fatal one apart, so the loop sleeps with exponential backoff (see [`accept_backoff`])
     /// and tries again. The `io::Result` return type is kept for callers that `?` it.
     // shortcut: accept errors are retried forever and not logged (this crate has no logging
-    // dependency); revisit with a log line when a logging facade is adopted.
+    // dependency); they are recorded for `Server::accept_errors` instead. Revisit with a
+    // log line when a logging facade is adopted.
     pub async fn serve_with(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1773,16 +1833,22 @@ impl Server {
         let acceptor = TlsAcceptor::from(tls);
         let permits = Arc::new(Semaphore::new(limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(limits.max_handshakes));
-        let mut consecutive_accept_errors = 0u32;
         loop {
             let tcp = match listener.accept().await {
                 Ok((tcp, _)) => {
-                    consecutive_accept_errors = 0;
+                    self.accept_errors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_success();
                     tcp
                 }
-                Err(_) => {
-                    consecutive_accept_errors = consecutive_accept_errors.saturating_add(1);
-                    tokio::time::sleep(accept_backoff(consecutive_accept_errors)).await;
+                Err(e) => {
+                    let consecutive = self
+                        .accept_errors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_error(&e);
+                    tokio::time::sleep(accept_backoff(consecutive)).await;
                     continue;
                 }
             };
@@ -2859,6 +2925,58 @@ mod accept_backoff_tests {
         consecutive = 0; // successful accept
         consecutive = consecutive.saturating_add(1); // next error
         assert_eq!(accept_backoff(consecutive), ACCEPT_BACKOFF);
+    }
+
+    #[test]
+    fn accept_errors_are_recorded_and_survive_a_successful_accept() {
+        let mut log = AcceptErrorLog::default();
+        assert_eq!(log.errors, AcceptErrors::default());
+
+        // Each failure bumps the monotonic total and replaces the last
+        // error; the returned consecutive count drives the backoff.
+        // EMFILE is errno 24 on Linux and macOS; spelled out so the
+        // test needs no libc dependency.
+        let emfile = std::io::Error::from_raw_os_error(24);
+        assert_eq!(log.record_error(&emfile), 1);
+        assert_eq!(log.errors.count, 1);
+        assert_eq!(log.errors.last_kind, Some(emfile.kind()));
+        assert_eq!(log.errors.last_message, Some(emfile.to_string()));
+
+        let aborted = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "peer left");
+        assert_eq!(log.record_error(&aborted), 2);
+        assert_eq!(log.errors.count, 2);
+        assert_eq!(
+            log.errors.last_kind,
+            Some(std::io::ErrorKind::ConnectionAborted)
+        );
+        assert_eq!(log.errors.last_message.as_deref(), Some("peer left"));
+
+        // A successful accept resets only the consecutive count: the total
+        // and last error stay, so the failure remains observable after
+        // recovery, and the next error is again the first for backoff.
+        log.record_success();
+        assert_eq!(log.errors.count, 2);
+        assert_eq!(
+            log.errors.last_kind,
+            Some(std::io::ErrorKind::ConnectionAborted)
+        );
+        assert_eq!(log.record_error(&emfile), 1);
+        assert_eq!(log.errors.count, 3);
+        assert_eq!(log.errors.last_message, Some(emfile.to_string()));
+
+        // The public accessor reads the same shared state `serve_with`
+        // records into, starting empty.
+        let server = Server::new(Api::new());
+        assert_eq!(server.accept_errors(), AcceptErrors::default());
+        server
+            .accept_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_error(&emfile);
+        let recorded = server.accept_errors();
+        assert_eq!(recorded.count, 1);
+        assert_eq!(recorded.last_kind, Some(emfile.kind()));
+        assert_eq!(recorded.last_message, Some(emfile.to_string()));
     }
 }
 
