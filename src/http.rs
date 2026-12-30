@@ -330,8 +330,8 @@ pub const DEFAULT_MAX_HANDSHAKES: usize = 64;
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default time a connection may wait for the next request's headers, which also bounds idle
-/// keep-alive connections. Clients open a connection per request or watch, so 30s idle is
-/// ample. A running watch stream is a response in flight, not a pending request, and is not
+/// keep-alive connections. A client pools one idle connection between requests (and opens
+/// one per watch), so 30s idle is ample. A running watch stream is a response in flight, not a pending request, and is not
 /// affected.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2546,15 +2546,36 @@ pub struct Health {
     pub revision: Revision,
 }
 
+/// One pooled HTTP/1 connection: the sender half of a hyper client connection whose
+/// driving task was spawned when the connection opened.
+type PooledSender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
 /// Mutual-TLS client for a [`Server`].
-// shortcut: one TLS connection per request, upgrade to a pooled connection if request
-// latency matters.
+///
+/// Sequential requests reuse one pooled connection: after a response body is read in
+/// full, its connection returns to the pool and the next request takes it out again,
+/// skipping the TCP+TLS handshake. Concurrent requests do not queue behind the pool:
+/// a request that finds it empty (or finds the pooled connection already closed)
+/// opens a fresh connection, and returns it afterwards only if the pool is still
+/// empty. Clones share the pool (the per-request timeout stays per clone), so a
+/// cloned client reuses the same idle connection. Watch streams never use or return
+/// a pooled connection; each watch opens its own.
+///
+/// A pooled connection the server closed while idle (its keep-alive header timeout)
+/// is detected before anything is written -- the sender reports closed, or waiting
+/// for it to become ready fails -- and the request transparently opens a fresh
+/// connection instead; that retry is safe for every method because no request bytes
+/// were sent. If sending on a pooled connection fails after that point, only a `GET`
+/// is retried once on a fresh connection: a non-`GET` request may already have
+/// reached the server, so its error surfaces rather than risk applying a write
+/// twice. A failure while reading a response body is never retried, for any method.
 #[derive(Clone)]
 pub struct Client {
     addr: SocketAddr,
     server_name: ServerName<'static>,
     tls: TlsConnector,
     timeout: Duration,
+    pool: Arc<Mutex<Option<PooledSender>>>,
 }
 
 fn transport(e: impl std::fmt::Display) -> ClientError {
@@ -2573,6 +2594,23 @@ fn kind_name(k: Kind) -> String {
     format!("{k:?}")
 }
 
+fn build_request(
+    method: Method,
+    path: &str,
+    reason: Option<&str>,
+    body: Vec<u8>,
+) -> Result<Request<Full<Bytes>>, ClientError> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "fleetr");
+    if let Some(r) = reason {
+        req = req.header(REASON_HEADER, r.as_bytes());
+    }
+    req.body(Full::new(Bytes::from(body)))
+        .map_err(|e| bad(e.to_string()))
+}
+
 impl Client {
     /// `server_name` must match the server certificate's identity.
     pub fn new(
@@ -2585,6 +2623,7 @@ impl Client {
             server_name: ServerName::try_from(server_name.to_string()).map_err(transport)?,
             tls: TlsConnector::from(tls),
             timeout: DEFAULT_REQUEST_TIMEOUT,
+            pool: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -2593,7 +2632,8 @@ impl Client {
     /// reported as [`ClientError::Timeout`] carrying this timeout, distinct from
     /// [`ClientError::Transport`]; callers that fail over on `Transport` must also fail over on
     /// `Timeout` to keep that behavior. The request may still have been applied: read before
-    /// retrying a write. For [`Client::watch`] the timeout covers only connection setup and the
+    /// retrying a write. A request that times out discards its connection instead of pooling it.
+    /// For [`Client::watch`] the timeout covers only connection setup and the
     /// response head, never `WatchStream::next`.
     pub fn with_timeout(mut self, timeout: Duration) -> Client {
         self.timeout = timeout;
@@ -2610,7 +2650,9 @@ impl Client {
         }
     }
 
-    /// Sends a request and returns the response head; the body of a success is left unread.
+    /// Sends a request on a fresh connection and returns the response head; the body
+    /// of a success is left unread. Only the watch path uses this: a streaming
+    /// response must neither take nor return a pooled connection.
     async fn send(
         &self,
         method: Method,
@@ -2618,48 +2660,103 @@ impl Client {
         reason: Option<&str>,
         body: Vec<u8>,
     ) -> Result<Response<Incoming>, ClientError> {
-        self.bounded(self.send_unbounded(method, path, reason, body))
-            .await
+        self.bounded(async {
+            let mut sender = self.connect().await?;
+            let req = build_request(method, path, reason, body)?;
+            let resp = sender.send_request(req).await.map_err(transport)?;
+            if resp.status().is_success() {
+                return Ok(resp);
+            }
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(transport)?
+                .to_bytes();
+            Err(serde_json::from_slice(&bytes).map_err(transport)?)
+        })
+        .await
     }
 
-    async fn send_unbounded(
-        &self,
-        method: Method,
-        path: &str,
-        reason: Option<&str>,
-        body: Vec<u8>,
-    ) -> Result<Response<Incoming>, ClientError> {
+    /// Opens a fresh mutual-TLS connection and spawns its driving task.
+    async fn connect(&self) -> Result<PooledSender, ClientError> {
         let tcp = TcpStream::connect(self.addr).await.map_err(transport)?;
         let tls = self
             .tls
             .connect(self.server_name.clone(), tcp)
             .await
             .map_err(transport)?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(transport)?;
         tokio::spawn(conn);
-        let mut req = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "fleetr");
-        if let Some(r) = reason {
-            req = req.header(REASON_HEADER, r.as_bytes());
+        Ok(sender)
+    }
+
+    /// Takes the idle pooled connection out, if one is pooled and still open. A
+    /// pooled connection the server already closed is dropped here, before any
+    /// request bytes could be written to it.
+    fn take_pooled(&self) -> Option<PooledSender> {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        match pool.take() {
+            Some(sender) if !sender.is_closed() => Some(sender),
+            _ => None,
         }
-        let req = req
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|e| bad(e.to_string()))?;
-        let resp = sender.send_request(req).await.map_err(transport)?;
-        if resp.status().is_success() {
-            return Ok(resp);
+    }
+
+    /// Returns a connection whose response body was read in full to the pool, unless
+    /// it is closed or another request already refilled the pool meanwhile.
+    fn return_pooled(&self, sender: PooledSender) {
+        if sender.is_closed() {
+            return;
         }
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(transport)?
-            .to_bytes();
-        Err(serde_json::from_slice(&bytes).map_err(transport)?)
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_none() {
+            *pool = Some(sender);
+        }
+    }
+
+    /// One request/response exchange on `sender`, reading the body in full. Returns
+    /// the outcome, the sender back when the body was fully read (the connection is
+    /// reusable, whatever the status), and whether a fresh-connection retry is safe:
+    /// true only when nothing was written (waiting for readiness failed) or the
+    /// method is `GET` and sending failed before any response arrived.
+    async fn attempt(
+        &self,
+        mut sender: PooledSender,
+        method: &Method,
+        path: &str,
+        reason: Option<&str>,
+        body: &[u8],
+    ) -> (Result<Bytes, ClientError>, Option<PooledSender>, bool) {
+        // `send_request` does not wait for readiness, and a pooled connection the
+        // server closed while idle only reports it here (or via `is_closed`).
+        // Failing here means no request bytes were written.
+        if let Err(e) = sender.ready().await {
+            return (Err(transport(e)), None, true);
+        }
+        let req = match build_request(method.clone(), path, reason, body.to_vec()) {
+            Ok(req) => req,
+            Err(e) => return (Err(e), Some(sender), false),
+        };
+        let resp = match sender.send_request(req).await {
+            Ok(resp) => resp,
+            Err(e) => return (Err(transport(e)), None, *method == Method::GET),
+        };
+        let success = resp.status().is_success();
+        match resp.into_body().collect().await {
+            Ok(collected) => {
+                let bytes = collected.to_bytes();
+                let outcome = if success {
+                    Ok(bytes)
+                } else {
+                    Err(serde_json::from_slice(&bytes).unwrap_or_else(transport))
+                };
+                (outcome, Some(sender), false)
+            }
+            // Response bytes already arrived; never retry, whatever the method.
+            Err(e) => (Err(transport(e)), None, false),
+        }
     }
 
     async fn call<R: DeserializeOwned>(
@@ -2670,14 +2767,27 @@ impl Client {
         body: Vec<u8>,
     ) -> Result<R, ClientError> {
         self.bounded(async {
-            let resp = self.send_unbounded(method, path, reason, body).await?;
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(transport)?
-                .to_bytes();
-            serde_json::from_slice(&bytes).map_err(transport)
+            let (outcome, sender, _retry_fresh) = match self.take_pooled() {
+                Some(pooled) => {
+                    let first = self.attempt(pooled, &method, path, reason, &body).await;
+                    if first.0.is_err() && first.2 {
+                        // The pooled connection was dead: nothing was written, or
+                        // this is a GET. Retry exactly once on a fresh connection.
+                        let fresh = self.connect().await?;
+                        self.attempt(fresh, &method, path, reason, &body).await
+                    } else {
+                        first
+                    }
+                }
+                None => {
+                    let fresh = self.connect().await?;
+                    self.attempt(fresh, &method, path, reason, &body).await
+                }
+            };
+            if let Some(sender) = sender {
+                self.return_pooled(sender);
+            }
+            serde_json::from_slice(&outcome?).map_err(transport)
         })
         .await
     }
