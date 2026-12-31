@@ -80,7 +80,7 @@
 //! | read (get/list, latest) | all kinds | all kinds | Node, Pod, Deployment, Service, Ingress, Lease |
 //! | `?rev=` / `?time=` reads, watch, audit, plan, metrics | yes | no | no |
 //! | create | all kinds | Pod | its own Node and Lease (name = identity) |
-//! | update (spec path) | all kinds | Pod, Node | its own Node (spec unchanged) and Lease |
+//! | update (spec path) | all kinds | Pod, Node | its own Node (capacity only) and Lease |
 //! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service, Volume | Pods bound to its own Node, its own Node |
 //! | delete | all kinds | Pod | no |
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
@@ -97,7 +97,7 @@
 //! The Node row follows what the control loop in `fleetr/src/server.rs` does today (list
 //! Deployments/Pods/Nodes, create/delete Pods, bind via a Pod update or the bind route, mark a Node not ready).
 //! The Agent row follows `fleetr/src/agent.rs`: it reads its Node and lists Pods, registers
-//! its Node (create) and renews its lease by rewriting that Node, and reports Pod status.
+//! its Node (create), updates its capacity through the spec route, and reports Pod status.
 //! It never watches, deletes or time-travels. Authorization is enforced on the HTTP layer
 //! only: the local (non-HTTP) [`Api`] is called by in-process code, which is trusted.
 //!
@@ -105,17 +105,14 @@
 //! mapping is server configuration, see above). Make the matrix configuration when a
 //! deployment needs other verbs per role; full RBAC (bindings as resources, per-object
 //! rules, the policy path below) remains the way to express finer grants.
-//! shortcut: an Agent still rewrites its own Node through the spec route to renew
-//! its lease, but only with the stored spec unchanged (fleetr-api#133); drop the
-//! spec-route rewrite entirely when the agent renews through `PUT .../status` or
-//! a Lease.
 //! An Agent's Pod status write is checked against the stored Pod: it lands only when
 //! `spec.node_name` is exactly the Agent identity, so a missing or unbound Pod is denied
 //! to Agents (fleetr-api#100). Likewise an Agent's spec-route update of its own Node
 //! is checked against the stored Node: registration (`POST`) sets the spec, but an
-//! update (`PUT`) lands only when the submitted spec is identical to the stored spec
-//! (capacity and `unschedulable` included), so a missing Node or a changed spec is
-//! denied to Agents (fleetr-api#133); Admin/Node roles are unaffected. Both checks
+//! update (`PUT`) lands only when the submitted spec differs from the stored spec
+//! at most in `capacity` (fleetr-api#135, so a changed configured capacity lands),
+//! so a missing Node or a changed `unschedulable` is denied to Agents
+//! (fleetr-api#133); Admin/Node roles are unaffected. Both checks
 //! read the local store, which on a replicated server may lag the leader (see
 //! [`Server::read`]), so a just-registered Node or a just-changed spec may briefly
 //! deny a legitimate renewal until the replica catches up; in [`RbacMode::Enforce`]
@@ -612,9 +609,10 @@ fn forbidden<T>(msg: String) -> Result<T, ClientError> {
 /// against the permission matrix of the module docs for one request.
 /// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status write
 /// (`None` when the Pod is missing or unbound); other routes ignore it.
-/// `node_spec_unchanged` says a Node update's submitted spec is identical to
-/// the stored Node's spec (`false` when it differs or the Node is missing);
-/// only an Agent's update of its own Node consults it (fleetr-api#133).
+/// `node_spec_capacity_only` says a Node update's submitted spec differs
+/// from the stored Node's spec at most in `capacity` (`false` when another
+/// field differs or the Node is missing); only an Agent's update of its
+/// own Node consults it (fleetr-api#133, fleetr-api#135).
 /// Unroutable requests pass: the router answers them with a bad request.
 #[allow(clippy::too_many_arguments)]
 fn authorize(
@@ -625,7 +623,7 @@ fn authorize(
     query: &str,
     body: &[u8],
     pod_node_name: Option<&str>,
-    node_spec_unchanged: bool,
+    node_spec_capacity_only: bool,
 ) -> Result<(), ClientError> {
     let Some(role) = role else {
         return forbidden("the client certificate has no identity".into());
@@ -710,10 +708,10 @@ fn authorize(
                 match role {
                     Role::Node => matches!(kind, Kind::Pod | Kind::Node),
                     // An Agent registers its Node by creating it, then may
-                    // only rewrite it with the spec unchanged (the lease
-                    // renewal); changing capacity or `unschedulable` after
-                    // registration is denied (fleetr-api#133).
-                    _ => own(name) && (kind != Kind::Node || node_spec_unchanged),
+                    // only rewrite it with at most `capacity` changed;
+                    // changing `unschedulable` after registration is
+                    // denied (fleetr-api#133, fleetr-api#135).
+                    _ => own(name) && (kind != Kind::Node || node_spec_capacity_only),
                 }
             } else if m == Method::DELETE && name.is_some() {
                 role == Role::Node && kind == Kind::Pod
@@ -734,9 +732,10 @@ fn authorize(
 /// The RBAC question one routable request asks, or `None` for healthz and
 /// unroutable requests (the router answers those). `pod_node_name` reads
 /// the stored Pod for `status`/`logs` self-scope; a missing Pod matches
-/// no self grant. `node_spec_unchanged` compares a Node update's submitted
-/// spec with the stored Node's spec; a missing Node or a changed spec
-/// matches no `self` grant for the update (fleetr-api#133).
+/// no self grant. `node_spec_capacity_only` compares a Node update's submitted
+/// spec with the stored Node's spec; a missing Node or a change beyond
+/// `capacity` matches no `self` grant for the update (fleetr-api#133,
+/// fleetr-api#135).
 fn policy_request(
     actor: &str,
     method: &Method,
@@ -744,7 +743,7 @@ fn policy_request(
     query: &str,
     body: &[u8],
     pod_node_name: impl Fn(&str) -> Option<String>,
-    node_spec_unchanged: impl Fn(&str, &[u8]) -> bool,
+    node_spec_capacity_only: impl Fn(&str, &[u8]) -> bool,
 ) -> Option<PolicyRequest> {
     let kinded = |verb: Verb, kind: Kind, name: Option<&str>| {
         PolicyRequest::kinded(actor, verb, PolicyKind::from(kind), name)
@@ -804,7 +803,7 @@ fn policy_request(
                 (&Method::PUT, Some(name)) => {
                     let mut req = kinded(Verb::Update, kind, Some(name));
                     if kind == Kind::Node {
-                        req = req.with_node_spec_unchanged(node_spec_unchanged(name, body));
+                        req = req.with_node_spec_capacity_only(node_spec_capacity_only(name, body));
                     }
                     Some(req)
                 }
@@ -1993,7 +1992,7 @@ impl Server {
             // The stored Node is read the same way as the stored Pod
             // above: the local store, which may lag the leader on a
             // replicated server (module docs, fleetr-api#133). A missing
-            // Node or an unparseable body is not "unchanged".
+            // Node or an unparseable body is not "capacity only".
             |name, body| {
                 let Some(submitted) = std::str::from_utf8(body)
                     .ok()
@@ -2002,7 +2001,7 @@ impl Server {
                     return false;
                 };
                 self.read(|r| r.get::<Node>(name, None))
-                    .is_ok_and(|stored| stored.spec == submitted.spec)
+                    .is_ok_and(|stored| submitted.spec.differs_at_most_in_capacity(&stored.spec))
             },
         ) else {
             return Ok(());
@@ -2048,7 +2047,7 @@ impl Server {
                 query,
                 body,
                 request.pod_node_name.as_deref(),
-                request.node_spec_unchanged,
+                request.node_spec_capacity_only,
             ),
         }
     }
@@ -3397,10 +3396,13 @@ mod role_tests {
             false
         )
         .is_ok());
-        // An Agent updates its own Node only with the spec unchanged
-        // (fleetr-api#133): registration (create) sets the spec, a changed
-        // or missing stored spec denies the update, another Node denies
-        // either way, and Admin/Node roles may change any Node's spec.
+        // An Agent updates its own Node only within `capacity`
+        // (fleetr-api#133, fleetr-api#135): registration (create) sets
+        // the spec, a change beyond capacity or a missing stored Node
+        // denies the update, another Node denies either way (even for a
+        // capacity-only change), and Admin/Node roles may change any
+        // Node's spec. The capacity-only computation itself is tested
+        // against stored specs in `types` tests.
         let put = &Method::PUT;
         let own_node = &["v1", "Node", "agent-a"];
         let node_body = r#"{"metadata":{"name":"agent-a"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}}}"#;
@@ -3548,6 +3550,41 @@ mod role_tests {
             "",
             r#"{"metadata":{"name":"agent-a"}}"#
         ));
+    }
+
+    #[test]
+    fn agent_may_update_own_node_capacity_only() {
+        // fleetr-api#135, end to end through `authorize_request` against a
+        // stored Node: capacity-only and unchanged updates by the owning
+        // Agent land; capacity+`unschedulable` is denied; another Agent's
+        // capacity-only update is denied. Log-only would-deny must agree:
+        // only the two denied cases record a would-deny line.
+        let mut api = Api::new();
+        let stored: Node = crate::types::from_json(
+            r#"{"metadata":{"name":"agent-a"},"spec":{"capacity":{"cpuMillis":1000,"memoryBytes":1024}}}"#,
+        )
+        .unwrap();
+        api.create(stored, Audit::new("admin", None)).unwrap();
+        let server = Server::new(api);
+        let put = |who: &str, name: &str, body: &str| {
+            server
+                .authorize_request(
+                    who,
+                    &Method::PUT,
+                    &["v1", "Node", name],
+                    "",
+                    body.as_bytes(),
+                )
+                .is_ok()
+        };
+        let capacity_only = r#"{"metadata":{"name":"agent-a"},"spec":{"capacity":{"cpuMillis":2000,"memoryBytes":2048}}}"#;
+        let unchanged = r#"{"metadata":{"name":"agent-a"},"spec":{"capacity":{"cpuMillis":1000,"memoryBytes":1024}}}"#;
+        let capacity_and_unschedulable = r#"{"metadata":{"name":"agent-a"},"spec":{"capacity":{"cpuMillis":2000,"memoryBytes":2048},"unschedulable":true}}"#;
+        assert!(put("agent-a", "agent-a", capacity_only));
+        assert!(put("agent-a", "agent-a", unchanged));
+        assert!(!put("agent-a", "agent-a", capacity_and_unschedulable));
+        assert!(!put("agent-b", "agent-a", capacity_only));
+        assert_eq!(server.rbac_would_deny().len(), 2);
     }
 }
 

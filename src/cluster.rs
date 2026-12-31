@@ -1812,12 +1812,12 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         }
         if kind == Kind::Node && write.verb == Verb::Update {
             // `self` Node update scope follows the stored Node's spec:
-            // the submitted spec must be identical to it, decided here
-            // at the leader against its applied state, so a lagging
-            // origin replica cannot resurrect a changed spec
-            // (fleetr-api#133). A missing Node or unparseable write is
-            // not "unchanged".
-            let unchanged = write
+            // the submitted spec may differ at most in `capacity`,
+            // decided here at the leader against its applied state, so a
+            // lagging origin replica cannot resurrect a changed
+            // `unschedulable` (fleetr-api#133, fleetr-api#135). A missing
+            // Node or unparseable write is not "capacity only".
+            let capacity_only = write
                 .value
                 .as_deref()
                 .and_then(|value| from_json::<Node>(std::str::from_utf8(value).ok()?).ok())
@@ -1827,9 +1827,11 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                         .ok()
                         .flatten()
                         .and_then(|kv| from_json::<Node>(std::str::from_utf8(&kv.value).ok()?).ok())
-                        .is_some_and(|stored| stored.spec == submitted.spec)
+                        .is_some_and(|stored| {
+                            submitted.spec.differs_at_most_in_capacity(&stored.spec)
+                        })
                 });
-            request = request.with_node_spec_unchanged(unchanged);
+            request = request.with_node_spec_capacity_only(capacity_only);
         }
         match evaluate(&self.policy, &request) {
             Decision::Allow => {}

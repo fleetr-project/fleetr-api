@@ -207,11 +207,15 @@ async fn enforce_replaces_matrix_for_seeded_identities() {
     assert!(forbidden(agent.delete::<Pod>("web", None, None).await).contains("delete Pod/web"));
     assert!(agent.list::<Lease>(At::Latest).await.is_ok());
     assert!(forbidden(agent.pod_logs("web").await).contains("logs Pod/web"));
-    // The `self` Node update grant only rewrites the spec unchanged
-    // (fleetr-api#133): the renewal lands, a spec change is denied in
-    // enforce mode too, with the policy denial shape.
+    // The `self` Node update grant changes at most `capacity`
+    // (fleetr-api#133, fleetr-api#135): the renewal and a capacity-only
+    // change land, an `unschedulable` change is denied in enforce mode
+    // too, with the policy denial shape.
     let own = agent.get::<Node>("agent-a", At::Latest).await.unwrap();
     let own = agent.update(&own, Some("lease")).await.unwrap();
+    let mut bigger = own.clone();
+    bigger.spec.capacity.cpu_millis += 1;
+    let own = agent.update(&bigger, Some("capacity")).await.unwrap();
     let mut changed = own.clone();
     changed.spec.unschedulable = true;
     assert_eq!(

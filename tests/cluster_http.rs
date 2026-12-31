@@ -419,7 +419,7 @@ async fn pod_cidr_ownership_scenario(admin: &Client, agent: &Client, controller:
     assert_eq!(v5.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
 
     // A spec update cannot forge it either. The agent may not change its
-    // own Node's spec after registration (fleetr-api#133), so its drain
+    // own Node's `unschedulable` (fleetr-api#133, fleetr-api#135), so its drain
     // attempt is denied; the controller's spec change lands and still
     // cannot forge the slice.
     let mut spec = v5.clone();
