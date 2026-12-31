@@ -2237,6 +2237,10 @@ impl Server {
     /// ECONNABORTED for a peer that left the backlog), and this crate cannot tell the rare
     /// fatal one apart, so the loop sleeps with exponential backoff (see [`accept_backoff`])
     /// and tries again. The `io::Result` return type is kept for callers that `?` it.
+    ///
+    /// Connection tasks are owned by this future (a `JoinSet`), so aborting or
+    /// dropping it closes existing connections instead of leaving them serving
+    /// from a dropped `Server` (fleetr-api#139).
     // shortcut: accept errors are retried forever and not logged (this crate has no logging
     // dependency); they are recorded for `Server::accept_errors` instead. Revisit with a
     // log line when a logging facade is adopted.
@@ -2249,7 +2253,12 @@ impl Server {
         let acceptor = TlsAcceptor::from(tls);
         let permits = Arc::new(Semaphore::new(limits.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(limits.max_handshakes));
+        // Owned by this future: dropping/aborting it aborts every connection
+        // task, closing pooled client connections with it (fleetr-api#139).
+        let mut connections = tokio::task::JoinSet::new();
         loop {
+            // Reap finished connections so the set does not grow without bound.
+            while connections.try_join_next().is_some() {}
             let tcp = match listener.accept().await {
                 Ok((tcp, _)) => {
                     self.accept_errors
@@ -2277,7 +2286,7 @@ impl Server {
             let acceptor = acceptor.clone();
             let server = self.clone();
             let permits = permits.clone();
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 // A failed or stalled handshake (missing or foreign certificate, silent peer)
                 // just drops the connection, releasing the handshake permit.
                 let Ok(Ok(stream)) =
