@@ -291,7 +291,11 @@ fn write(name: &str, expected: Revision, tag: &str) -> Write {
         at_ms: 0,
         floor: 0,
         also: None,
-        verb: fleetr_api::policy::Verb::Update,
+        verb: if expected == 0 {
+            fleetr_api::policy::Verb::Create
+        } else {
+            fleetr_api::policy::Verb::Update
+        },
     }
 }
 
@@ -614,6 +618,7 @@ fn malformed_forwarded_writes_are_rejected_before_proposal() {
     let mut bad_delete = good.clone();
     bad_delete.key = b"nokind".to_vec();
     bad_delete.value = None;
+    bad_delete.verb = fleetr_api::policy::Verb::Delete;
 
     type Check = fn(&Error) -> bool;
     let cases: Vec<(&str, Write, Check)> = vec![
@@ -765,7 +770,11 @@ fn raw_write(key: &str, expected: Revision, value: Vec<u8>) -> Write {
         at_ms: 0,
         floor: 0,
         also: None,
-        verb: fleetr_api::policy::Verb::Update,
+        verb: if expected == 0 {
+            fleetr_api::policy::Verb::Create
+        } else {
+            fleetr_api::policy::Verb::Update
+        },
     }
 }
 
@@ -777,6 +786,7 @@ fn bind_write(pod: &str, pod_rv: Revision, node_rv: Revision) -> Write {
             expected: node_rv,
             value: node_bytes("n1"),
         }),
+        verb: fleetr_api::policy::Verb::Bind,
         ..raw_write(&format!("Pod/{pod}"), pod_rv, pod_bytes(pod, Some("n1")))
     }
 }
