@@ -212,6 +212,20 @@ pub struct NodeSpec {
     pub unschedulable: bool,
 }
 
+impl NodeSpec {
+    /// Whether this submitted spec differs from the `stored` spec at most
+    /// in `capacity` (an identical spec counts). This is the one spec
+    /// change an Agent may make to its own Node through the spec route
+    /// (fleetr-api#135); every other field must match the stored value.
+    /// Normalizing `capacity` and comparing the whole spec keeps any
+    /// future field guarded by default.
+    pub fn differs_at_most_in_capacity(&self, stored: &NodeSpec) -> bool {
+        let mut normalized = self.clone();
+        normalized.capacity = stored.capacity;
+        normalized == *stored
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeStatus {
@@ -1922,6 +1936,29 @@ pub fn validate_dependencies<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_spec_differs_at_most_in_capacity() {
+        let stored = NodeSpec {
+            capacity: Resources {
+                cpu_millis: 1000,
+                memory_bytes: 1024,
+            },
+            unschedulable: false,
+        };
+        // Unchanged and capacity-only differences pass (fleetr-api#135).
+        assert!(stored.differs_at_most_in_capacity(&stored));
+        let mut capacity_only = stored.clone();
+        capacity_only.capacity.cpu_millis = 2000;
+        assert!(capacity_only.differs_at_most_in_capacity(&stored));
+        // Any other field change fails, with or without a capacity change.
+        let mut unschedulable = stored.clone();
+        unschedulable.unschedulable = true;
+        assert!(!unschedulable.differs_at_most_in_capacity(&stored));
+        let mut both = capacity_only;
+        both.unschedulable = true;
+        assert!(!both.differs_at_most_in_capacity(&stored));
+    }
 
     #[test]
     fn empty_exec_probe_is_rejected() {

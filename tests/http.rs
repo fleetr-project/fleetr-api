@@ -764,7 +764,7 @@ async fn pod_cidr_ownership_scenario(admin: &Client, agent: &Client, controller:
     assert_eq!(v5.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
 
     // A spec update cannot forge it either. The agent may not change its
-    // own Node's spec after registration (fleetr-api#133), so its drain
+    // own Node's `unschedulable` (fleetr-api#133, fleetr-api#135), so its drain
     // attempt is denied; the controller's spec change lands and still
     // cannot forge the slice.
     let mut spec = v5.clone();
@@ -959,19 +959,22 @@ async fn agent_pod_status_only_for_pods_bound_to_its_own_node() {
         .unwrap();
 }
 
-/// An Agent registers its own Node but cannot change its spec afterwards
-/// (fleetr-api#133): rewriting it with the identical spec (the lease
-/// renewal) lands, changing capacity or `unschedulable` is Forbidden and
-/// leaves the stored Node unchanged, another Node and a missing own Node
-/// are Forbidden, and Admin/Node roles keep changing Node specs. Fails on
-/// the old matrix, which let an Agent rewrite its Node's spec freely.
+/// An Agent registers its own Node and may then change only its capacity
+/// through the spec route (fleetr-api#133, fleetr-api#135): rewriting it
+/// unchanged or with a new capacity lands, changing `unschedulable` (with
+/// or without a capacity change) is Forbidden and leaves the stored Node
+/// unchanged, another Node and a missing own Node are Forbidden, and
+/// Admin/Node roles keep changing Node specs. Fails if any spec change by
+/// an Agent is allowed, and on the fleetr-api#133 rule that denied the
+/// capacity change.
 #[tokio::test]
-async fn agent_cannot_change_its_own_node_spec_after_registration() {
+async fn agent_can_change_only_its_own_node_capacity_after_registration() {
     let c = start().await;
     let admin = c.client("admin");
     let agent = c.client("agent-a");
 
-    // Registration sets the spec; the identical rewrite renews it.
+    // Registration sets the spec; the identical rewrite renews it, and a
+    // capacity-only change lands (the agent's configured capacity moved).
     let mut registered = node("agent-a");
     registered.spec.capacity = Resources {
         cpu_millis: 2000,
@@ -979,24 +982,30 @@ async fn agent_cannot_change_its_own_node_spec_after_registration() {
     };
     let stored = agent.create(&registered, Some("register")).await.unwrap();
     let stored = agent.update(&stored, Some("lease")).await.unwrap();
-    let audit_before = admin.audit(&AuditFilter::default()).await.unwrap().len();
-
-    // Capacity and unschedulable changes are denied and change nothing.
     let mut bigger = stored.clone();
     bigger.spec.capacity.cpu_millis += 1;
-    forbidden(agent.update(&bigger, None).await);
+    let stored = agent.update(&bigger, Some("capacity")).await.unwrap();
+    let audit_before = admin.audit(&AuditFilter::default()).await.unwrap().len();
+
+    // `unschedulable` changes are denied, alone or with a capacity
+    // change, and change nothing.
     let mut drained = stored.clone();
     drained.spec.unschedulable = true;
     forbidden(agent.update(&drained, None).await);
+    let mut drained_bigger = drained.clone();
+    drained_bigger.spec.capacity.cpu_millis += 1;
+    forbidden(agent.update(&drained_bigger, None).await);
     assert_eq!(
         admin.get::<Node>("agent-a", At::Latest).await.unwrap(),
         stored,
         "denied spec writes must leave the stored Node unchanged"
     );
-    // Another Node is denied even with its spec unchanged, and a missing
-    // own Node cannot be updated into existence with a chosen spec.
+    // Another Node is denied even for a capacity-only change, and a
+    // missing own Node cannot be updated into existence with a chosen spec.
     let other = admin.create(&node("agent-b"), None).await.unwrap();
-    forbidden(agent.update(&other, None).await);
+    let mut other_bigger = other.clone();
+    other_bigger.spec.capacity.cpu_millis += 1;
+    forbidden(agent.update(&other_bigger, None).await);
     forbidden(c.client("agent-c").update(&node("agent-c"), None).await);
     // Denied requests wrote nothing and left no audit entry (the admin's
     // create of agent-b is the only new one).
@@ -1005,12 +1014,11 @@ async fn agent_cannot_change_its_own_node_spec_after_registration() {
         audit_before + 1
     );
 
-    // Admin and Node roles still change the spec; after an admin change
-    // the agent renews against the new stored spec, not the old one.
+    // Admin and Node roles still change the spec; after an admin resize
+    // the agent renews against the new stored spec.
     let mut resized = stored.clone();
     resized.spec.capacity.memory_bytes *= 2;
     let resized = admin.update(&resized, Some("resize")).await.unwrap();
-    forbidden(agent.update(&stored, Some("lease")).await);
     let renewed = agent.update(&resized, Some("lease")).await.unwrap();
     let mut cordoned = renewed.clone();
     cordoned.spec.unschedulable = true;
