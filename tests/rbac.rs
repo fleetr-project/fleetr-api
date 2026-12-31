@@ -207,6 +207,22 @@ async fn enforce_replaces_matrix_for_seeded_identities() {
     assert!(forbidden(agent.delete::<Pod>("web", None, None).await).contains("delete Pod/web"));
     assert!(agent.list::<Lease>(At::Latest).await.is_ok());
     assert!(forbidden(agent.pod_logs("web").await).contains("logs Pod/web"));
+    // The `self` Node update grant only rewrites the spec unchanged
+    // (fleetr-api#133): the renewal lands, a spec change is denied in
+    // enforce mode too, with the policy denial shape.
+    let own = agent.get::<Node>("agent-a", At::Latest).await.unwrap();
+    let own = agent.update(&own, Some("lease")).await.unwrap();
+    let mut changed = own.clone();
+    changed.spec.unschedulable = true;
+    assert_eq!(
+        forbidden(agent.update(&changed, None).await),
+        "forbidden: identity \"agent-a\" may not update Node/agent-a (no matching rule)"
+    );
+    assert_eq!(
+        admin.get::<Node>("agent-a", At::Latest).await.unwrap(),
+        own,
+        "denied spec write must leave the stored Node unchanged"
+    );
 
     // Unbound identity: denied everything except healthz, denied != 404.
     let alice = c.client("alice");

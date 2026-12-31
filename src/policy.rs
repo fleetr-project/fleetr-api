@@ -24,7 +24,12 @@
 //!   scope `all` on every kind.
 //! - Scope is `all`, `names: [..]`, or `self`. `self` is the object whose
 //!   name equals the caller's identity, except `status`/`logs` on `Pod`,
-//!   where it is Pods bound to the identity (`spec.node_name`).
+//!   where it is Pods bound to the identity (`spec.node_name`), and
+//!   `update` on `Node`, where the submitted spec must also be identical
+//!   to the stored spec (fleetr-api#133): a `self` grant registers a Node
+//!   (`create`, any spec) and renews it by rewriting it unchanged, but
+//!   never changes its capacity or `unschedulable` after registration.
+//!   Changing a Node's spec needs scope `all` or `names`.
 //!
 //! Stored JSON shape: verbs are lowercase strings (`"get"`), kinds are the
 //! kind names (`"Pod"`), scope is `"all"`, `"self"`, or
@@ -401,6 +406,12 @@ pub struct Request {
     /// `spec.node_name`. `None` (missing Pod, or not a Pod status/logs
     /// request) matches no `self` grant.
     pub pod_node_name: Option<String>,
+    /// For `update` on a `Node`: the submitted spec is identical to the
+    /// stored Node's spec. `false` (spec differs, Node missing or
+    /// unparseable, or not a Node update) matches no `self` grant for
+    /// that update (fleetr-api#133); `create` is unaffected, so
+    /// registration still sets the initial spec.
+    pub node_spec_unchanged: bool,
 }
 
 impl Request {
@@ -420,6 +431,7 @@ impl Request {
             },
             history: false,
             pod_node_name: None,
+            node_spec_unchanged: false,
         }
     }
 
@@ -431,6 +443,7 @@ impl Request {
             target: RequestTarget::Kindless,
             history: false,
             pod_node_name: None,
+            node_spec_unchanged: false,
         }
     }
 
@@ -442,6 +455,7 @@ impl Request {
             target: RequestTarget::WatchAll,
             history: false,
             pod_node_name: None,
+            node_spec_unchanged: false,
         }
     }
 
@@ -452,6 +466,11 @@ impl Request {
 
     pub fn with_pod_node_name(mut self, node_name: Option<impl Into<String>>) -> Self {
         self.pod_node_name = node_name.map(Into::into);
+        self
+    }
+
+    pub fn with_node_spec_unchanged(mut self, unchanged: bool) -> Self {
+        self.node_spec_unchanged = unchanged;
         self
     }
 }
@@ -786,7 +805,14 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
                     ) {
                         return false;
                     }
-                    if *kind == PolicyKind::Pod && matches!(request.verb, Verb::Status | Verb::Logs)
+                    if *kind == PolicyKind::Node && request.verb == Verb::Update {
+                        // Registration (`create`) sets the spec; a `self`
+                        // update only rewrites it unchanged (the lease
+                        // renewal), never changes it (fleetr-api#133).
+                        name.as_deref() == Some(request.identity.as_str())
+                            && request.node_spec_unchanged
+                    } else if *kind == PolicyKind::Pod
+                        && matches!(request.verb, Verb::Status | Verb::Logs)
                     {
                         request.pod_node_name.as_deref() == Some(request.identity.as_str())
                     } else {
@@ -837,7 +863,8 @@ impl Policy {
 /// The seeded default policy of design doc section 5, as data: subject
 /// pattern `node-*` gets the `node` role (today's Node matrix row) and
 /// `agent-a` gets the `agent` role (today's Agent row, tightened so Pod
-/// status is `self`-scoped). `admin` needs no binding (built-in
+/// status is `self`-scoped and a `self` Node update cannot change the
+/// Node's spec, fleetr-api#133). `admin` needs no binding (built-in
 /// cluster-admin). Enforcement (fleetr-api#79) uses this as the default
 /// snapshot while it is gated log-only, so would-deny comparisons run
 /// against the policy a fresh cluster will seed; storing and seeding
@@ -1460,6 +1487,11 @@ mod tests {
                         if kind == PolicyKind::Pod && matches!(verb, Verb::Status | Verb::Logs) {
                             request = request.with_pod_node_name(Some("alice"));
                         }
+                        if kind == PolicyKind::Node && verb == Verb::Update {
+                            // The matrix cell is the unchanged-spec renewal;
+                            // a changed spec under `self` denies (below).
+                            request = request.with_node_spec_unchanged(true);
+                        }
                         // A kinded rule never grants plan/audit; logs/bind
                         // on a non-Pod kind grant nothing.
                         let expected = if verb.is_kindless()
@@ -1624,10 +1656,18 @@ mod tests {
         assert!(allowed(
             &node,
             &Request::kinded("alice", Verb::Update, PolicyKind::Node, Some("alice"))
+                .with_node_spec_unchanged(true)
+        ));
+        // A changed spec under a `self` grant denies even on the own
+        // Node (fleetr-api#133); registration (`create`) sets the spec.
+        assert!(!allowed(
+            &node,
+            &Request::kinded("alice", Verb::Update, PolicyKind::Node, Some("alice"))
         ));
         assert!(!allowed(
             &node,
             &Request::kinded("alice", Verb::Update, PolicyKind::Node, Some("bob"))
+                .with_node_spec_unchanged(true)
         ));
     }
 
@@ -1787,6 +1827,36 @@ mod tests {
             Verb::Create,
             PolicyKind::Node,
             Some("other")
+        )));
+        // A `self` Node update only rewrites the spec unchanged (lease
+        // renewal); changing capacity/`unschedulable` after registration
+        // is denied (fleetr-api#133), while the node role's scope-`all`
+        // update may change any Node's spec.
+        assert!(ok(Request::kinded(
+            "agent-a",
+            Verb::Update,
+            PolicyKind::Node,
+            Some("agent-a")
+        )
+        .with_node_spec_unchanged(true)));
+        assert!(!ok(Request::kinded(
+            "agent-a",
+            Verb::Update,
+            PolicyKind::Node,
+            Some("agent-a")
+        )));
+        assert!(!ok(Request::kinded(
+            "agent-a",
+            Verb::Update,
+            PolicyKind::Node,
+            Some("other")
+        )
+        .with_node_spec_unchanged(true)));
+        assert!(ok(Request::kinded(
+            "node-3",
+            Verb::Update,
+            PolicyKind::Node,
+            Some("agent-a")
         )));
         let own_pod = Request::kinded("agent-a", Verb::Status, PolicyKind::Pod, Some("web"))
             .with_pod_node_name(Some("agent-a"));
@@ -2181,6 +2251,7 @@ mod tests {
         if rng.below(2) == 0 {
             request.pod_node_name = Some(["alice", "bob"][rng.below(2)].to_string());
         }
+        request.node_spec_unchanged = rng.below(2) == 0;
         request
     }
 
@@ -2267,7 +2338,10 @@ mod tests {
                             ) {
                                 return false;
                             }
-                            if *kind == PolicyKind::Pod
+                            if *kind == PolicyKind::Node && request.verb == Verb::Update {
+                                name.as_deref() == Some(request.identity.as_str())
+                                    && request.node_spec_unchanged
+                            } else if *kind == PolicyKind::Pod
                                 && matches!(request.verb, Verb::Status | Verb::Logs)
                             {
                                 request.pod_node_name.as_deref() == Some(request.identity.as_str())
