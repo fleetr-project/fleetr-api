@@ -7,7 +7,7 @@ use fleetr_api::http::{
 };
 use fleetr_api::types::{
     Container, Deployment, DeploymentSpec, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec,
-    PodTemplate,
+    PodTemplate, Resources,
 };
 use fleetr_pki::{client_config, server_config, Ca, Leaf};
 use std::net::SocketAddr;
@@ -763,11 +763,15 @@ async fn pod_cidr_ownership_scenario(admin: &Client, agent: &Client, controller:
     let v5 = agent.update_status(&clear, Some("ready")).await.unwrap();
     assert_eq!(v5.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
 
-    // A spec update cannot forge it either; the spec change itself lands.
+    // A spec update cannot forge it either. The agent may not change its
+    // own Node's spec after registration (fleetr-api#133), so its drain
+    // attempt is denied; the controller's spec change lands and still
+    // cannot forge the slice.
     let mut spec = v5.clone();
     spec.spec.unschedulable = true;
     spec.status.pod_cidr = Some("10.42.9.0/24".into());
-    let v6 = agent.update(&spec, Some("drain")).await.unwrap();
+    forbidden(agent.update(&spec, Some("drain")).await);
+    let v6 = controller.update(&spec, Some("drain")).await.unwrap();
     assert!(v6.spec.unschedulable);
     assert_eq!(v6.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
 
@@ -951,6 +955,67 @@ async fn agent_pod_status_only_for_pods_bound_to_its_own_node() {
     write.status.ready = true;
     c.client("node-1")
         .update_status(&write, None)
+        .await
+        .unwrap();
+}
+
+/// An Agent registers its own Node but cannot change its spec afterwards
+/// (fleetr-api#133): rewriting it with the identical spec (the lease
+/// renewal) lands, changing capacity or `unschedulable` is Forbidden and
+/// leaves the stored Node unchanged, another Node and a missing own Node
+/// are Forbidden, and Admin/Node roles keep changing Node specs. Fails on
+/// the old matrix, which let an Agent rewrite its Node's spec freely.
+#[tokio::test]
+async fn agent_cannot_change_its_own_node_spec_after_registration() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let agent = c.client("agent-a");
+
+    // Registration sets the spec; the identical rewrite renews it.
+    let mut registered = node("agent-a");
+    registered.spec.capacity = Resources {
+        cpu_millis: 2000,
+        memory_bytes: 1 << 30,
+    };
+    let stored = agent.create(&registered, Some("register")).await.unwrap();
+    let stored = agent.update(&stored, Some("lease")).await.unwrap();
+    let audit_before = admin.audit(&AuditFilter::default()).await.unwrap().len();
+
+    // Capacity and unschedulable changes are denied and change nothing.
+    let mut bigger = stored.clone();
+    bigger.spec.capacity.cpu_millis += 1;
+    forbidden(agent.update(&bigger, None).await);
+    let mut drained = stored.clone();
+    drained.spec.unschedulable = true;
+    forbidden(agent.update(&drained, None).await);
+    assert_eq!(
+        admin.get::<Node>("agent-a", At::Latest).await.unwrap(),
+        stored,
+        "denied spec writes must leave the stored Node unchanged"
+    );
+    // Another Node is denied even with its spec unchanged, and a missing
+    // own Node cannot be updated into existence with a chosen spec.
+    let other = admin.create(&node("agent-b"), None).await.unwrap();
+    forbidden(agent.update(&other, None).await);
+    forbidden(c.client("agent-c").update(&node("agent-c"), None).await);
+    // Denied requests wrote nothing and left no audit entry (the admin's
+    // create of agent-b is the only new one).
+    assert_eq!(
+        admin.audit(&AuditFilter::default()).await.unwrap().len(),
+        audit_before + 1
+    );
+
+    // Admin and Node roles still change the spec; after an admin change
+    // the agent renews against the new stored spec, not the old one.
+    let mut resized = stored.clone();
+    resized.spec.capacity.memory_bytes *= 2;
+    let resized = admin.update(&resized, Some("resize")).await.unwrap();
+    forbidden(agent.update(&stored, Some("lease")).await);
+    let renewed = agent.update(&resized, Some("lease")).await.unwrap();
+    let mut cordoned = renewed.clone();
+    cordoned.spec.unschedulable = true;
+    c.client("node-1")
+        .update(&cordoned, Some("drain"))
         .await
         .unwrap();
 }

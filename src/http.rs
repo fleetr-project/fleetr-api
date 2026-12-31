@@ -80,7 +80,7 @@
 //! | read (get/list, latest) | all kinds | all kinds | Node, Pod, Deployment, Service, Ingress, Lease |
 //! | `?rev=` / `?time=` reads, watch, audit, plan, metrics | yes | no | no |
 //! | create | all kinds | Pod | its own Node and Lease (name = identity) |
-//! | update (spec path) | all kinds | Pod, Node | its own Node and Lease |
+//! | update (spec path) | all kinds | Pod, Node | its own Node (spec unchanged) and Lease |
 //! | `PUT .../status` | all kinds | Pod, Node, Deployment, Service, Volume | Pods bound to its own Node, its own Node |
 //! | delete | all kinds | Pod | no |
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
@@ -105,14 +105,23 @@
 //! mapping is server configuration, see above). Make the matrix configuration when a
 //! deployment needs other verbs per role; full RBAC (bindings as resources, per-object
 //! rules, the policy path below) remains the way to express finer grants.
-//! shortcut: an Agent may still write the spec of its own Node (registration and the lease
-//! renewal rewrite use the spec routes today); drop that when the agent renews through
-//! `PUT .../status` or a Lease.
+//! shortcut: an Agent still rewrites its own Node through the spec route to renew
+//! its lease, but only with the stored spec unchanged (fleetr-api#133); drop the
+//! spec-route rewrite entirely when the agent renews through `PUT .../status` or
+//! a Lease.
 //! An Agent's Pod status write is checked against the stored Pod: it lands only when
 //! `spec.node_name` is exactly the Agent identity, so a missing or unbound Pod is denied
-//! to Agents (fleetr-api#100). The check reads the local store, which on a replicated
-//! server may lag the leader (see [`Server::read`]); in [`RbacMode::Enforce`] the same
-//! self-scope is also a policy rule and the leader re-evaluates forwarded writes.
+//! to Agents (fleetr-api#100). Likewise an Agent's spec-route update of its own Node
+//! is checked against the stored Node: registration (`POST`) sets the spec, but an
+//! update (`PUT`) lands only when the submitted spec is identical to the stored spec
+//! (capacity and `unschedulable` included), so a missing Node or a changed spec is
+//! denied to Agents (fleetr-api#133); Admin/Node roles are unaffected. Both checks
+//! read the local store, which on a replicated server may lag the leader (see
+//! [`Server::read`]), so a just-registered Node or a just-changed spec may briefly
+//! deny a legitimate renewal until the replica catches up; in [`RbacMode::Enforce`]
+//! the same self-scope is also a policy rule and the leader re-evaluates forwarded
+//! writes against its stored object, and in log-only mode the policy evaluation
+//! records the same denial as would-deny.
 //!
 //! RBAC (fleetr-api#79, docs/rbac.md): every routable request is also
 //! evaluated against a policy snapshot ([`crate::policy`]) at this choke
@@ -603,6 +612,9 @@ fn forbidden<T>(msg: String) -> Result<T, ClientError> {
 /// against the permission matrix of the module docs for one request.
 /// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status write
 /// (`None` when the Pod is missing or unbound); other routes ignore it.
+/// `node_spec_unchanged` says a Node update's submitted spec is identical to
+/// the stored Node's spec (`false` when it differs or the Node is missing);
+/// only an Agent's update of its own Node consults it (fleetr-api#133).
 /// Unroutable requests pass: the router answers them with a bad request.
 #[allow(clippy::too_many_arguments)]
 fn authorize(
@@ -613,6 +625,7 @@ fn authorize(
     query: &str,
     body: &[u8],
     pod_node_name: Option<&str>,
+    node_spec_unchanged: bool,
 ) -> Result<(), ClientError> {
     let Some(role) = role else {
         return forbidden("the client certificate has no identity".into());
@@ -696,7 +709,11 @@ fn authorize(
             } else if m == Method::PUT && name.is_some() {
                 match role {
                     Role::Node => matches!(kind, Kind::Pod | Kind::Node),
-                    _ => own(name),
+                    // An Agent registers its Node by creating it, then may
+                    // only rewrite it with the spec unchanged (the lease
+                    // renewal); changing capacity or `unschedulable` after
+                    // registration is denied (fleetr-api#133).
+                    _ => own(name) && (kind != Kind::Node || node_spec_unchanged),
                 }
             } else if m == Method::DELETE && name.is_some() {
                 role == Role::Node && kind == Kind::Pod
@@ -717,7 +734,9 @@ fn authorize(
 /// The RBAC question one routable request asks, or `None` for healthz and
 /// unroutable requests (the router answers those). `pod_node_name` reads
 /// the stored Pod for `status`/`logs` self-scope; a missing Pod matches
-/// no self grant.
+/// no self grant. `node_spec_unchanged` compares a Node update's submitted
+/// spec with the stored Node's spec; a missing Node or a changed spec
+/// matches no `self` grant for the update (fleetr-api#133).
 fn policy_request(
     actor: &str,
     method: &Method,
@@ -725,6 +744,7 @@ fn policy_request(
     query: &str,
     body: &[u8],
     pod_node_name: impl Fn(&str) -> Option<String>,
+    node_spec_unchanged: impl Fn(&str, &[u8]) -> bool,
 ) -> Option<PolicyRequest> {
     let kinded = |verb: Verb, kind: Kind, name: Option<&str>| {
         PolicyRequest::kinded(actor, verb, PolicyKind::from(kind), name)
@@ -781,7 +801,13 @@ fn policy_request(
                         created,
                     ))
                 }
-                (&Method::PUT, Some(name)) => Some(kinded(Verb::Update, kind, Some(name))),
+                (&Method::PUT, Some(name)) => {
+                    let mut req = kinded(Verb::Update, kind, Some(name));
+                    if kind == Kind::Node {
+                        req = req.with_node_spec_unchanged(node_spec_unchanged(name, body));
+                    }
+                    Some(req)
+                }
                 (&Method::DELETE, Some(name)) => Some(kinded(Verb::Delete, kind, Some(name))),
                 _ => None,
             }
@@ -1953,11 +1979,32 @@ impl Server {
         }
         self.flush_denials();
         self.refresh_rbac();
-        let Some(request) = policy_request(actor, method, segs, query, body, |name| {
-            self.read(|r| r.get::<Pod>(name, None))
-                .ok()
-                .and_then(|pod| pod.spec.node_name)
-        }) else {
+        let Some(request) = policy_request(
+            actor,
+            method,
+            segs,
+            query,
+            body,
+            |name| {
+                self.read(|r| r.get::<Pod>(name, None))
+                    .ok()
+                    .and_then(|pod| pod.spec.node_name)
+            },
+            // The stored Node is read the same way as the stored Pod
+            // above: the local store, which may lag the leader on a
+            // replicated server (module docs, fleetr-api#133). A missing
+            // Node or an unparseable body is not "unchanged".
+            |name, body| {
+                let Some(submitted) = std::str::from_utf8(body)
+                    .ok()
+                    .and_then(|text| crate::types::from_json::<Node>(text).ok())
+                else {
+                    return false;
+                };
+                self.read(|r| r.get::<Node>(name, None))
+                    .is_ok_and(|stored| stored.spec == submitted.spec)
+            },
+        ) else {
             return Ok(());
         };
         let (mode, snapshot) = {
@@ -2001,6 +2048,7 @@ impl Server {
                 query,
                 body,
                 request.pod_node_name.as_deref(),
+                request.node_spec_unchanged,
             ),
         }
     }
@@ -3287,7 +3335,7 @@ mod role_tests {
     fn matrix_spot_checks() {
         let get = &Method::GET;
         let ok = |who: &str, m: &Method, segs: &[&str], q: &str, b: &str| {
-            authorize(who, role_of(who), m, segs, q, b.as_bytes(), None).is_ok()
+            authorize(who, role_of(who), m, segs, q, b.as_bytes(), None, false).is_ok()
         };
         // An Agent writes Pod status only for Pods bound to its own Node
         // (fleetr-api#100): another Node's, unbound and missing Pods deny.
@@ -3300,7 +3348,8 @@ mod role_tests {
             pod_status,
             "",
             b"",
-            Some("agent-a")
+            Some("agent-a"),
+            false
         )
         .is_ok());
         assert!(authorize(
@@ -3310,7 +3359,8 @@ mod role_tests {
             pod_status,
             "",
             b"",
-            Some("agent-b")
+            Some("agent-b"),
+            false
         )
         .is_err());
         assert!(authorize(
@@ -3320,7 +3370,8 @@ mod role_tests {
             pod_status,
             "",
             b"",
-            None
+            None,
+            false
         )
         .is_err());
         // Other roles keep their Pod status rights regardless of binding.
@@ -3331,7 +3382,8 @@ mod role_tests {
             pod_status,
             "",
             b"",
-            None
+            None,
+            false
         )
         .is_ok());
         assert!(authorize(
@@ -3341,9 +3393,76 @@ mod role_tests {
             pod_status,
             "",
             b"",
-            Some("agent-b")
+            Some("agent-b"),
+            false
         )
         .is_ok());
+        // An Agent updates its own Node only with the spec unchanged
+        // (fleetr-api#133): registration (create) sets the spec, a changed
+        // or missing stored spec denies the update, another Node denies
+        // either way, and Admin/Node roles may change any Node's spec.
+        let put = &Method::PUT;
+        let own_node = &["v1", "Node", "agent-a"];
+        let node_body = r#"{"metadata":{"name":"agent-a"},"spec":{"capacity":{"cpuMillis":1,"memoryBytes":1}}}"#;
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            &Method::POST,
+            &["v1", "Node"],
+            "",
+            node_body.as_bytes(),
+            None,
+            false
+        )
+        .is_ok());
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            put,
+            own_node,
+            "",
+            node_body.as_bytes(),
+            None,
+            true
+        )
+        .is_ok());
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            put,
+            own_node,
+            "",
+            node_body.as_bytes(),
+            None,
+            false
+        )
+        .is_err());
+        assert!(authorize(
+            "agent-a",
+            role_of("agent-a"),
+            put,
+            &["v1", "Node", "agent-b"],
+            "",
+            node_body.as_bytes(),
+            None,
+            true
+        )
+        .is_err());
+        // The Agent's own Lease update is not spec-guarded.
+        assert!(ok("agent-a", put, &["v1", "Lease", "agent-a"], "", ""));
+        for who in ["admin", "node-1"] {
+            assert!(authorize(
+                who,
+                role_of(who),
+                put,
+                own_node,
+                "",
+                node_body.as_bytes(),
+                None,
+                false
+            )
+            .is_ok());
+        }
         assert!(ok("agent-a", get, &["v1", "Pod"], "", ""));
         // Agents read Services (proxy/DNS) but never write one; the Node-role
         // controller writes Service status (cluster IP + endpoints).

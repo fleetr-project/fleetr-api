@@ -1810,6 +1810,27 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                 .and_then(|pod| pod.spec.node_name);
             request = request.with_pod_node_name(node_name);
         }
+        if kind == Kind::Node && write.verb == Verb::Update {
+            // `self` Node update scope follows the stored Node's spec:
+            // the submitted spec must be identical to it, decided here
+            // at the leader against its applied state, so a lagging
+            // origin replica cannot resurrect a changed spec
+            // (fleetr-api#133). A missing Node or unparseable write is
+            // not "unchanged".
+            let unchanged = write
+                .value
+                .as_deref()
+                .and_then(|value| from_json::<Node>(std::str::from_utf8(value).ok()?).ok())
+                .is_some_and(|submitted| {
+                    self.store()
+                        .get(&write.key, None)
+                        .ok()
+                        .flatten()
+                        .and_then(|kv| from_json::<Node>(std::str::from_utf8(&kv.value).ok()?).ok())
+                        .is_some_and(|stored| stored.spec == submitted.spec)
+                });
+            request = request.with_node_spec_unchanged(unchanged);
+        }
         match evaluate(&self.policy, &request) {
             Decision::Allow => {}
             Decision::Deny(denial) => {
