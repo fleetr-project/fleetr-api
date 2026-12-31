@@ -2072,3 +2072,83 @@ async fn aborting_serve_closes_pooled_connections_and_client_recovers_on_rebind(
     assert_eq!(created.metadata.resource_version, 1);
     serve.abort();
 }
+
+#[tokio::test]
+async fn request_metrics_count_by_template_including_denials_and_unmatched() {
+    // fleetr-api#147: two object names share one route counter, a 403
+    // denial and a 400 bad request land in their routes' error counts,
+    // unmatched paths share the single `unmatched` entry, and the
+    // snapshot is sorted and stable with no traffic.
+    let c = start().await;
+    let admin = c.client("admin");
+    let agent = c.client("agent-a");
+    assert!(c.server.request_metrics().routes.is_empty());
+
+    admin.create(&pod("web", "a"), None).await.unwrap();
+    admin.create(&pod("api", "a"), None).await.unwrap();
+    let _: Pod = admin.get("web", At::Latest).await.unwrap();
+    let _: Pod = admin.get("api", At::Latest).await.unwrap();
+    assert_eq!(
+        admin.get::<Pod>("missing", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    );
+    // Agents may not delete: a denial, counted on the delete route.
+    assert!(matches!(
+        agent.delete::<Pod>("web", None, None).await,
+        Err(ClientError::Forbidden(_))
+    ));
+    // A malformed body: a bad request on the create route.
+    assert!(matches!(
+        admin
+            .raw(hyper::Method::POST, "/v1/Pod", b"not json".to_vec())
+            .await,
+        Err(ClientError::BadRequest(_))
+    ));
+    // Two different unknown paths, one shared bucket.
+    for path in ["/nope/secret-name", "/other/path"] {
+        assert!(matches!(
+            admin.raw(hyper::Method::GET, path, Vec::new()).await,
+            Err(ClientError::BadRequest(_))
+        ));
+    }
+
+    let snap = c.server.request_metrics();
+    assert_eq!(snap.total(), 9);
+    // No concrete name or unknown path leaked into a label.
+    for r in &snap.routes {
+        assert!(
+            !r.route.contains("web") && !r.route.contains("secret"),
+            "{}",
+            r.route
+        );
+        assert_eq!(r.latency_count, r.total, "{}", r.route);
+        assert_eq!(
+            r.latency_buckets.iter().map(|b| b.count).sum::<u64>(),
+            r.total,
+            "{}",
+            r.route
+        );
+    }
+    let names: Vec<&str> = snap.routes.iter().map(|r| r.route.as_str()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "snapshot sorted by route");
+
+    let get = snap.route("GET /v1/{kind}/{name}").unwrap();
+    assert_eq!((get.total, get.status_2xx, get.status_4xx), (3, 2, 1));
+    let create = snap.route("POST /v1/{kind}").unwrap();
+    assert_eq!(
+        (create.total, create.status_2xx, create.status_4xx),
+        (3, 2, 1)
+    );
+    let delete = snap.route("DELETE /v1/{kind}/{name}").unwrap();
+    assert_eq!(
+        (delete.total, delete.status_4xx, delete.errors()),
+        (1, 1, 1)
+    );
+    let unmatched = snap.route("unmatched").unwrap();
+    assert_eq!((unmatched.total, unmatched.status_4xx), (2, 2));
+    assert_eq!(snap.routes.len(), 4, "bounded by templates: {names:?}");
+
+    assert_eq!(snap, c.server.request_metrics(), "stable with no traffic");
+}

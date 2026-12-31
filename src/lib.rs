@@ -4,4 +4,5 @@ pub mod api;
 pub mod cluster;
 pub mod http;
 pub mod policy;
+pub mod request_metrics;
 pub mod types;
