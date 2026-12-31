@@ -49,7 +49,11 @@
 //! server-owned Node field past the single-key checks, and a bind that would create
 //! either key is rejected instead of landing its submitted values. A write whose
 //! expected version no longer matches is left as submitted for the CAS and duplicate
-//! check to resolve.
+//! check to resolve. A write the leader cannot judge yet is deferred instead of
+//! proposed: one naming a version past the leader's applied revision, or any write
+//! before the leader has committed an entry of its own term (its log may hold
+//! unapplied prior-term entries), is dropped without a reply and the origin's retry
+//! re-presents it once the leader has caught up (fleetr-api#143).
 //!
 //! shortcut: only CAS writes are idempotent; a blind write (Put without a precondition)
 //! would need a replicated dedupe table keyed by a client request id in fleetr-store. All
@@ -1735,6 +1739,41 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
         // drops the forward and the origin retries, as before.
         let mut write = write;
         if self.replica.node().role() == Role::Leader {
+            // Defer until the leader's applied state can judge this
+            // write (fleetr-api#143). The checks below read the applied
+            // store, so a write naming a version the leader has not
+            // applied yet (a newly elected leader lagging its log, or a
+            // pipelined write on an uncommitted predecessor) would skip
+            // the re-merge and land as submitted once the log applies
+            // in order and the CAS matches. Likewise, before this
+            // leader has committed an entry of its own term, prior-term
+            // entries in its log are unapplied, so RBAC and stripping
+            // would judge against state that is already superseded in
+            // the log. Drop the forward without a reply, like a
+            // non-leader: the origin retries every RETRY_TICKS, by
+            // which time the no-op (or predecessor) has committed and
+            // applied, and a duplicate copy still resolves against the
+            // store history then.
+            let node = self.replica.node();
+            let committed_term = node
+                .entry(node.commit())
+                .map(|e| e.term)
+                .or_else(|| node.snapshot().map(|s| s.term))
+                .unwrap_or(0);
+            let current = self.store().current_revision();
+            // An expected version past everything the leader's log can
+            // still produce cannot match at apply time (this write
+            // would sit behind those entries), so it is safe to propose
+            // as submitted and let the CAS answer at once, instead of
+            // deferring a version that may never exist.
+            let reachable = current + (node.last_index() - self.replica.applied());
+            let unapplied = |expected: Revision| expected > current && expected <= reachable;
+            if committed_term < node.term()
+                || unapplied(write.expected)
+                || write.also.as_ref().is_some_and(|a| unapplied(a.expected))
+            {
+                return Ok(());
+            }
             // The leader evaluates against policy at its applied revision:
             // refresh the store-backed snapshot first, so an acknowledged
             // grant or revocation is always seen (docs/rbac.md §3).
@@ -3557,5 +3596,147 @@ mod tests {
         );
         assert_eq!(forwards, DENIAL_MAX_ATTEMPTS as usize);
         assert_eq!(m.denial_dropped(), 1, "the expiry drop is counted");
+    }
+
+    fn pod_write(expected: Revision, image: &str, ready: bool) -> Write {
+        let mut pod = Pod::default();
+        pod.metadata.name = "web".into();
+        pod.metadata.resource_version = expected;
+        pod.spec.containers = vec![crate::types::Container {
+            name: "main".into(),
+            image: image.into(),
+            ..Default::default()
+        }];
+        pod.status.ready = ready;
+        Write::put(pod, Audit::new("a", None), 0).unwrap()
+    }
+
+    /// fleetr-api#143: a spec write naming a version the leader has not
+    /// applied yet (here the create is still uncommitted in its log, the
+    /// same shape as a newly elected leader lagging its log) must not be
+    /// proposed unmerged: once the create applies, the CAS would match
+    /// and the forged status would land. The origin's retry lands the
+    /// honest part after the leader catches up, re-merged.
+    #[test]
+    fn write_at_unapplied_expected_version_is_deferred_until_leader_applies_it() {
+        let mut ms = three();
+        settle(&mut ms, |m| m.replica().node().commit() > 0);
+        let l = leader(&ms);
+        // Create Pod/web but do not deliver the replication messages:
+        // the entry is in the leader's log, unapplied (revision still 0).
+        let (_, create_out) = ms[l].submit(pod_write(0, "a", false)).unwrap();
+        assert_eq!(ms[l].store().current_revision(), 0, "create unapplied");
+        let log_len = ms[l].replica().node().log().len();
+        // A forged spec write at the version the create will land at.
+        let (_, forged_out) = ms[l].submit(pod_write(1, "b", true)).unwrap();
+        assert_eq!(
+            ms[l].replica().node().log().len(),
+            log_len,
+            "a write at an unapplied expected version must not be proposed yet"
+        );
+        deliver(&mut ms, vec![create_out, forged_out]);
+        settle(&mut ms, |m| m.store().current_revision() == 2);
+        let kv = ms[l]
+            .store()
+            .get(&key(Kind::Pod, "web"), None)
+            .unwrap()
+            .expect("pod stored");
+        let pod: Pod = from_json(std::str::from_utf8(&kv.value).unwrap()).unwrap();
+        assert_eq!(pod.spec.containers[0].image, "b", "honest part lands");
+        assert!(!pod.status.ready, "forged status must not land unmerged");
+    }
+
+    /// fleetr-api#143, RBAC freshness shape: a newly elected leader that
+    /// has not committed an entry of its own term may hold unapplied
+    /// prior-term entries (a revocation, a status update), so it defers
+    /// every write until its no-op commits; the origin retry then lands.
+    #[test]
+    fn leader_without_committed_current_term_entry_defers_writes() {
+        let mut ms = three();
+        settle(&mut ms, |m| m.replica().node().commit() > 0);
+        let old = leader(&ms);
+        let (_, out) = ms[old].submit(w(0, "x")).unwrap();
+        deliver(&mut ms, vec![out]);
+        settle(&mut ms, |m| m.store().current_revision() == 1);
+
+        // Isolate the old leader; the followers elect a new one. Deliver
+        // only between the followers, so the new leader's no-op cannot
+        // commit (its Append to the old leader is dropped, and no
+        // follower AppendResp is delivered back either: stop as soon as
+        // a follower leads).
+        let followers: Vec<usize> = (0..3).filter(|&i| i != old).collect();
+        let mut new_leader = None;
+        for _ in 0..200 {
+            if let Some(&i) = followers
+                .iter()
+                .find(|&&i| ms[i].replica().node().role() == Role::Leader)
+            {
+                new_leader = Some(i);
+                break;
+            }
+            let outs: Vec<Out> = followers.iter().map(|&i| ms[i].tick().unwrap()).collect();
+            let mut queue: Vec<Envelope> = outs.into_iter().flat_map(|o| o.messages).collect();
+            while let Some(env) = queue.pop() {
+                let to = (env.to - 1) as usize;
+                if to == old {
+                    continue;
+                }
+                // Vote responses elect the candidate; Append responses
+                // would commit its no-op, so hold those back.
+                if matches!(
+                    &env.body,
+                    Body::Raft(m) if matches!(m.body, fleetr_raft::Body::AppendResp { .. })
+                ) {
+                    continue;
+                }
+                let out = ms[to].receive(env).unwrap();
+                queue.extend(out.messages);
+            }
+        }
+        let l = new_leader.expect("followers elect a new leader");
+        let node = ms[l].replica().node();
+        let committed_term = node.entry(node.commit()).map(|e| e.term).unwrap_or(0);
+        assert!(
+            committed_term < node.term(),
+            "test premise: no current-term entry committed yet"
+        );
+        let log_len = node.log().len();
+        let (req, out) = ms[l].submit(w(1, "y")).unwrap();
+        assert!(out.writes.is_empty(), "deferred, not answered");
+        assert_eq!(
+            ms[l].replica().node().log().len(),
+            log_len,
+            "write must not be proposed before the leader catches up"
+        );
+
+        // Rejoin everyone: the no-op commits, the origin retry proposes
+        // the write, and it lands at revision 2.
+        let mut answer = None;
+        for _ in 0..200 {
+            if answer.is_some() {
+                break;
+            }
+            let outs: Vec<Out> = ms.iter_mut().map(|m| m.tick().unwrap()).collect();
+            let mut queue: Vec<Envelope> = Vec::new();
+            for out in outs {
+                for (r, result) in &out.writes {
+                    if *r == req {
+                        answer = Some(result.clone());
+                    }
+                }
+                queue.extend(out.messages);
+            }
+            while let Some(env) = queue.pop() {
+                let to = (env.to - 1) as usize;
+                let out = ms[to].receive(env).unwrap();
+                for (r, result) in &out.writes {
+                    if *r == req {
+                        answer = Some(result.clone());
+                    }
+                }
+                queue.extend(out.messages);
+            }
+        }
+        assert_eq!(answer, Some(Ok(2)), "honest write lands on retry");
     }
 }
