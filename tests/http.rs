@@ -2016,3 +2016,59 @@ async fn write_on_a_pooled_connection_that_dies_mid_request_is_not_retried() {
         other => panic!("unexpected get result: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn aborting_serve_closes_pooled_connections_and_client_recovers_on_rebind() {
+    // Regression test for fleetr-api#139: connection tasks used to be detached
+    // `tokio::spawn`s holding `Arc<Server>`, so aborting the serve task and
+    // dropping the host's `Server` left a pooled client being served by the
+    // dropped server forever, never reaching a restarted server on the same
+    // address.
+    let now = SystemTime::now();
+    let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let leaf = ca.issue("api-1", now, HOUR).unwrap();
+    let tls = Arc::new(server_config(ca.cert(), &leaf).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new(Api::new());
+    let serve = tokio::spawn(server.clone().serve(listener, tls.clone()));
+
+    let cfg = client_config(ca.cert(), &ca.issue("admin", now, HOUR).unwrap()).unwrap();
+    let admin = Client::new(addr, "api-1", Arc::new(cfg)).unwrap();
+    // Pool one connection and leave state only the first server has.
+    admin.create(&pod("web", "img"), None).await.unwrap();
+    assert_eq!(admin.health().await.unwrap().revision, 1);
+
+    // Stop serving the way a host shutdown / in-process crash does, and drop
+    // the host's handle: nothing may keep answering on the pooled connection.
+    serve.abort();
+    let _ = serve.await;
+    drop(server);
+    let err = within(admin.health()).await.unwrap_err();
+    assert!(matches!(err, ClientError::Transport(_)), "{err:?}");
+
+    // Rebind the same address with a fresh, empty server: the same pooled
+    // client must recover on a new connection and see the new server's state,
+    // not the dropped one's.
+    let mut listener = None;
+    for _ in 0..50 {
+        match TcpListener::bind(addr).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    let listener = listener.expect("address never became bindable again");
+    let server = Server::new(Api::new());
+    let serve = tokio::spawn(server.clone().serve(listener, tls));
+    assert_eq!(within(admin.health()).await.unwrap().revision, 0);
+    assert_eq!(
+        admin.get::<Pod>("web", At::Latest).await,
+        Err(ClientError::Api(Error::NotFound))
+    );
+    let created = admin.create(&pod("web", "img"), None).await.unwrap();
+    assert_eq!(created.metadata.resource_version, 1);
+    serve.abort();
+}
