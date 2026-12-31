@@ -3,14 +3,15 @@
 //! re-evaluation is authoritative in both stale directions.
 
 use fleetr_api::api::{Api, Audit, Error};
-use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, Write};
+use fleetr_api::cluster::{Also, Body, Envelope, Member, Out, RbacMode, Write};
 use fleetr_api::http::{At, Client, ClientError, Server};
 use fleetr_api::policy::{
     seeded_policy, Policy, PolicyBinding, PolicyKind, PolicyRole, PolicySnapshot, Rule, Scope,
     Subject, Verb,
 };
 use fleetr_api::types::{
-    Container, Kind, Lease, Node, ObjectMeta, OwnerRef, Pod, PodPhase, PodSpec, Service,
+    to_canonical_json, Container, Kind, Lease, Node, ObjectMeta, OwnerRef, Pod, PodPhase, PodSpec,
+    Service,
 };
 use fleetr_pki::{client_config, server_config, Ca};
 use fleetr_raft::{Config, Role};
@@ -730,6 +731,186 @@ fn leader_remerges_replicated_writes_that_skip_the_origin_merge() {
         landed_rev,
         "duplicate stored a second write"
     );
+}
+
+// The bind path of the same re-merge (fleetr-api#141 review): a crafted
+// two-key write that skips the origin's `bind_ops` cannot forge the Pod's
+// spec/status/owner or the Node's server-owned `status.podCidr`, because
+// the leader rebuilds the bind from the stored objects. An honest bind
+// lands byte-identically, a duplicate copy resolves to the original
+// revision, and binding an already-bound Pod conflicts storing nothing.
+#[test]
+fn leader_rebuilds_forged_bind_from_stored_objects() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let admin = || Audit::new("admin", None);
+    let stored = |net: &Members, key: &[u8]| {
+        let kv = net
+            .members
+            .get(&leader)
+            .unwrap()
+            .store()
+            .get(key, None)
+            .unwrap()
+            .unwrap();
+        (kv.mod_rev, kv.value)
+    };
+    let bind =
+        |pod_name: &str, pod_rev: u64, pod_value: Vec<u8>, node_rev: u64, node_value: Vec<u8>| {
+            Write {
+                key: format!("Pod/{pod_name}").into_bytes(),
+                expected: pod_rev,
+                value: Some(pod_value),
+                audit: admin(),
+                at_ms: 0,
+                floor: 0,
+                also: Some(Also {
+                    key: b"Node/agent-a".to_vec(),
+                    expected: node_rev,
+                    value: node_value,
+                }),
+                verb: Verb::Bind,
+            }
+        };
+
+    assert!(net
+        .submit(follower, Write::put(node("agent-a"), admin(), 0).unwrap())
+        .is_ok());
+    assert!(net
+        .submit(follower, Write::put(pod("web", None), admin(), 0).unwrap())
+        .is_ok());
+    net.pump(20);
+    let (node_rev, node_bytes) = stored(&net, b"Node/agent-a");
+    let (pod_rev, _) = stored(&net, b"Pod/web");
+
+    // Forged bind: changed image, Running/ready status, forged owner,
+    // and a server-owned podCidr on the Node. Only the binding lands.
+    let mut forged_pod = pod("web", Some("agent-a"));
+    forged_pod.spec.containers[0].image = "evil".into();
+    forged_pod.status.phase = PodPhase::Running;
+    forged_pod.status.ready = true;
+    forged_pod.metadata.owner = Some(OwnerRef {
+        kind: Kind::Deployment,
+        name: "web".into(),
+        incarnation: 1,
+    });
+    let mut forged_node = node("agent-a");
+    forged_node.status.pod_cidr = Some("10.99.0.0/24".into());
+    let landed_rev = net
+        .submit(
+            follower,
+            bind(
+                "web",
+                pod_rev,
+                to_canonical_json(&forged_pod).into_bytes(),
+                node_rev,
+                to_canonical_json(&forged_node).into_bytes(),
+            ),
+        )
+        .unwrap();
+    net.pump(20);
+    let (after_pod_rev, after_pod_bytes) = stored(&net, b"Pod/web");
+    let (after_node_rev, after_node_bytes) = stored(&net, b"Node/agent-a");
+    assert_eq!((after_pod_rev, after_node_rev), (landed_rev, landed_rev));
+    let landed: Pod =
+        fleetr_api::types::from_json(std::str::from_utf8(&after_pod_bytes).unwrap()).unwrap();
+    assert_eq!(landed.spec.node_name.as_deref(), Some("agent-a"));
+    assert_eq!(
+        landed.spec.containers[0].image, "img",
+        "forged image landed"
+    );
+    assert_eq!(
+        landed.status.phase,
+        PodPhase::Pending,
+        "forged status landed"
+    );
+    assert!(!landed.status.ready);
+    assert_eq!(landed.metadata.owner, None, "forged owner landed");
+    assert_eq!(after_node_bytes, node_bytes, "forged Node value landed");
+
+    // Binding the already-bound Pod at its current versions conflicts
+    // and stores nothing.
+    let result = net.submit(
+        follower,
+        bind(
+            "web",
+            after_pod_rev,
+            after_pod_bytes.clone(),
+            after_node_rev,
+            after_node_bytes.clone(),
+        ),
+    );
+    assert!(
+        matches!(result, Err(Error::Conflict { .. })),
+        "already-bound bind must conflict, got {result:?}"
+    );
+    net.pump(20);
+    assert_eq!(stored(&net, b"Pod/web").0, after_pod_rev);
+    assert_eq!(stored(&net, b"Node/agent-a").0, after_node_rev);
+
+    // Honest bind (stored Pod with only nodeName set, stored Node bytes
+    // verbatim, as `bind_ops` builds it) lands byte-identically, and a
+    // duplicate forwarded copy resolves to the original revision.
+    assert!(net
+        .submit(follower, Write::put(pod("web2", None), admin(), 0).unwrap())
+        .is_ok());
+    net.pump(20);
+    let (node_rev, node_bytes) = stored(&net, b"Node/agent-a");
+    let (pod_rev, pod_bytes) = stored(&net, b"Pod/web2");
+    let mut honest: Pod =
+        fleetr_api::types::from_json(std::str::from_utf8(&pod_bytes).unwrap()).unwrap();
+    honest.spec.node_name = Some("agent-a".into());
+    let honest_bytes = to_canonical_json(&honest).into_bytes();
+    let write = bind(
+        "web2",
+        pod_rev,
+        honest_bytes.clone(),
+        node_rev,
+        node_bytes.clone(),
+    );
+    let mut duplicate = write.clone();
+    duplicate.floor = pod_rev.max(node_rev);
+    let landed_rev = net.submit(follower, write).unwrap();
+    net.pump(20);
+    assert_eq!(stored(&net, b"Pod/web2"), (landed_rev, honest_bytes));
+    assert_eq!(stored(&net, b"Node/agent-a"), (landed_rev, node_bytes));
+
+    let req = (999, 2);
+    let env = Envelope {
+        from: follower,
+        to: leader,
+        body: Body::Forward {
+            req,
+            write: duplicate,
+        },
+    };
+    let out = net.members.get_mut(&leader).unwrap().receive(env).unwrap();
+    net.absorb(out);
+    let mut reply = None;
+    for _ in 0..100 {
+        if let Some(pos) = net
+            .queue
+            .iter()
+            .position(|env| matches!(&env.body, Body::Written { req: r, .. } if *r == req))
+        {
+            let env = net.queue.remove(pos);
+            if let Body::Written { result, .. } = env.body {
+                reply = Some(result);
+            }
+            break;
+        }
+        net.pump(1);
+    }
+    assert_eq!(reply, Some(Ok(landed_rev)), "duplicate bind resolution");
+    net.pump(20);
+    assert_eq!(
+        stored(&net, b"Pod/web2").0,
+        landed_rev,
+        "duplicate stored a second write"
+    );
+    assert_eq!(stored(&net, b"Node/agent-a").0, landed_rev);
 }
 
 // Follower HTTP layer (docs/rbac.md section 3): in Enforce mode a write
