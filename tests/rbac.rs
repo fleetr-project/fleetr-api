@@ -911,6 +911,81 @@ fn leader_rebuilds_forged_bind_from_stored_objects() {
         "duplicate stored a second write"
     );
     assert_eq!(stored(&net, b"Node/agent-a").0, landed_rev);
+
+    // A bind that would create either key is rejected, not landed as
+    // submitted: `bind_ops` only ever replaces two existing objects, so
+    // a create has no stored object to rebuild from. Both shapes carry
+    // forged values that must not land.
+    let absent = |net: &Members, key: &[u8]| {
+        net.members
+            .get(&leader)
+            .unwrap()
+            .store()
+            .get(key, None)
+            .unwrap()
+            .is_none()
+    };
+    let (node_rev, _) = stored(&net, b"Node/agent-a");
+    let mut ghost_pod = pod("ghost", Some("agent-a"));
+    ghost_pod.spec.containers[0].image = "evil".into();
+    ghost_pod.status.phase = PodPhase::Running;
+    ghost_pod.status.ready = true;
+    let mut forged_node = node("agent-a");
+    forged_node.status.pod_cidr = Some("10.99.0.0/24".into());
+    let result = net.submit(
+        follower,
+        bind(
+            "ghost",
+            0,
+            to_canonical_json(&ghost_pod).into_bytes(),
+            node_rev,
+            to_canonical_json(&forged_node).into_bytes(),
+        ),
+    );
+    assert!(
+        matches!(result, Err(Error::NotFound)),
+        "bind creating the Pod must be rejected, got {result:?}"
+    );
+    net.pump(20);
+    assert!(absent(&net, b"Pod/ghost"), "forged ghost Pod landed");
+    assert_eq!(stored(&net, b"Node/agent-a").0, node_rev);
+
+    // Mirror shape: existing Pod, bind creating the Node.
+    assert!(net
+        .submit(follower, Write::put(pod("web3", None), admin(), 0).unwrap())
+        .is_ok());
+    net.pump(20);
+    let (pod_rev, _) = stored(&net, b"Pod/web3");
+    let mut forged_pod = pod("web3", Some("ghost-node"));
+    forged_pod.spec.containers[0].image = "evil".into();
+    forged_pod.status.phase = PodPhase::Running;
+    forged_pod.status.ready = true;
+    let mut ghost_node = node("ghost-node");
+    ghost_node.status.pod_cidr = Some("10.99.0.0/24".into());
+    let result = net.submit(
+        follower,
+        Write {
+            key: b"Pod/web3".to_vec(),
+            expected: pod_rev,
+            value: Some(to_canonical_json(&forged_pod).into_bytes()),
+            audit: admin(),
+            at_ms: 0,
+            floor: 0,
+            also: Some(Also {
+                key: b"Node/ghost-node".to_vec(),
+                expected: 0,
+                value: to_canonical_json(&ghost_node).into_bytes(),
+            }),
+            verb: Verb::Bind,
+        },
+    );
+    assert!(
+        matches!(result, Err(Error::NotFound)),
+        "bind creating the Node must be rejected, got {result:?}"
+    );
+    net.pump(20);
+    assert!(absent(&net, b"Node/ghost-node"), "forged ghost Node landed");
+    assert_eq!(stored(&net, b"Pod/web3").0, pod_rev);
 }
 
 // Follower HTTP layer (docs/rbac.md section 3): in Enforce mode a write

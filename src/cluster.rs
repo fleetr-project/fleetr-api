@@ -46,8 +46,10 @@
 //! A bind is re-merged the same way: the leader rebuilds it from the stored objects
 //! (the stored Pod with only `spec.nodeName` set to the bound Node, the stored Node
 //! bytes unchanged), so a crafted bind cannot smuggle a forged Pod spec/status or a
-//! server-owned Node field past the single-key checks. A write whose expected version
-//! no longer matches is left as submitted for the CAS and duplicate check to resolve.
+//! server-owned Node field past the single-key checks, and a bind that would create
+//! either key is rejected instead of landing its submitted values. A write whose
+//! expected version no longer matches is left as submitted for the CAS and duplicate
+//! check to resolve.
 //!
 //! shortcut: only CAS writes are idempotent; a blind write (Put without a precondition)
 //! would need a replicated dedupe table keyed by a client request id in fleetr-store. All
@@ -1983,8 +1985,12 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// two-key path cannot bypass the single-key re-merge. Only a bind
     /// replacing both currently stored versions is rebuilt; a stale or
     /// duplicate copy is left as submitted for the CAS and duplicate
-    /// check, which compare the honestly built bytes. A Pod that is
-    /// already bound conflicts, as it does at the origin.
+    /// check, which compare the honestly built bytes. A bind that would
+    /// create either key (`expected == 0` for an absent key) is rejected
+    /// as `NotFound`, as `bind_ops` rejects it at the origin: a bind only
+    /// ever replaces two existing objects, and a create would otherwise
+    /// land the submitted values unrebuilt. A Pod that is already bound
+    /// conflicts, as it does at the origin.
     fn remerge_bind_at_leader(&self, write: &mut Write) -> Result<(), Error> {
         let Some(also) = &write.also else {
             return Ok(());
@@ -1995,16 +2001,18 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             // `propose` shape-checks a two-key write before this runs.
             return Ok(());
         };
-        let stored = |key: &[u8], expected: Revision| {
-            self.store()
-                .get(key, None)
-                .ok()
-                .flatten()
-                .filter(|kv| kv.mod_rev == expected)
-        };
+        let pod_stored = self.store().get(&write.key, None).ok().flatten();
+        let node_stored = self.store().get(&also.key, None).ok().flatten();
+        // A create on either key is not a stale copy: the CAS would
+        // accept it and land the submitted values unrebuilt.
+        if (pod_stored.is_none() && write.expected == 0)
+            || (node_stored.is_none() && also.expected == 0)
+        {
+            return Err(Error::NotFound);
+        }
         let (Some(pod_kv), Some(node_kv)) = (
-            stored(&write.key, write.expected),
-            stored(&also.key, also.expected),
+            pod_stored.filter(|kv| kv.mod_rev == write.expected),
+            node_stored.filter(|kv| kv.mod_rev == also.expected),
         ) else {
             return Ok(());
         };
