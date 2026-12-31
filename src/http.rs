@@ -60,6 +60,15 @@
 //!
 //! Errors carry a JSON [`ClientError`] body.
 //!
+//! Every answered request is counted in the bounded request counters
+//! ([`Server::request_metrics`], fleetr-api#147): by route template and
+//! status class, with a fixed-bucket latency summary, including
+//! auth/RBAC denials, bad-request rejections and unmatched paths (one
+//! `unmatched` entry). Observation only: no route serves them and no
+//! response changes; ingesting them into fleetr-metrics is the
+//! integration binary's job. A watch is counted when its stream opens
+//! (status and time to first response), not for the stream's lifetime.
+//!
 //! # Authorization
 //!
 //! The certificate identity (subject CN) selects a coarse [`Role`], and the
@@ -173,6 +182,10 @@ use crate::policy::{
 };
 
 pub use crate::cluster::RbacMode;
+use crate::request_metrics::RequestRecorder;
+pub use crate::request_metrics::{
+    LatencyBucket, RequestMetrics, RouteMetrics, LATENCY_BUCKET_BOUNDS, UNMATCHED_ROUTE,
+};
 use crate::types::{
     to_canonical_json, Binding as BindingObj, Deployment, Ingress, Kind, Lease, Node, Pod,
     Role as RoleObj, Service, Volume, VolumeClaim,
@@ -194,7 +207,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -507,6 +520,9 @@ pub struct Server {
     /// Accept failures recorded by `serve_with` (fleetr-api#127); shared
     /// state so [`Server::accept_errors`] can read it while serving.
     accept_errors: Mutex<AcceptErrorLog>,
+    /// Bounded request counters (fleetr-api#147); see
+    /// [`Server::request_metrics`].
+    request_metrics: Mutex<RequestRecorder>,
 }
 
 struct RbacState {
@@ -1326,6 +1342,7 @@ impl Server {
             identity_roles: Mutex::new(BTreeMap::new()),
             verb_matrix: Mutex::new(VerbMatrix::default()),
             accept_errors: Mutex::new(AcceptErrorLog::default()),
+            request_metrics: Mutex::new(RequestRecorder::default()),
         })
     }
 
@@ -1352,7 +1369,22 @@ impl Server {
             identity_roles: Mutex::new(BTreeMap::new()),
             verb_matrix: Mutex::new(VerbMatrix::default()),
             accept_errors: Mutex::new(AcceptErrorLog::default()),
+            request_metrics: Mutex::new(RequestRecorder::default()),
         })
+    }
+
+    /// A snapshot of the bounded request counters (fleetr-api#147):
+    /// every request this server has answered, by route template and
+    /// status class, with a latency summary per route. Owned and
+    /// sorted by route; counters only increase and survive connection
+    /// churn. The host polls this and ingests it into fleetr-metrics;
+    /// no route serves it. Cardinality is bounded by the route table
+    /// plus one `unmatched` entry (see [`crate::request_metrics`]).
+    pub fn request_metrics(&self) -> RequestMetrics {
+        self.request_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
     }
 
     /// Install the dry-run planner behind `POST /v1/plan`, replacing any earlier one.
@@ -2429,10 +2461,21 @@ impl Server {
     }
 
     async fn handle(self: Arc<Self>, actor: &str, req: Request<Incoming>) -> Resp {
-        match self.route(actor, req).await {
+        // Classify before routing so denials, bad requests and
+        // unmatched paths are counted under their template too; the
+        // monotonic clock is read here, at the server boundary, and
+        // the counting core stays sans-IO.
+        let template = route_template(req.method(), req.uri().path());
+        let started = Instant::now();
+        let resp = match self.clone().route(actor, req).await {
             Ok(r) => r,
             Err(e) => json_resp(status_of(&e), &e),
-        }
+        };
+        self.request_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(template, resp.status().as_u16(), started.elapsed());
+        resp
     }
 
     async fn route(
@@ -2628,6 +2671,37 @@ impl Server {
             .header("content-type", "application/x-ndjson")
             .body(ChannelBody(rx).boxed())
             .expect("static response parts are valid"))
+    }
+}
+
+/// The route template a request counts under in
+/// [`Server::request_metrics`]: the matched route with kind and name
+/// replaced by placeholders, so cardinality is bounded by this table
+/// (13 templates) plus [`UNMATCHED_ROUTE`]. An unknown kind, an
+/// unsupported method on a known path, and every other path are
+/// `unmatched`, never a per-path entry. This mirrors the match in
+/// `route`/`object_call`; keep them in step.
+fn route_template(method: &Method, path: &str) -> &'static str {
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method, segs.as_slice()) {
+        (&Method::GET, ["healthz"]) => "GET /healthz",
+        (&Method::POST, ["v1", "plan"]) => "POST /v1/plan",
+        (&Method::GET, ["v1", "watch"]) => "GET /v1/watch",
+        (&Method::GET, ["v1", "Pod", _, "logs"]) => "GET /v1/Pod/{name}/logs",
+        (&Method::GET, ["v1", "metrics"]) => "GET /v1/metrics",
+        (&Method::POST, ["v1", "audit"]) => "POST /v1/audit",
+        (&Method::POST, ["v1", "Pod", _, "bind"]) => "POST /v1/Pod/{name}/bind",
+        (&Method::PUT, ["v1", kind, _, "status"]) if parse_kind(kind).is_ok() => {
+            "PUT /v1/{kind}/{name}/status"
+        }
+        (&Method::GET, ["v1", kind]) if parse_kind(kind).is_ok() => "GET /v1/{kind}",
+        (&Method::POST, ["v1", kind]) if parse_kind(kind).is_ok() => "POST /v1/{kind}",
+        (&Method::GET, ["v1", kind, _]) if parse_kind(kind).is_ok() => "GET /v1/{kind}/{name}",
+        (&Method::PUT, ["v1", kind, _]) if parse_kind(kind).is_ok() => "PUT /v1/{kind}/{name}",
+        (&Method::DELETE, ["v1", kind, _]) if parse_kind(kind).is_ok() => {
+            "DELETE /v1/{kind}/{name}"
+        }
+        _ => UNMATCHED_ROUTE,
     }
 }
 
