@@ -43,9 +43,11 @@
 //! server-owned status fields the writer may not set. The origin's merge is therefore
 //! advisory; a member that skips it cannot forge or erase another object's status. An
 //! honestly merged write re-merges byte-identically, so duplicate detection is unchanged.
-//! A bind is exempt: setting `spec.nodeName` is its purpose, and its two keys are
-//! shape-checked in `propose`. A write whose expected version no longer matches is left as
-//! submitted for the CAS and duplicate check to resolve.
+//! A bind is re-merged the same way: the leader rebuilds it from the stored objects
+//! (the stored Pod with only `spec.nodeName` set to the bound Node, the stored Node
+//! bytes unchanged), so a crafted bind cannot smuggle a forged Pod spec/status or a
+//! server-owned Node field past the single-key checks. A write whose expected version
+//! no longer matches is left as submitted for the CAS and duplicate check to resolve.
 //!
 //! shortcut: only CAS writes are idempotent; a blind write (Put without a precondition)
 //! would need a replicated dedupe table keyed by a client request id in fleetr-store. All
@@ -1931,11 +1933,12 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     /// origin claimed. Only a write replacing the currently stored
     /// version is re-merged; a stale or duplicate copy is left as
     /// submitted for the CAS and the duplicate check, which compare the
-    /// honestly merged bytes. A bind (`also`) is exempt: setting
-    /// `spec.nodeName` is its purpose.
+    /// honestly merged bytes. A bind (`also`) is rebuilt from the
+    /// stored objects the way `bind_ops` builds it, so neither key can
+    /// carry a forged value.
     fn remerge_at_leader(&self, write: &mut Write) -> Result<(), Error> {
         if write.also.is_some() {
-            return Ok(());
+            return self.remerge_bind_at_leader(write);
         }
         let Some(value) = &write.value else {
             return Ok(());
@@ -1967,6 +1970,62 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             Some(&kv.value),
             value,
         )?);
+        Ok(())
+    }
+
+    /// Rebuild a bind at the leader from the stored objects, exactly as
+    /// `Reader::bind_ops` builds it at the origin: the Pod value that
+    /// lands is the stored Pod with only `spec.nodeName` set to the Node
+    /// named in the `also` key, and the Node value is the stored Node
+    /// bytes unchanged (the write only moves its version). Whatever the
+    /// submitted values carried — a forged Pod image/status/owner, a
+    /// server-owned `status.podCidr` on the Node — is discarded, so the
+    /// two-key path cannot bypass the single-key re-merge. Only a bind
+    /// replacing both currently stored versions is rebuilt; a stale or
+    /// duplicate copy is left as submitted for the CAS and duplicate
+    /// check, which compare the honestly built bytes. A Pod that is
+    /// already bound conflicts, as it does at the origin.
+    fn remerge_bind_at_leader(&self, write: &mut Write) -> Result<(), Error> {
+        let Some(also) = &write.also else {
+            return Ok(());
+        };
+        let (Some((Kind::Pod, _)), Some((Kind::Node, node_name))) =
+            (split_key(&write.key), split_key(&also.key))
+        else {
+            // `propose` shape-checks a two-key write before this runs.
+            return Ok(());
+        };
+        let stored = |key: &[u8], expected: Revision| {
+            self.store()
+                .get(key, None)
+                .ok()
+                .flatten()
+                .filter(|kv| kv.mod_rev == expected)
+        };
+        let (Some(pod_kv), Some(node_kv)) = (
+            stored(&write.key, write.expected),
+            stored(&also.key, also.expected),
+        ) else {
+            return Ok(());
+        };
+        let text = std::str::from_utf8(&pod_kv.value).map_err(|e| Error::Corrupt(e.to_string()))?;
+        let mut pod: Pod = from_json(text).map_err(|e| Error::Corrupt(e.to_string()))?;
+        if pod.spec.node_name.is_some() {
+            return Err(Error::Conflict {
+                actual: pod_kv.mod_rev,
+            });
+        }
+        pod.spec.node_name = Some(node_name);
+        pod.check().map_err(Error::Invalid)?;
+        // Stored with version 0, as `bind_ops` writes it, so an honest
+        // bind re-merges byte-identically.
+        pod.metadata.resource_version = 0;
+        pod.metadata.create_revision = 0;
+        pod.metadata.uid.clear();
+        write.value = Some(to_canonical_json(&pod).into_bytes());
+        if let Some(also) = &mut write.also {
+            also.value = node_kv.value;
+        }
         Ok(())
     }
 
