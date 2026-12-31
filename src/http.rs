@@ -2089,7 +2089,8 @@ impl Server {
         // Read the stored object at a linearizable point and merge here, at the origin. The
         // write below is a CAS at the version that was read, so the carried-over fields
         // are those of exactly the version the write replaces; any write in between
-        // makes it a Conflict.
+        // makes it a Conflict. The leader re-merges before proposing (fleetr-api#141),
+        // so this origin merge is advisory, not the ownership guarantee.
         let expected = obj.meta().resource_version;
         let at = self.read_point().await?;
         let stored = (self.read(|r| r.get::<T>(&obj.meta().name, at))).map_err(ClientError::Api)?;

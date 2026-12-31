@@ -36,6 +36,17 @@
 //! their expected versions at the same revision with the write's values, so a lookalike
 //! single-key write of the Pod is not mistaken for it.
 //!
+//! Field ownership is re-checked at the leader, like RBAC: before proposing, the leader
+//! re-merges a value-carrying write against the stored object at the version it replaces
+//! (a create's status is reset, a spec write carries the stored status, a status write
+//! carries the stored spec and metadata, immutable fields are rejected), then strips
+//! server-owned status fields the writer may not set. The origin's merge is therefore
+//! advisory; a member that skips it cannot forge or erase another object's status. An
+//! honestly merged write re-merges byte-identically, so duplicate detection is unchanged.
+//! A bind is exempt: setting `spec.nodeName` is its purpose, and its two keys are
+//! shape-checked in `propose`. A write whose expected version no longer matches is left as
+//! submitted for the CAS and duplicate check to resolve.
+//!
 //! shortcut: only CAS writes are idempotent; a blind write (Put without a precondition)
 //! would need a replicated dedupe table keyed by a client request id in fleetr-store. All
 //! API writes are CAS today, so none is needed yet.
@@ -64,7 +75,8 @@
 //! are dropped and counted in [`Member::denial_dropped`].
 
 use crate::api::{
-    check_audit, check_write, key, seed_ops, split_key, Audit, Error, Reader as ApiReader, Resource,
+    check_audit, check_write, key, remerge_stored_value, seed_ops, split_key, Audit, Error,
+    Reader as ApiReader, Resource, UpdateKind,
 };
 use crate::policy::{
     escalation_denial, evaluate, may_set_server_owned_field, seeded_policy, Decision,
@@ -1758,6 +1770,18 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
                     }
                 }
             }
+            // Leader-side field-ownership re-merge (fleetr-api#141), then
+            // server-owned stripping on top of it. An immutable-field
+            // change is rejected here exactly as `validate_update`
+            // rejects it at the origin, and nothing is proposed.
+            if let Err(e) = self.remerge_at_leader(&mut write) {
+                let body = Body::Written {
+                    req,
+                    result: Err(e),
+                };
+                self.reply(origin, body, out);
+                return Ok(());
+            }
             self.strip_server_owned(&mut write);
         }
         let term = self.replica.node().term();
@@ -1897,6 +1921,53 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
             name: Some(name),
             reason: "escalation guard".to_string(),
         })
+    }
+
+    /// Re-merge a value-carrying write at the leader (fleetr-api#141):
+    /// a create (expected version 0) has its submitted status reset, a
+    /// status write keeps the stored spec and metadata, and any other
+    /// value-carrying write is a spec write that keeps the stored
+    /// status and must not change an immutable field, whatever verb the
+    /// origin claimed. Only a write replacing the currently stored
+    /// version is re-merged; a stale or duplicate copy is left as
+    /// submitted for the CAS and the duplicate check, which compare the
+    /// honestly merged bytes. A bind (`also`) is exempt: setting
+    /// `spec.nodeName` is its purpose.
+    fn remerge_at_leader(&self, write: &mut Write) -> Result<(), Error> {
+        if write.also.is_some() {
+            return Ok(());
+        }
+        let Some(value) = &write.value else {
+            return Ok(());
+        };
+        let Some((kind, _)) = split_key(&write.key) else {
+            return Ok(());
+        };
+        if write.expected == 0 {
+            write.value = Some(remerge_stored_value(kind, None, None, value)?);
+            return Ok(());
+        }
+        let stored = self
+            .store()
+            .get(&write.key, None)
+            .ok()
+            .flatten()
+            .filter(|kv| kv.mod_rev == write.expected);
+        let Some(kv) = stored else {
+            return Ok(());
+        };
+        let how = if write.verb == Verb::Status {
+            UpdateKind::Status
+        } else {
+            UpdateKind::Spec
+        };
+        write.value = Some(remerge_stored_value(
+            kind,
+            Some(how),
+            Some(&kv.value),
+            value,
+        )?);
+        Ok(())
     }
 
     /// Carry the stored server-owned status field over a write that may

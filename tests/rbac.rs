@@ -3,13 +3,15 @@
 //! re-evaluation is authoritative in both stale directions.
 
 use fleetr_api::api::{Api, Audit, Error};
-use fleetr_api::cluster::{Body, Member, Out, RbacMode, Write};
+use fleetr_api::cluster::{Body, Envelope, Member, Out, RbacMode, Write};
 use fleetr_api::http::{At, Client, ClientError, Server};
 use fleetr_api::policy::{
     seeded_policy, Policy, PolicyBinding, PolicyKind, PolicyRole, PolicySnapshot, Rule, Scope,
     Subject, Verb,
 };
-use fleetr_api::types::{Container, Kind, Lease, Node, ObjectMeta, Pod, PodSpec, Service};
+use fleetr_api::types::{
+    Container, Kind, Lease, Node, ObjectMeta, OwnerRef, Pod, PodPhase, PodSpec, Service,
+};
 use fleetr_pki::{client_config, server_config, Ca};
 use fleetr_raft::{Config, Role};
 use fleetr_store::replica::{MemWal, Replica};
@@ -560,6 +562,174 @@ fn forwarded_status_stripping_follows_leader_snapshot() {
     let landed = stored(&net);
     assert!(landed.status.ready);
     assert_eq!(landed.status.pod_cidr.as_deref(), Some("10.42.1.0/24"));
+}
+
+// Leader-side field-ownership re-merge (fleetr-api#141): raw writes that
+// skip the origin merge (a misbehaving member) cannot forge or erase a
+// status, rewrite a spec through the status route, or change an
+// immutable field, because the leader re-merges before proposing. An
+// honestly merged write lands byte-identically and a duplicate copy of
+// it still resolves to the original revision.
+#[test]
+fn leader_remerges_replicated_writes_that_skip_the_origin_merge() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let stored = |net: &Members| -> (Pod, u64, Vec<u8>) {
+        let kv = net
+            .members
+            .get(&leader)
+            .unwrap()
+            .store()
+            .get(b"Pod/web", None)
+            .unwrap()
+            .unwrap();
+        let pod: Pod =
+            fleetr_api::types::from_json(std::str::from_utf8(&kv.value).unwrap()).unwrap();
+        (pod, kv.mod_rev, kv.value)
+    };
+    let admin = || Audit::new("admin", None);
+
+    // Create carrying a forged status: reset at the leader.
+    let mut create = pod("web", Some("agent-a"));
+    create.status.phase = PodPhase::Running;
+    create.status.ready = true;
+    assert!(net
+        .submit(follower, Write::put(create, admin(), 0).unwrap())
+        .is_ok());
+    net.pump(20);
+    let (landed, rev, _) = stored(&net);
+    assert_eq!(landed.status.phase, PodPhase::Pending);
+    assert!(!landed.status.ready);
+
+    // Honest status write lands.
+    let mut status = landed.clone();
+    status.metadata.resource_version = rev;
+    status.status.phase = PodPhase::Running;
+    status.status.ready = true;
+    assert!(net
+        .submit(
+            follower,
+            Write::put_as(Verb::Status, status, admin(), 0).unwrap()
+        )
+        .is_ok());
+    net.pump(20);
+    let (landed, rev, _) = stored(&net);
+    assert_eq!(landed.status.phase, PodPhase::Running);
+    assert!(landed.status.ready);
+
+    // Spec write carrying a forged status: spec lands, stored status kept.
+    let mut spec = landed.clone();
+    spec.metadata.resource_version = rev;
+    spec.spec.containers[0].image = "img2".into();
+    spec.status.phase = PodPhase::Failed;
+    spec.status.ready = false;
+    assert!(net
+        .submit(follower, Write::put(spec, admin(), 0).unwrap())
+        .is_ok());
+    net.pump(20);
+    let (landed, rev, _) = stored(&net);
+    assert_eq!(landed.spec.containers[0].image, "img2");
+    assert_eq!(landed.status.phase, PodPhase::Running);
+    assert!(landed.status.ready);
+
+    // Status write carrying a changed spec and metadata: status lands,
+    // stored spec and metadata kept.
+    let mut status = landed.clone();
+    status.metadata.resource_version = rev;
+    status.spec.containers[0].image = "evil".into();
+    status.metadata.labels.insert("forged".into(), "1".into());
+    status.status.ready = false;
+    assert!(net
+        .submit(
+            follower,
+            Write::put_as(Verb::Status, status, admin(), 0).unwrap()
+        )
+        .is_ok());
+    net.pump(20);
+    let (landed, rev, _) = stored(&net);
+    assert_eq!(landed.spec.containers[0].image, "img2");
+    assert!(!landed.metadata.labels.contains_key("forged"));
+    assert!(!landed.status.ready);
+
+    // Immutable fields changed by a spec write are rejected at the
+    // leader and store nothing: spec.nodeName, then metadata.owner.
+    for mutate in [
+        |p: &mut Pod| p.spec.node_name = Some("node-9".into()),
+        |p: &mut Pod| {
+            p.metadata.owner = Some(OwnerRef {
+                kind: Kind::Deployment,
+                name: "web".into(),
+                incarnation: 1,
+            })
+        },
+    ] {
+        let mut bad = landed.clone();
+        bad.metadata.resource_version = rev;
+        mutate(&mut bad);
+        let result = net.submit(follower, Write::put(bad, admin(), 0).unwrap());
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "immutable change must be rejected, got {result:?}"
+        );
+        net.pump(20);
+        let (after, after_rev, _) = stored(&net);
+        assert_eq!(after_rev, rev, "rejected write stored something");
+        assert_eq!(after.spec.node_name.as_deref(), Some("agent-a"));
+        assert_eq!(after.metadata.owner, None);
+    }
+
+    // Honest origin-merged spec write: re-merge is a byte-identical
+    // no-op, and a duplicate forwarded copy (same floor the original
+    // carried) resolves to the original revision.
+    let mut honest = landed.clone();
+    honest.metadata.resource_version = rev;
+    honest.spec.containers[0].image = "img3".into();
+    let write = Write::put(honest, admin(), 0).unwrap();
+    let submitted = write.value.clone().unwrap();
+    let mut duplicate = write.clone();
+    duplicate.floor = rev;
+    let landed_rev = net.submit(follower, write).unwrap();
+    net.pump(20);
+    let (landed, after_rev, bytes) = stored(&net);
+    assert_eq!(after_rev, landed_rev);
+    assert_eq!(landed.spec.containers[0].image, "img3");
+    assert_eq!(bytes, submitted, "honest write must land byte-identically");
+
+    let req = (999, 1);
+    let env = Envelope {
+        from: follower,
+        to: leader,
+        body: Body::Forward {
+            req,
+            write: duplicate,
+        },
+    };
+    let out = net.members.get_mut(&leader).unwrap().receive(env).unwrap();
+    net.absorb(out);
+    let mut reply = None;
+    for _ in 0..100 {
+        if let Some(pos) = net
+            .queue
+            .iter()
+            .position(|env| matches!(&env.body, Body::Written { req: r, .. } if *r == req))
+        {
+            let env = net.queue.remove(pos);
+            if let Body::Written { result, .. } = env.body {
+                reply = Some(result);
+            }
+            break;
+        }
+        net.pump(1);
+    }
+    assert_eq!(reply, Some(Ok(landed_rev)), "duplicate copy resolution");
+    net.pump(20);
+    assert_eq!(
+        stored(&net).1,
+        landed_rev,
+        "duplicate stored a second write"
+    );
 }
 
 // Follower HTTP layer (docs/rbac.md section 3): in Enforce mode a write

@@ -338,6 +338,60 @@ pub fn validate_update<T: Resource>(stored: &T, new: &T) -> Result<(), Error> {
     merge_update(UpdateKind::Spec, stored, new.clone(), true).map(|_| ())
 }
 
+/// The stored bytes a replicated write of `kind` may land as, re-merged at
+/// the leader (fleetr-api#141): the origin's merge is advisory, exactly
+/// like its RBAC check, so a member that skips it cannot forge or erase a
+/// status, rewrite a spec through the status route, or change an
+/// immutable field. `how` is `None` for a create (expected version 0),
+/// whose submitted status is reset; `Some` carries the stored bytes at
+/// the version the write replaces. Server-owned status fields are left
+/// as submitted here: the leader's stripping pass runs after this and
+/// decides them, so the two passes compose. A write the origin already
+/// merged honestly comes out byte-identical, which keeps the duplicate
+/// check by value working.
+pub(crate) fn remerge_stored_value(
+    kind: Kind,
+    how: Option<UpdateKind>,
+    stored: Option<&[u8]>,
+    submitted: &[u8],
+) -> Result<Vec<u8>, Error> {
+    fn one<T: Resource>(
+        how: Option<UpdateKind>,
+        stored: Option<&[u8]>,
+        submitted: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let text =
+            std::str::from_utf8(submitted).map_err(|e| Error::Rejected(format!("value: {e}")))?;
+        let mut new: T = from_json(text).map_err(|e| Error::Rejected(format!("value: {e}")))?;
+        let merged = match how {
+            None => {
+                new.reset_status();
+                new
+            }
+            Some(how) => {
+                let stored = stored.expect("an update re-merge carries the stored value");
+                let text =
+                    std::str::from_utf8(stored).map_err(|e| Error::Corrupt(e.to_string()))?;
+                let old: T = from_json(text).map_err(|e| Error::Corrupt(e.to_string()))?;
+                merge_update(how, &old, new, true)?
+            }
+        };
+        Ok(to_canonical_json(&merged).into_bytes())
+    }
+    match kind {
+        Kind::Node => one::<Node>(how, stored, submitted),
+        Kind::Pod => one::<Pod>(how, stored, submitted),
+        Kind::Deployment => one::<Deployment>(how, stored, submitted),
+        Kind::Service => one::<Service>(how, stored, submitted),
+        Kind::Ingress => one::<Ingress>(how, stored, submitted),
+        Kind::Lease => one::<Lease>(how, stored, submitted),
+        Kind::Volume => one::<Volume>(how, stored, submitted),
+        Kind::VolumeClaim => one::<VolumeClaim>(how, stored, submitted),
+        Kind::Role => one::<Role>(how, stored, submitted),
+        Kind::Binding => one::<Binding>(how, stored, submitted),
+    }
+}
+
 /// Who made a write and why. Stored with the write's event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Audit {
@@ -740,9 +794,9 @@ impl<A: AuditSegment> Api<A> {
             let actual = self.mod_rev(T::KIND, &obj.meta().name)?;
             return Err(Error::Conflict { actual });
         }
-        // shortcut: the replicated path merges at the origin (http.rs) and the leader does
-        // not re-check ownership, so a misbehaving member could still forge a status.
-        // Revisit with the authorization Issue (identity-based rules).
+        // The replicated path merges at the origin (http.rs) and again at
+        // the leader before proposing (cluster.rs), so a misbehaving
+        // member cannot forge a status by skipping the origin merge.
         let stored = self.store().get(&key(T::KIND, &obj.meta().name), None)?;
         if let Some(kv) = stored {
             // A stale `expected` is left to the store's CAS, which reports the conflict.
