@@ -53,7 +53,10 @@
 //! proposed: one naming a version past the leader's applied revision, or any write
 //! before the leader has committed an entry of its own term (its log may hold
 //! unapplied prior-term entries), is dropped without a reply and the origin's retry
-//! re-presents it once the leader has caught up (fleetr-api#143).
+//! re-presents it once the leader has caught up (fleetr-api#143). The claimed RBAC
+//! verb must also match the write's shape (value vs delete, create vs update vs
+//! status vs bind), so holding one verb cannot authorize a different operation
+//! submitted under that claim (fleetr-api#144).
 //!
 //! shortcut: only CAS writes are idempotent; a blind write (Put without a precondition)
 //! would need a replicated dedupe table keyed by a client request id in fleetr-store. All
@@ -299,6 +302,34 @@ impl Write {
                 cmd: Box::new(cmd),
             }),
         }
+    }
+}
+
+/// The claimed verb must match the write's shape (fleetr-api#144):
+/// leader-side RBAC evaluates the claimed verb, so without this check
+/// holding one verb (say `get`) would authorize a differently shaped
+/// operation (an update) submitted under that claim. The honest
+/// constructors only build consistent shapes: a value at version 0 is
+/// a create, a value at a stored version is an update or a status
+/// write, no value is a delete, and a second key is a bind — and only
+/// a bind carries one.
+fn check_verb_shape(write: &Write) -> Result<(), Error> {
+    let consistent = if write.also.is_some() {
+        write.verb == Verb::Bind
+    } else {
+        match (&write.value, write.expected) {
+            (Some(_), 0) => write.verb == Verb::Create,
+            (Some(_), _) => matches!(write.verb, Verb::Update | Verb::Status),
+            (None, _) => write.verb == Verb::Delete,
+        }
+    };
+    if consistent {
+        Ok(())
+    } else {
+        Err(Error::Rejected(format!(
+            "verb {} does not match the write shape",
+            write.verb.as_str()
+        )))
     }
 }
 
@@ -1708,6 +1739,7 @@ impl<W: Wal, A: AuditSegment> Member<W, A> {
     ) -> io::Result<()> {
         // Never let bytes the origin's `Write::put` would have refused into the log.
         let valid = check_audit(&write.audit)
+            .and_then(|()| check_verb_shape(&write))
             .and_then(|()| check_write(&write.key, write.value.as_deref()))
             .and_then(|()| match &write.also {
                 // A forwarded bind may only carry what `Write::bind` builds: a Pod and a
@@ -2717,6 +2749,7 @@ mod tests {
         // rev 3 re-creates the key as "x" (the write that is retried below).
         let mut del = w(1, "");
         del.value = None;
+        del.verb = Verb::Delete;
         assert_eq!(submit(&mut m, w(0, "a")), Ok(1));
         assert_eq!(submit(&mut m, del), Ok(2));
         assert_eq!(submit(&mut m, w(0, "x")), Ok(3));

@@ -988,6 +988,236 @@ fn leader_rebuilds_forged_bind_from_stored_objects() {
     assert_eq!(stored(&net, b"Pod/web3").0, pod_rev);
 }
 
+// Verb/shape consistency (fleetr-api#144): leader-side RBAC evaluates
+// the write's claimed verb, so a raw replicated write whose verb does
+// not match its shape must be rejected before evaluation, or holding
+// one verb would authorize a different operation. Alice holds every
+// verb on Pod/Node here, so only the shape check can reject these;
+// honest create/update/status/bind/delete writes and a duplicate copy
+// still land/resolve as before.
+#[test]
+fn leader_rejects_writes_whose_verb_does_not_match_their_shape() {
+    let mut net = Members::new();
+    net.pump(50);
+    let leader = net.leader();
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    let alice = || Audit::new("alice", None);
+    let policy = grant(
+        "alice",
+        Verb::ALL.to_vec(),
+        vec![PolicyKind::Pod, PolicyKind::Node],
+        Scope::All,
+    );
+    for m in net.members.values_mut() {
+        m.set_rbac(RbacMode::Enforce, ready(policy.clone()));
+    }
+    let stored = |net: &Members, key: &[u8]| {
+        net.members
+            .get(&leader)
+            .unwrap()
+            .store()
+            .get(key, None)
+            .unwrap()
+            .map(|kv| (kv.mod_rev, kv.value))
+    };
+    let pod_as = |verb: Verb, name: &str, rev: u64, image: &str| {
+        let mut p = pod(name, None);
+        p.metadata.resource_version = rev;
+        p.spec.containers[0].image = image.into();
+        Write::put_as(verb, p, alice(), 0).unwrap()
+    };
+    let rejected = |result: Result<u64, Error>, what: &str| {
+        assert!(
+            matches!(result, Err(Error::Rejected(_))),
+            "{what} must be rejected, got {result:?}"
+        );
+    };
+
+    // Honest create lands.
+    assert!(net
+        .submit(follower, pod_as(Verb::Create, "web", 0, "img"))
+        .is_ok());
+    net.pump(20);
+    let (rev, bytes) = stored(&net, b"Pod/web").expect("pod stored");
+
+    // Value-carrying writes at the stored version under any verb but
+    // update/status: create, delete, bind, and every read-only verb.
+    for verb in [
+        Verb::Create,
+        Verb::Delete,
+        Verb::Bind,
+        Verb::Get,
+        Verb::List,
+        Verb::Watch,
+        Verb::Logs,
+        Verb::Plan,
+        Verb::Audit,
+        Verb::Metrics,
+    ] {
+        rejected(
+            net.submit(follower, pod_as(verb, "web", rev, "evil")),
+            &format!("{}-verb update", verb.as_str()),
+        );
+        net.pump(20);
+        assert_eq!(
+            stored(&net, b"Pod/web"),
+            Some((rev, bytes.clone())),
+            "{}-verb update stored something",
+            verb.as_str()
+        );
+    }
+
+    // Creates under a non-create verb.
+    for (verb, name) in [(Verb::Status, "ghost"), (Verb::Update, "ghost2")] {
+        rejected(
+            net.submit(follower, pod_as(verb, name, 0, "evil")),
+            &format!("{}-verb create", verb.as_str()),
+        );
+        net.pump(20);
+        assert_eq!(
+            stored(&net, format!("Pod/{name}").as_bytes()),
+            None,
+            "{}-verb create stored something",
+            verb.as_str()
+        );
+    }
+
+    // Value-less (delete-shaped) writes under a non-delete verb.
+    for verb in [Verb::Create, Verb::Update, Verb::Status, Verb::Get] {
+        rejected(
+            net.submit(
+                follower,
+                Write {
+                    key: b"Pod/web".to_vec(),
+                    expected: rev,
+                    value: None,
+                    audit: alice(),
+                    at_ms: 0,
+                    floor: 0,
+                    also: None,
+                    verb,
+                },
+            ),
+            &format!("value-less {}-verb write", verb.as_str()),
+        );
+        net.pump(20);
+        assert_eq!(
+            stored(&net, b"Pod/web"),
+            Some((rev, bytes.clone())),
+            "value-less {}-verb write stored something",
+            verb.as_str()
+        );
+    }
+
+    // A two-key write under a non-bind verb.
+    assert!(net
+        .submit(follower, Write::put(node("agent-a"), alice(), 0).unwrap())
+        .is_ok());
+    net.pump(20);
+    let (node_rev, node_bytes) = stored(&net, b"Node/agent-a").expect("node stored");
+    let two_key = |verb: Verb, pod_rev: u64, node_rev: u64| Write {
+        key: b"Pod/web".to_vec(),
+        expected: pod_rev,
+        value: Some(to_canonical_json(&pod("web", Some("agent-a"))).into_bytes()),
+        audit: alice(),
+        at_ms: 0,
+        floor: 0,
+        also: Some(Also {
+            key: b"Node/agent-a".to_vec(),
+            expected: node_rev,
+            value: node_bytes.clone(),
+        }),
+        verb,
+    };
+    rejected(
+        net.submit(follower, two_key(Verb::Update, rev, node_rev)),
+        "non-bind two-key write",
+    );
+    net.pump(20);
+    assert_eq!(stored(&net, b"Pod/web"), Some((rev, bytes.clone())));
+    assert_eq!(
+        stored(&net, b"Node/agent-a"),
+        Some((node_rev, node_bytes.clone()))
+    );
+
+    // Honest update lands, and a duplicate forwarded copy resolves to
+    // the original revision.
+    let write = pod_as(Verb::Update, "web", rev, "img2");
+    let mut duplicate = write.clone();
+    duplicate.floor = rev;
+    let landed_rev = net.submit(follower, write).unwrap();
+    net.pump(20);
+    let (rev, _) = stored(&net, b"Pod/web").expect("pod stored");
+    assert_eq!(rev, landed_rev);
+    let req = (999, 3);
+    let env = Envelope {
+        from: follower,
+        to: leader,
+        body: Body::Forward {
+            req,
+            write: duplicate,
+        },
+    };
+    let out = net.members.get_mut(&leader).unwrap().receive(env).unwrap();
+    net.absorb(out);
+    let mut reply = None;
+    for _ in 0..100 {
+        if let Some(pos) = net
+            .queue
+            .iter()
+            .position(|env| matches!(&env.body, Body::Written { req: r, .. } if *r == req))
+        {
+            let env = net.queue.remove(pos);
+            if let Body::Written { result, .. } = env.body {
+                reply = Some(result);
+            }
+            break;
+        }
+        net.pump(1);
+    }
+    assert_eq!(reply, Some(Ok(landed_rev)), "duplicate copy resolution");
+    net.pump(20);
+    assert_eq!(stored(&net, b"Pod/web").unwrap().0, landed_rev);
+
+    // Honest status write lands.
+    let mut status = pod("web", None);
+    status.metadata.resource_version = rev;
+    status.spec.containers[0].image = "img2".into();
+    status.status.ready = true;
+    assert!(net
+        .submit(
+            follower,
+            Write::put_as(Verb::Status, status, alice(), 0).unwrap()
+        )
+        .is_ok());
+    net.pump(20);
+    let (rev, pod_bytes) = stored(&net, b"Pod/web").expect("pod stored");
+    let landed: Pod =
+        fleetr_api::types::from_json(std::str::from_utf8(&pod_bytes).unwrap()).unwrap();
+    assert!(landed.status.ready, "honest status write must land");
+
+    // Honest bind lands.
+    let (node_rev, _) = stored(&net, b"Node/agent-a").expect("node stored");
+    assert!(net
+        .submit(follower, two_key(Verb::Bind, rev, node_rev))
+        .is_ok());
+    net.pump(20);
+    let (rev, pod_bytes) = stored(&net, b"Pod/web").expect("pod stored");
+    let landed: Pod =
+        fleetr_api::types::from_json(std::str::from_utf8(&pod_bytes).unwrap()).unwrap();
+    assert_eq!(landed.spec.node_name.as_deref(), Some("agent-a"));
+
+    // Honest delete lands.
+    assert!(net
+        .submit(
+            follower,
+            Write::delete::<Pod>("web", rev, alice(), 0).unwrap()
+        )
+        .is_ok());
+    net.pump(20);
+    assert_eq!(stored(&net, b"Pod/web"), None, "honest delete must land");
+}
+
 // Follower HTTP layer (docs/rbac.md section 3): in Enforce mode a write
 // arriving at a replicated server is advisory-checked only — a stale-deny
 // follower snapshot must not deny a just-granted write before it reaches
