@@ -73,7 +73,7 @@
 //! runs the controllers); every other identity (`agent-a` in dev, with or without an
 //! `agent-` prefix) is [`Role::Agent`]. An empty identity has no access, configured or not,
 //! and with no map installed behaviour is exactly the defaults.
-//! Matrix (`authorize`):
+//! Default matrix (`authorize`):
 //!
 //! | | Admin | Node | Agent |
 //! |---|---|---|---|
@@ -101,10 +101,18 @@
 //! It never watches, deletes or time-travels. Authorization is enforced on the HTTP layer
 //! only: the local (non-HTTP) [`Api`] is called by in-process code, which is trusted.
 //!
-//! shortcut: the verb matrix in `authorize` is still hard-coded (the identity-to-role
-//! mapping is server configuration, see above). Make the matrix configuration when a
-//! deployment needs other verbs per role; full RBAC (bindings as resources, per-object
-//! rules, the policy path below) remains the way to express finer grants.
+//! The verb matrix itself is server configuration too (fleetr-api#137): the host may
+//! install a [`VerbMatrix`] with [`Server::set_verb_matrix`], granting or denying a
+//! whole verb ([`MatrixVerb`]: read, history, watch, plan, audit, metrics, logs,
+//! bind, create, update, status, delete, health) per role. The default matrix is
+//! exactly the table above, so with nothing installed decisions are unchanged. A
+//! granted verb is necessary, not sufficient: the kind and self-scope guardrails
+//! above still apply (an Agent granted `delete` may delete only its own Node/Lease;
+//! an Agent granted `history` still reads only its readable kinds). A matrix that
+//! would lock everyone out is rejected when constructed ([`VerbMatrix::new`],
+//! [`VerbMatrix::from_names`]), never silently applied. Full RBAC (bindings as
+//! resources, per-object rules, the policy path below) remains the way to express
+//! finer grants, and in [`RbacMode::Enforce`] it replaces this matrix entirely.
 //! An Agent's Pod status write is checked against the stored Pod: it lands only when
 //! `spec.node_name` is exactly the Agent identity, so a missing or unbound Pod is denied
 //! to Agents (fleetr-api#100). Likewise an Agent's spec-route update of its own Node
@@ -179,7 +187,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -493,6 +501,9 @@ pub struct Server {
     /// Host-installed identity-to-role overrides (fleetr-api#120); empty
     /// means the built-in [`role_of`] defaults for every identity.
     identity_roles: Mutex<BTreeMap<String, Role>>,
+    /// Host-installed verb matrix (fleetr-api#137); the default is the
+    /// matrix in the module docs.
+    verb_matrix: Mutex<VerbMatrix>,
     /// Accept failures recorded by `serve_with` (fleetr-api#127); shared
     /// state so [`Server::accept_errors`] can read it while serving.
     accept_errors: Mutex<AcceptErrorLog>,
@@ -566,7 +577,7 @@ fn status_of(e: &ClientError) -> StatusCode {
 }
 
 /// What a certificate identity may do; see the module docs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Admin,
     Node,
@@ -600,22 +611,279 @@ fn resolve_role(identity_roles: &BTreeMap<String, Role>, identity: &str) -> Opti
         .or_else(|| role_of(identity))
 }
 
+/// One coarse action the verb matrix ([`VerbMatrix`]) grants or denies a
+/// [`Role`]. A verb is necessary but not sufficient: the per-kind and
+/// self-scope guardrails in the module docs (which kinds a role reads,
+/// an Agent touching only its own Node/Lease and Pods bound to it, and so
+/// on) still apply on top of a granted verb, so granting `Delete` to
+/// `Agent` lets it delete its own Node/Lease, not arbitrary objects.
+/// Finer grants are full RBAC policy, not this matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MatrixVerb {
+    /// `GET /healthz`.
+    Health,
+    /// Latest-revision get/list.
+    Read,
+    /// `?rev=` / `?time=` reads.
+    History,
+    /// `GET /v1/watch`.
+    Watch,
+    /// `POST /v1/plan`.
+    Plan,
+    /// `POST /v1/audit`.
+    Audit,
+    /// `GET /v1/metrics`.
+    Metrics,
+    /// `GET /v1/Pod/{name}/logs`.
+    Logs,
+    /// `POST /v1/Pod/{name}/bind`.
+    Bind,
+    /// `POST /v1/{Kind}`.
+    Create,
+    /// `PUT /v1/{Kind}/{name}` (spec path).
+    Update,
+    /// `PUT /v1/{Kind}/{name}/status`.
+    Status,
+    /// `DELETE /v1/{Kind}/{name}`.
+    Delete,
+}
+
+impl MatrixVerb {
+    /// Every verb, in declaration order.
+    pub const ALL: [MatrixVerb; 13] = [
+        MatrixVerb::Health,
+        MatrixVerb::Read,
+        MatrixVerb::History,
+        MatrixVerb::Watch,
+        MatrixVerb::Plan,
+        MatrixVerb::Audit,
+        MatrixVerb::Metrics,
+        MatrixVerb::Logs,
+        MatrixVerb::Bind,
+        MatrixVerb::Create,
+        MatrixVerb::Update,
+        MatrixVerb::Status,
+        MatrixVerb::Delete,
+    ];
+
+    /// The configuration name of this verb (see [`VerbMatrix::from_names`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            MatrixVerb::Health => "health",
+            MatrixVerb::Read => "read",
+            MatrixVerb::History => "history",
+            MatrixVerb::Watch => "watch",
+            MatrixVerb::Plan => "plan",
+            MatrixVerb::Audit => "audit",
+            MatrixVerb::Metrics => "metrics",
+            MatrixVerb::Logs => "logs",
+            MatrixVerb::Bind => "bind",
+            MatrixVerb::Create => "create",
+            MatrixVerb::Update => "update",
+            MatrixVerb::Status => "status",
+            MatrixVerb::Delete => "delete",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<MatrixVerb> {
+        MatrixVerb::ALL.into_iter().find(|v| v.name() == name)
+    }
+}
+
+impl Role {
+    /// The configuration name of this role (see [`VerbMatrix::from_names`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Node => "node",
+            Role::Agent => "agent",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Role> {
+        [Role::Admin, Role::Node, Role::Agent]
+            .into_iter()
+            .find(|r| r.name() == name)
+    }
+}
+
+/// The role-to-verb matrix `authorize` enforces in
+/// [`RbacMode::LogOnly`] (fleetr-api#137), installed on a server with
+/// [`Server::set_verb_matrix`]. The [`Default`] is exactly the matrix in
+/// the module docs: `Admin` every verb, `Node` health/read/bind/create/
+/// update/status/delete, `Agent` health/read/create/update/status, with
+/// the kind and self-scope guardrails of the module docs applied on top
+/// of every granted verb. In [`RbacMode::Enforce`] the policy snapshot
+/// replaces this matrix, as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerbMatrix {
+    verbs: BTreeMap<Role, BTreeSet<MatrixVerb>>,
+}
+
+impl Default for VerbMatrix {
+    fn default() -> Self {
+        use MatrixVerb::*;
+        VerbMatrix {
+            verbs: BTreeMap::from([
+                (Role::Admin, MatrixVerb::ALL.into_iter().collect()),
+                (
+                    Role::Node,
+                    [Health, Read, Bind, Create, Update, Status, Delete]
+                        .into_iter()
+                        .collect(),
+                ),
+                (
+                    Role::Agent,
+                    [Health, Read, Create, Update, Status].into_iter().collect(),
+                ),
+            ]),
+        }
+    }
+}
+
+impl VerbMatrix {
+    /// A matrix from an explicit role-to-verbs map. Every role must be
+    /// present (a missing role would silently lock that role out; give
+    /// it an empty set to deny it deliberately), and a matrix granting
+    /// no verb to any role is rejected: it would lock everyone out.
+    /// One role may hold an empty set while others keep verbs.
+    pub fn new(verbs: BTreeMap<Role, BTreeSet<MatrixVerb>>) -> Result<VerbMatrix, String> {
+        for role in [Role::Admin, Role::Node, Role::Agent] {
+            if !verbs.contains_key(&role) {
+                return Err(format!(
+                    "verb matrix is missing role {:?}; give every role an entry (empty to deny it)",
+                    role.name()
+                ));
+            }
+        }
+        if verbs.values().all(|set| set.is_empty()) {
+            return Err(
+                "verb matrix grants no verbs to any role; it would lock everyone out".into(),
+            );
+        }
+        Ok(VerbMatrix { verbs })
+    }
+
+    /// A matrix parsed from configuration names, starting from the
+    /// [`Default`] matrix: each `(role, verbs)` entry replaces that
+    /// role's verb set wholesale (an empty list denies the role every
+    /// verb), and roles not named keep their default verbs. Role names
+    /// are `admin` / `node` / `agent`; verb names are
+    /// [`MatrixVerb::name`]. An unknown role or verb name, a repeated
+    /// role, or a result granting no verb to any role is an error,
+    /// never silently applied.
+    pub fn from_names<'a>(
+        entries: impl IntoIterator<Item = (&'a str, &'a [&'a str])>,
+    ) -> Result<VerbMatrix, String> {
+        let mut verbs = VerbMatrix::default().verbs;
+        let mut seen = BTreeSet::new();
+        for (role_name, verb_names) in entries {
+            let role = Role::from_name(role_name).ok_or_else(|| {
+                format!("unknown role {role_name:?} in verb matrix (want admin, node or agent)")
+            })?;
+            if !seen.insert(role) {
+                return Err(format!("role {role_name:?} given twice in verb matrix"));
+            }
+            let mut set = BTreeSet::new();
+            for verb_name in verb_names {
+                let verb = MatrixVerb::from_name(verb_name).ok_or_else(|| {
+                    format!(
+                        "unknown verb {verb_name:?} for role {role_name:?} in verb matrix (want one of: {})",
+                        MatrixVerb::ALL
+                            .iter()
+                            .map(|v| v.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+                set.insert(verb);
+            }
+            verbs.insert(role, set);
+        }
+        VerbMatrix::new(verbs)
+    }
+
+    /// The verbs granted to `role`.
+    pub fn verbs(&self, role: Role) -> &BTreeSet<MatrixVerb> {
+        &self.verbs[&role]
+    }
+
+    /// Whether `role` is granted `verb` (before the kind/self-scope
+    /// guardrails of the module docs).
+    pub fn allows(&self, role: Role, verb: MatrixVerb) -> bool {
+        self.verbs[&role].contains(&verb)
+    }
+
+    /// This matrix with `verb` additionally granted to `role`.
+    pub fn grant(mut self, role: Role, verb: MatrixVerb) -> VerbMatrix {
+        self.verbs
+            .get_mut(&role)
+            .expect("every role present")
+            .insert(verb);
+        self
+    }
+
+    /// This matrix with `verb` no longer granted to `role`. Revoking
+    /// the last verb granted to any role is an error, as in
+    /// [`VerbMatrix::new`].
+    pub fn revoke(mut self, role: Role, verb: MatrixVerb) -> Result<VerbMatrix, String> {
+        self.verbs
+            .get_mut(&role)
+            .expect("every role present")
+            .remove(&verb);
+        VerbMatrix::new(self.verbs)
+    }
+}
+
 fn forbidden<T>(msg: String) -> Result<T, ClientError> {
     Err(ClientError::Forbidden(msg))
 }
 
 /// Checks `actor`, acting with the already-resolved `role` (configured
 /// map first, [`role_of`] defaults otherwise; see [`resolve_role`]),
-/// against the permission matrix of the module docs for one request.
-/// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status write
-/// (`None` when the Pod is missing or unbound); other routes ignore it.
-/// `node_spec_capacity_only` says a Node update's submitted spec differs
-/// from the stored Node's spec at most in `capacity` (`false` when another
-/// field differs or the Node is missing); only an Agent's update of its
-/// own Node consults it (fleetr-api#133, fleetr-api#135).
-/// Unroutable requests pass: the router answers them with a bad request.
+/// against the default verb matrix ([`VerbMatrix::default`]) for one
+/// request. The server path uses [`authorize_with_matrix`] with the
+/// host-installed matrix instead.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn authorize(
+    actor: &str,
+    role: Option<Role>,
+    method: &Method,
+    segs: &[&str],
+    query: &str,
+    body: &[u8],
+    pod_node_name: Option<&str>,
+    node_spec_capacity_only: bool,
+) -> Result<(), ClientError> {
+    authorize_with_matrix(
+        &VerbMatrix::default(),
+        actor,
+        role,
+        method,
+        segs,
+        query,
+        body,
+        pod_node_name,
+        node_spec_capacity_only,
+    )
+}
+
+/// [`authorize`] against a configured `matrix` (fleetr-api#137): a
+/// request needs its verb granted to the role and must pass the kind
+/// and self-scope guardrails of the module docs. With the default
+/// matrix the decisions are exactly the pre-configuration ones.
+/// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status
+/// write (`None` when the Pod is missing or unbound); other routes
+/// ignore it. `node_spec_capacity_only` says a Node update's submitted
+/// spec differs from the stored Node's spec at most in `capacity`
+/// (`false` when another field differs or the Node is missing); only an
+/// Agent's update of its own Node consults it (fleetr-api#133,
+/// fleetr-api#135). Unroutable requests pass: the router answers them
+/// with a bad request.
+#[allow(clippy::too_many_arguments)]
+fn authorize_with_matrix(
+    matrix: &VerbMatrix,
     actor: &str,
     role: Option<Role>,
     method: &Method,
@@ -628,22 +896,53 @@ fn authorize(
     let Some(role) = role else {
         return forbidden("the client certificate has no identity".into());
     };
-    if role == Role::Admin {
-        return Ok(());
-    }
     let who = format!("{role:?} identity {actor:?}");
+    let allows = |verb: MatrixVerb| matrix.allows(role, verb);
     match (method, segs) {
-        (&Method::GET, ["healthz"]) => Ok(()),
-        (&Method::POST, ["v1", "plan"]) | (&Method::GET, ["v1", "watch"]) => {
-            forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
+        (&Method::GET, ["healthz"]) => {
+            if allows(MatrixVerb::Health) {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not use {method} /healthz"))
+            }
         }
-        (&Method::POST, ["v1", "audit"]) => forbidden(format!("{who} may not read the audit log")),
-        (&Method::GET, ["v1", "metrics"]) => forbidden(format!("{who} may not read metrics")),
+        (&Method::POST, ["v1", "plan"]) => {
+            if allows(MatrixVerb::Plan) {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
+            }
+        }
+        (&Method::GET, ["v1", "watch"]) => {
+            if allows(MatrixVerb::Watch) {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not use {method} /{}", segs.join("/")))
+            }
+        }
+        (&Method::POST, ["v1", "audit"]) => {
+            if allows(MatrixVerb::Audit) {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not read the audit log"))
+            }
+        }
+        (&Method::GET, ["v1", "metrics"]) => {
+            if allows(MatrixVerb::Metrics) {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not read metrics"))
+            }
+        }
         (&Method::GET, ["v1", "Pod", name, "logs"]) => {
-            forbidden(format!("{who} may not read the logs of Pod {name}"))
+            if allows(MatrixVerb::Logs) {
+                Ok(())
+            } else {
+                forbidden(format!("{who} may not read the logs of Pod {name}"))
+            }
         }
         (&Method::POST, ["v1", "Pod", name, "bind"]) => {
-            if role == Role::Node {
+            if allows(MatrixVerb::Bind) {
                 Ok(())
             } else {
                 forbidden(format!("{who} may not bind Pod {name}"))
@@ -653,17 +952,18 @@ fn authorize(
             let Ok(kind) = parse_kind(kind) else {
                 return Ok(());
             };
-            let ok = match role {
+            let in_scope = match role {
+                Role::Admin => true,
                 Role::Node => matches!(
                     kind,
                     Kind::Pod | Kind::Node | Kind::Deployment | Kind::Service | Kind::Volume
                 ),
-                _ => {
+                Role::Agent => {
                     (kind == Kind::Pod && pod_node_name == Some(actor))
                         || (kind == Kind::Node && *name == actor)
                 }
             };
-            if ok {
+            if allows(MatrixVerb::Status) && in_scope {
                 Ok(())
             } else {
                 forbidden(format!(
@@ -680,11 +980,18 @@ fn authorize(
                 matches!(kind, Kind::Node | Kind::Lease) && n.is_some_and(|n| n == actor)
             };
             let ok = if m == Method::GET {
-                if query_param(query, "rev").is_some() || query_param(query, "time").is_some() {
+                let history =
+                    query_param(query, "rev").is_some() || query_param(query, "time").is_some();
+                if history && !allows(MatrixVerb::History) {
                     return forbidden(format!("{who} may not read past revisions"));
                 }
-                role == Role::Node
-                    || matches!(
+                (if history {
+                    allows(MatrixVerb::History)
+                } else {
+                    allows(MatrixVerb::Read)
+                }) && match role {
+                    Role::Admin | Role::Node => true,
+                    Role::Agent => matches!(
                         kind,
                         Kind::Node
                             | Kind::Pod
@@ -692,29 +999,42 @@ fn authorize(
                             | Kind::Service
                             | Kind::Ingress
                             | Kind::Lease
-                    )
+                    ),
+                }
             } else if m == Method::POST && name.is_none() {
-                match role {
-                    Role::Node => kind == Kind::Pod,
-                    _ => {
-                        let created = serde_json::from_slice::<serde_json::Value>(body).ok();
-                        let created = created
-                            .as_ref()
-                            .and_then(|v| v["metadata"]["name"].as_str());
-                        own(created)
+                allows(MatrixVerb::Create)
+                    && match role {
+                        Role::Admin => true,
+                        Role::Node => kind == Kind::Pod,
+                        Role::Agent => {
+                            let created = serde_json::from_slice::<serde_json::Value>(body).ok();
+                            let created = created
+                                .as_ref()
+                                .and_then(|v| v["metadata"]["name"].as_str());
+                            own(created)
+                        }
                     }
-                }
             } else if m == Method::PUT && name.is_some() {
-                match role {
-                    Role::Node => matches!(kind, Kind::Pod | Kind::Node),
-                    // An Agent registers its Node by creating it, then may
-                    // only rewrite it with at most `capacity` changed;
-                    // changing `unschedulable` after registration is
-                    // denied (fleetr-api#133, fleetr-api#135).
-                    _ => own(name) && (kind != Kind::Node || node_spec_capacity_only),
-                }
+                allows(MatrixVerb::Update)
+                    && match role {
+                        Role::Admin => true,
+                        Role::Node => matches!(kind, Kind::Pod | Kind::Node),
+                        // An Agent registers its Node by creating it, then may
+                        // only rewrite it with at most `capacity` changed;
+                        // changing `unschedulable` after registration is
+                        // denied (fleetr-api#133, fleetr-api#135).
+                        Role::Agent => own(name) && (kind != Kind::Node || node_spec_capacity_only),
+                    }
             } else if m == Method::DELETE && name.is_some() {
-                role == Role::Node && kind == Kind::Pod
+                allows(MatrixVerb::Delete)
+                    && match role {
+                        Role::Admin => true,
+                        Role::Node => kind == Kind::Pod,
+                        // Only reachable when configuration grants Agent
+                        // `delete` (the default matrix does not): its own
+                        // Node/Lease, the same self-scope as create/update.
+                        Role::Agent => own(name),
+                    }
             } else {
                 // Not a route: let the router answer it.
                 true
@@ -1004,6 +1324,7 @@ impl Server {
             metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
             identity_roles: Mutex::new(BTreeMap::new()),
+            verb_matrix: Mutex::new(VerbMatrix::default()),
             accept_errors: Mutex::new(AcceptErrorLog::default()),
         })
     }
@@ -1029,6 +1350,7 @@ impl Server {
             metrics_fetcher: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
             identity_roles: Mutex::new(BTreeMap::new()),
+            verb_matrix: Mutex::new(VerbMatrix::default()),
             accept_errors: Mutex::new(AcceptErrorLog::default()),
         })
     }
@@ -1059,14 +1381,36 @@ impl Server {
     /// (this can rename `admin`, demote it, or add another agent identity);
     /// identities the map does not name keep the [`role_of`] defaults, and
     /// an empty identity never gets access. The map decides the coarse
-    /// matrix role only: the verb matrix stays hard-coded, and in
-    /// [`RbacMode::Enforce`] the policy snapshot, not this map, decides
-    /// access (full RBAC is the policy path).
+    /// matrix role only: which verbs a role holds is the verb matrix
+    /// ([`Server::set_verb_matrix`]), and in [`RbacMode::Enforce`] the
+    /// policy snapshot, not this map, decides access (full RBAC is the
+    /// policy path).
     pub fn set_identity_roles(&self, roles: BTreeMap<String, Role>) {
         *self
             .identity_roles
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = roles;
+    }
+
+    /// Install the verb matrix (fleetr-api#137), replacing any earlier
+    /// one; installing [`VerbMatrix::default`] restores the module-docs
+    /// table. The matrix is the authority in [`RbacMode::LogOnly`]; in
+    /// [`RbacMode::Enforce`] the policy snapshot replaces it. Invalid
+    /// matrices (missing role, unknown names, locking everyone out)
+    /// are rejected by [`VerbMatrix::new`] / [`VerbMatrix::from_names`]
+    /// at construction, so a matrix that reaches this setter is always
+    /// applicable. Kind and self-scope guardrails still apply on top
+    /// of a granted verb (see [`MatrixVerb`]).
+    pub fn set_verb_matrix(&self, matrix: VerbMatrix) {
+        *self.verb_matrix.lock().unwrap_or_else(|e| e.into_inner()) = matrix;
+    }
+
+    /// The installed verb matrix (a clone; it is three small sets).
+    fn verb_matrix(&self) -> VerbMatrix {
+        self.verb_matrix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The role `actor` acts with on this server: configured map first,
@@ -1964,7 +2308,7 @@ impl Server {
     }
 
     /// The authorization choke point: RBAC evaluation plus, in log-only
-    /// mode, the hard-coded matrix as the authority.
+    /// mode, the configured verb matrix as the authority.
     fn authorize_request(
         &self,
         actor: &str,
@@ -1978,6 +2322,27 @@ impl Server {
         }
         self.flush_denials();
         self.refresh_rbac();
+        // Health has no RBAC policy verb (`policy_request` returns
+        // `None` for it), so the configured matrix is checked here
+        // directly in log-only mode; in enforce mode the policy path
+        // replaces the matrix and health stays exempt, as before.
+        if method == Method::GET && segs == ["healthz"] {
+            let mode = self.rbac.lock().unwrap_or_else(|e| e.into_inner()).mode;
+            return match mode {
+                RbacMode::Enforce => Ok(()),
+                RbacMode::LogOnly => authorize_with_matrix(
+                    &self.verb_matrix(),
+                    actor,
+                    self.role(actor),
+                    method,
+                    segs,
+                    query,
+                    body,
+                    None,
+                    false,
+                ),
+            };
+        }
         let Some(request) = policy_request(
             actor,
             method,
@@ -2039,7 +2404,8 @@ impl Server {
         }
         match mode {
             RbacMode::Enforce => Ok(()),
-            RbacMode::LogOnly => authorize(
+            RbacMode::LogOnly => authorize_with_matrix(
+                &self.verb_matrix(),
                 actor,
                 self.role(actor),
                 method,
@@ -3550,6 +3916,169 @@ mod role_tests {
             "",
             r#"{"metadata":{"name":"agent-a"}}"#
         ));
+    }
+
+    #[test]
+    fn default_verb_matrix_is_the_old_hard_coded_matrix() {
+        use MatrixVerb::*;
+        let matrix = VerbMatrix::default();
+        // The exact verb sets of the pre-configuration matrix: Admin
+        // everything, Node the controller verbs, Agent the agent verbs.
+        assert_eq!(
+            matrix.verbs(Role::Admin),
+            &MatrixVerb::ALL.into_iter().collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            matrix.verbs(Role::Node),
+            &[Health, Read, Bind, Create, Update, Status, Delete]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(
+            matrix.verbs(Role::Agent),
+            &[Health, Read, Create, Update, Status]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+        // And the decisions: one route per verb the default denies to
+        // Node/Agent, allowed to Admin, through the default `authorize`.
+        let ok = |who: &str, m: &Method, segs: &[&str], q: &str| {
+            authorize(who, role_of(who), m, segs, q, b"{}", None, false).is_ok()
+        };
+        for (m, segs, q) in [
+            (&Method::POST, &["v1", "plan"][..], ""),
+            (&Method::GET, &["v1", "watch"][..], ""),
+            (&Method::POST, &["v1", "audit"][..], ""),
+            (&Method::GET, &["v1", "metrics"][..], ""),
+            (&Method::GET, &["v1", "Pod", "p", "logs"][..], ""),
+            (&Method::GET, &["v1", "Pod"][..], "rev=3"),
+        ] {
+            assert!(ok("admin", m, segs, q), "admin {m} {segs:?}");
+            assert!(!ok("node-1", m, segs, q), "node {m} {segs:?}");
+            assert!(!ok("agent-a", m, segs, q), "agent {m} {segs:?}");
+        }
+        // Bind and Pod delete are Node (and Admin) verbs, never Agent.
+        for (m, segs) in [
+            (&Method::POST, &["v1", "Pod", "p", "bind"][..]),
+            (&Method::DELETE, &["v1", "Pod", "p"][..]),
+        ] {
+            assert!(ok("admin", m, segs, ""));
+            assert!(ok("node-1", m, segs, ""));
+            assert!(!ok("agent-a", m, segs, ""));
+        }
+    }
+
+    #[test]
+    fn configured_verb_matrix_grants_and_denies_both_ways() {
+        // Grant: Agent gains `audit` and `delete` (verbs the default
+        // denies it); deny: Node loses `delete` and Admin loses
+        // `audit` (verbs the default grants them), so Admin is not a
+        // bypass around a configured matrix.
+        let matrix = VerbMatrix::default()
+            .grant(Role::Agent, MatrixVerb::Audit)
+            .grant(Role::Agent, MatrixVerb::Delete)
+            .revoke(Role::Node, MatrixVerb::Delete)
+            .unwrap()
+            .revoke(Role::Admin, MatrixVerb::Audit)
+            .unwrap();
+        let ok = |who: &str, m: &Method, segs: &[&str]| {
+            authorize_with_matrix(&matrix, who, role_of(who), m, segs, "", b"{}", None, false)
+                .is_ok()
+        };
+        assert!(ok("agent-a", &Method::POST, &["v1", "audit"]));
+        assert!(!ok("admin", &Method::POST, &["v1", "audit"]));
+        assert!(!ok("node-1", &Method::DELETE, &["v1", "Pod", "p"]));
+        // A granted verb keeps its self-scope guardrail: the Agent may
+        // delete its own Lease, not another identity's, and not a Pod.
+        assert!(ok("agent-a", &Method::DELETE, &["v1", "Lease", "agent-a"]));
+        assert!(!ok("agent-a", &Method::DELETE, &["v1", "Lease", "agent-b"]));
+        assert!(!ok("agent-a", &Method::DELETE, &["v1", "Pod", "p"]));
+        // Untouched verbs keep their default decisions.
+        assert!(ok("agent-a", &Method::GET, &["v1", "Pod"]));
+        assert!(!ok("agent-a", &Method::GET, &["v1", "metrics"]));
+
+        // End to end through the server: installing the matrix flips
+        // the Agent audit decision, restoring the default flips it back.
+        let server = Server::new(Api::new());
+        let audit = |who: &str| {
+            server
+                .authorize_request(who, &Method::POST, &["v1", "audit"], "", b"{}")
+                .is_ok()
+        };
+        assert!(!audit("agent-a"));
+        server.set_verb_matrix(matrix);
+        assert!(audit("agent-a"), "configured grant must reach authorize");
+        assert!(!audit("admin"), "configured deny must reach authorize");
+        // The `health` verb is enforced on the server path too, not
+        // only in `authorize`: revoking it denies the probe route.
+        let health = |who: &str| {
+            server
+                .authorize_request(who, &Method::GET, &["healthz"], "", b"")
+                .is_ok()
+        };
+        assert!(health("agent-a"));
+        server.set_verb_matrix(
+            VerbMatrix::default()
+                .revoke(Role::Agent, MatrixVerb::Health)
+                .unwrap(),
+        );
+        assert!(!health("agent-a"));
+        assert!(health("admin"));
+        server.set_verb_matrix(VerbMatrix::default());
+        assert!(health("agent-a"));
+        assert!(!audit("agent-a"));
+        assert!(audit("admin"));
+    }
+
+    #[test]
+    fn invalid_verb_matrix_is_rejected_at_construction() {
+        // Missing a role would silently lock that role out.
+        let err = VerbMatrix::new(BTreeMap::from([(Role::Admin, BTreeSet::new())])).unwrap_err();
+        assert!(err.contains("missing role"), "{err}");
+        // Granting nothing to anyone locks everyone out.
+        let err = VerbMatrix::new(BTreeMap::from([
+            (Role::Admin, BTreeSet::new()),
+            (Role::Node, BTreeSet::new()),
+            (Role::Agent, BTreeSet::new()),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("lock everyone out"), "{err}");
+        // One empty role is a deliberate deny, allowed while others
+        // keep verbs; revoking the last verb overall is not.
+        let only_agent_read = VerbMatrix::new(BTreeMap::from([
+            (Role::Admin, BTreeSet::new()),
+            (Role::Node, BTreeSet::new()),
+            (Role::Agent, BTreeSet::from([MatrixVerb::Read])),
+        ]))
+        .unwrap();
+        assert!(only_agent_read
+            .revoke(Role::Agent, MatrixVerb::Read)
+            .is_err());
+        // Names: unknown role, unknown verb and a repeated role are
+        // errors naming the offender, never silently applied.
+        let err = VerbMatrix::from_names([("root", &["read"][..])]).unwrap_err();
+        assert!(err.contains("unknown role"), "{err}");
+        let err = VerbMatrix::from_names([("agent", &["reed"][..])]).unwrap_err();
+        assert!(err.contains("unknown verb"), "{err}");
+        let err = VerbMatrix::from_names([("agent", &["read"][..]), ("agent", &["audit"][..])])
+            .unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+        // Emptying every role by name is the lockout again.
+        assert!(VerbMatrix::from_names([
+            ("admin", &[][..]),
+            ("node", &[][..]),
+            ("agent", &[][..]),
+        ])
+        .is_err());
+        // A named entry replaces that role wholesale; unnamed roles
+        // keep their defaults.
+        let matrix = VerbMatrix::from_names([("agent", &["read", "audit"][..])]).unwrap();
+        assert!(matrix.allows(Role::Agent, MatrixVerb::Audit));
+        assert!(!matrix.allows(Role::Agent, MatrixVerb::Create));
+        assert_eq!(
+            matrix.verbs(Role::Node),
+            VerbMatrix::default().verbs(Role::Node)
+        );
     }
 
     #[test]
