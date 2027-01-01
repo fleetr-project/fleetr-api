@@ -29,7 +29,7 @@
 //! |------|---------------|---------------------------|--------------|
 //! | Node | `spec` | `status.{ready,logAddress}` | `resourceVersion`, `createRevision`, `uid`, `status.podCidr` (Admin/Node-role status writes only) |
 //! | Pod | `spec`, except `nodeName` | `status.{phase,ready,podIp}` | `resourceVersion`, `createRevision`, `uid`, `spec.nodeName` (only through [`Api::bind`]) |
-//! | Deployment | `spec`, except `selector` after create | `status.{replicas,readyReplicas}` | `resourceVersion`, `createRevision`, `uid` |
+//! | Deployment | `spec`, except `selector` after create | `status` (replica counts, scale-to-zero state, `rollback`) | `resourceVersion`, `createRevision`, `uid` |
 //! | Service | `spec` | `status.endpoints` | `resourceVersion`, `createRevision`, `uid`, `status.clusterIp` (Admin/Node-role status writes only) |
 //! | Volume | `spec` | `status.{ready,replicas}` | `resourceVersion`, `createRevision`, `uid` |
 //! | Ingress, Lease, VolumeClaim, Role, Binding | `spec` | none (spec-only) | `resourceVersion`, `createRevision`, `uid` |

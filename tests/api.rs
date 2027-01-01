@@ -1201,7 +1201,9 @@ fn check_audit_rejects_empty_actor_and_accepts_named() {
 mod ownership {
     //! Field ownership: spec writes keep status, status writes keep spec (fleetr-api#43).
     use super::*;
-    use fleetr_api::types::{Deployment, DeploymentSpec, PodPhase, PodTemplate};
+    use fleetr_api::types::{
+        Deployment, DeploymentRollbackStatus, DeploymentSpec, PodPhase, PodTemplate,
+    };
 
     fn running(mut p: Pod) -> Pod {
         p.status.phase = PodPhase::Running;
@@ -1293,6 +1295,48 @@ mod ownership {
         let after = api.update(spec, who("alice")).unwrap();
         assert_eq!(after.status, synced, "stored status is carried over");
         assert_eq!(api.get::<Volume>("data", None).unwrap(), after);
+    }
+
+    #[test]
+    fn deployment_rollback_status_is_controller_owned() {
+        // fleetr-api#149: a spec-route write can neither forge nor
+        // erase the persisted rollback state; only the status path
+        // sets it, and a later spec write keeps it.
+        let mut api = Api::new();
+        let mut forged = deployment("web");
+        let rollback = DeploymentRollbackStatus {
+            template: forged.spec.template.clone(),
+            revision: 42,
+            state_revision: Some(42),
+            breach_times_ms: vec![1_000, 2_000],
+            decided: true,
+            ..Default::default()
+        };
+        forged.status.rollback = Some(rollback.clone());
+        let created = api.create(forged, who("mallory")).unwrap();
+        assert_eq!(created.status.rollback, None);
+
+        let mut spec = created.clone();
+        spec.status.rollback = Some(rollback.clone());
+        spec.spec.replicas = 2;
+        let after = api.update(spec, who("mallory")).unwrap();
+        assert_eq!(after.status.rollback, None);
+
+        let mut report = after.clone();
+        report.status.rollback = Some(rollback.clone());
+        let reported = api.update_status(report, who("ctrl")).unwrap();
+        assert_eq!(reported.status.rollback, Some(rollback.clone()));
+
+        let mut spec = reported.clone();
+        spec.status = Default::default();
+        spec.spec.replicas = 3;
+        let after = api.update(spec, who("alice")).unwrap();
+        assert_eq!(
+            after.status.rollback,
+            Some(rollback),
+            "stored rollback state is carried over"
+        );
+        assert_eq!(api.get::<Deployment>("web", None).unwrap(), after);
     }
 
     #[test]
