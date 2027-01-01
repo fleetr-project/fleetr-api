@@ -5,11 +5,12 @@ use fleetr_api::http::{
     At, AuditFilter, Client, ClientError, LogQuery, Plan, PlanRequest, PlannedBind, PlannedPod,
     Planner, ServeLimits, Server, Snapshot, WatchStream,
 };
+use fleetr_api::pod_csr::PodCsrIssuer;
 use fleetr_api::types::{
     Container, Deployment, DeploymentSpec, Kind, Lease, LeaseSpec, Node, ObjectMeta, Pod, PodSpec,
     PodTemplate, Resources,
 };
-use fleetr_pki::{client_config, server_config, Ca, Leaf};
+use fleetr_pki::{client_config, server_config, Ca, Leaf, PodIdentity, Trust};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2151,4 +2152,140 @@ async fn request_metrics_count_by_template_including_denials_and_unmatched() {
     assert_eq!(snap.routes.len(), 4, "bounded by templates: {names:?}");
 
     assert_eq!(snap, c.server.request_metrics(), "stable with no traffic");
+}
+
+/// A CSR (PEM) for a fresh key requesting `cn`; the requested identity
+/// must be ignored by the issuer.
+fn csr_pem(cn: &str) -> String {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    params.serialize_request(&key).unwrap().pem().unwrap()
+}
+
+#[tokio::test]
+async fn pod_csr_issues_leaf_only_to_the_bound_agent() {
+    let c = start().await;
+    let admin = c.client("admin");
+    let mut bound = pod("web", "img");
+    bound.spec.node_name = Some("agent-a".into());
+    let created = admin.create(&bound, None).await.unwrap();
+    let rev = created.metadata.create_revision;
+    assert!(rev > 0);
+    let identity = PodIdentity::new("web", rev).unwrap();
+    let agent_a = c.client("agent-a");
+
+    // No issuer installed: Unavailable, even for the bound agent.
+    let err = agent_a
+        .pod_csr("web", rev, &csr_pem("pod.web.r1"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("no Pod CSR issuer")),
+        "{err:?}"
+    );
+
+    // Install an issuer on its own CA; leaves verify under it.
+    let now = SystemTime::now();
+    let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+    c.server.set_pod_csr_issuer(Arc::new(PodCsrIssuer::new(ca)));
+
+    // Wrong Node, admin and Node-role identities are denied and
+    // issue nothing; a missing Pod is denied at authorization (the
+    // self-scope matches no agent), as for Pod status.
+    for who in ["agent-b", "admin", "node-1"] {
+        let err = c
+            .client(who)
+            .pod_csr("web", rev, &csr_pem("pod.web.r1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Forbidden(_)), "{who}: {err:?}");
+    }
+    let err = agent_a
+        .pod_csr("ghost", rev, &csr_pem("pod.ghost.r1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Forbidden(_)), "{err:?}");
+    // A stale incarnation claim by the bound agent is denied, and a
+    // malformed PEM body is a bad request. Neither issues anything.
+    let err = agent_a
+        .pod_csr("web", rev + 99, &csr_pem("pod.web.r1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Forbidden(_)), "{err:?}");
+    let err = agent_a.pod_csr("web", rev, "not pem").await.unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err:?}");
+    assert!(c.server.pod_csr_issued_serials(&identity).is_empty());
+
+    // The stale-incarnation denial that reached the issuer core is
+    // denial-audited under the pod-csr verb.
+    c.server.flush_denial_audit();
+    let entries = admin.audit(&AuditFilter::default()).await.unwrap();
+    let denial = entries
+        .iter()
+        .filter_map(|e| e.denial.as_ref().map(|d| (e, d)))
+        .find(|(_, d)| d.verb == "pod-csr")
+        .expect("pod-csr denial recorded");
+    assert_eq!(denial.0.actor, "agent-a");
+    assert_eq!(denial.1.kind.as_deref(), Some("Pod"));
+    assert_eq!(denial.1.name.as_deref(), Some("web"));
+    assert_eq!(denial.1.reason, "stale pod incarnation");
+
+    // Happy path: the CSR asks for another Pod, the leaf names the
+    // authorized incarnation, verifies as it, and its serial is the
+    // one recorded for revocation.
+    let before_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let resp = agent_a
+        .pod_csr("web", rev, &csr_pem("pod.evil.r1"))
+        .await
+        .unwrap();
+    assert_eq!(resp.identity, identity.to_string());
+    assert_eq!(resp.serial.len(), 32);
+    assert!(resp.serial.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        resp.not_after_ms >= before_ms + 3_590_000 && resp.not_after_ms <= before_ms + 3_610_000,
+        "one-hour validity: {} vs {before_ms}",
+        resp.not_after_ms
+    );
+    let cert = pem::parse(&resp.cert_pem).unwrap();
+    assert_eq!(cert.tag(), "CERTIFICATE");
+    let cert = rustls::pki_types::CertificateDer::from(cert.contents().to_vec());
+    assert_eq!(fleetr_pki::pod_identity_of(&cert).unwrap(), identity);
+    trust
+        .verify_pod_server(&cert, &identity, SystemTime::now())
+        .unwrap();
+    let serial = u128::from_str_radix(&resp.serial, 16).unwrap();
+    assert_eq!(c.server.pod_csr_issued_serials(&identity), vec![serial]);
+
+    // Enforce mode: the seeded policy grants the bound agent, denies
+    // the wrong agent, and break-glass `admin` passes policy only to
+    // be refused by the issuer core as a non-agent identity.
+    c.server.set_rbac(
+        fleetr_api::http::RbacMode::Enforce,
+        fleetr_api::policy::PolicySnapshot::Ready {
+            revision: 1,
+            policy: fleetr_api::policy::seeded_policy(),
+        },
+    );
+    for who in ["agent-b", "admin", "node-1"] {
+        let err = c
+            .client(who)
+            .pod_csr("web", rev, &csr_pem("pod.web.r1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Forbidden(_)), "{who}: {err:?}");
+    }
+    let resp = agent_a
+        .pod_csr("web", rev, &csr_pem("pod.web.r1"))
+        .await
+        .unwrap();
+    assert_eq!(resp.identity, identity.to_string());
+    assert_eq!(c.server.pod_csr_issued_serials(&identity).len(), 2);
 }

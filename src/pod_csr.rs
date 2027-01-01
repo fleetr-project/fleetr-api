@@ -1,0 +1,450 @@
+//! Pod leaf issuance core (fleetr-api#153): authorize a Pod CSR from an
+//! agent identity and sign it with the built-in CA.
+//!
+//! This is child 3 of the Pod mTLS design (`docs/pod-mtls.md` in
+//! fleetr-pki): the agent generates the Pod's key pair on the Node the
+//! Pod is bound to and sends a CSR; this core checks the Pod exists, is
+//! bound to the requesting Node, and is still the incarnation the agent
+//! claims (`metadata.create_revision`), then signs via
+//! [`Ca::sign_pod_csr`], which ignores whatever identity the CSR
+//! requested and stamps the authorized [`PodIdentity`]. The issued
+//! serial is recorded per Pod incarnation so revocation can find it.
+//! The HTTP route is `POST /v1/Pod/{name}/csr` (see [`crate::http`]);
+//! RBAC (`pod-csr` verb, [`crate::policy`]) decides who may ask, and
+//! this core re-checks the binding and incarnation at signing time, so
+//! neither layer alone can mint a leaf for another Node's Pod.
+//!
+//! shortcut: the issued-serial registry is in memory on the issuing
+//! member only. It is not persisted or replicated, and revocation
+//! distribution to agents/Pods is a later child; the one-hour leaf
+//! validity ([`POD_LEAF_VALIDITY`]) bounds what a lost registry can
+//! leave unrevoked. The host does not install an issuer yet
+//! ([`crate::http::Server::set_pod_csr_issuer`]), so no Pod leaf is
+//! issued for real traffic until the agent-injection child enables it
+//! (the precondition in `docs/pod-mtls.md`: no Pod networking, no
+//! leaves).
+
+use crate::types::Pod;
+use fleetr_pki::{Ca, PodIdentity, PodLeafCert};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+/// Pod leaf validity: one hour, clamped to the CA's remaining validity
+/// by [`Ca::sign_pod_csr`] (`docs/pod-mtls.md`, "Lifetime and
+/// renewal"). The agent renews at two thirds of the leaf's life; short
+/// validity is the bound that makes revocation best-effort acceptable.
+pub const POD_LEAF_VALIDITY: Duration = Duration::from_secs(3600);
+
+/// One leaf this issuer minted, recorded so revocation can find the
+/// serials issued for a Pod incarnation (on Pod deletion, or for the
+/// old Node's leaf on reschedule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedPodLeaf {
+    /// The leaf's serial; the name used to revoke it.
+    pub serial: u128,
+    /// The agent identity (Node name) the leaf was issued to.
+    pub node: String,
+    /// When the leaf expires; records are pruned once past this.
+    pub not_after: SystemTime,
+}
+
+/// Why a Pod CSR was not signed. The denial variants are refused
+/// before any signing and issue nothing; the HTTP layer maps them to
+/// 403 (404 for [`PodCsrError::PodNotFound`]), [`PodCsrError::BadCsr`]
+/// to 400, and [`PodCsrError::Signing`] to 503.
+#[derive(Debug)]
+pub enum PodCsrError {
+    /// The requester is not an agent identity. Only the agent of the
+    /// Node a Pod is bound to may hold its leaf: not `admin`, not a
+    /// Node-role (server member) identity, whatever RBAC granted.
+    NotAgent,
+    /// No such Pod in the store the issuer checked against.
+    PodNotFound,
+    /// The Pod is bound to another Node (`Some`), or not bound yet
+    /// (`None`); either way the requester does not run it.
+    WrongNode { bound: Option<String> },
+    /// The claimed create revision is not the stored Pod's: the Pod
+    /// was deleted and re-created (or the claim is otherwise stale),
+    /// so a leaf would name an incarnation that no longer exists.
+    StaleIncarnation { claimed: u64, current: u64 },
+    /// The CSR itself is unacceptable: malformed, a bad
+    /// proof-of-possession signature, or an unsupported key algorithm
+    /// (see [`Ca::sign_pod_csr`]).
+    BadCsr(fleetr_pki::Error),
+    /// Signing failed for a reason that is not the requester's fault,
+    /// e.g. the CA has expired.
+    Signing(fleetr_pki::Error),
+}
+
+impl PodCsrError {
+    /// True for the authorization denials (not-agent, missing Pod,
+    /// wrong Node, stale incarnation), as opposed to a bad CSR or a
+    /// signing failure.
+    pub fn is_denial(&self) -> bool {
+        matches!(
+            self,
+            PodCsrError::NotAgent
+                | PodCsrError::PodNotFound
+                | PodCsrError::WrongNode { .. }
+                | PodCsrError::StaleIncarnation { .. }
+        )
+    }
+
+    /// The stable denial-audit reason text for a denial, `None` for a
+    /// bad CSR or signing failure.
+    pub fn denial_reason(&self) -> Option<&'static str> {
+        match self {
+            PodCsrError::NotAgent => Some("non-agent identity"),
+            PodCsrError::PodNotFound => Some("pod not found"),
+            PodCsrError::WrongNode { .. } => Some("pod bound to another node"),
+            PodCsrError::StaleIncarnation { .. } => Some("stale pod incarnation"),
+            PodCsrError::BadCsr(_) | PodCsrError::Signing(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for PodCsrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PodCsrError::NotAgent => {
+                write!(f, "only an agent identity may request a Pod leaf")
+            }
+            PodCsrError::PodNotFound => write!(f, "no such Pod"),
+            PodCsrError::WrongNode { bound: Some(node) } => {
+                write!(f, "Pod is bound to Node {node:?}, not the requesting agent")
+            }
+            PodCsrError::WrongNode { bound: None } => {
+                write!(f, "Pod is not bound to a Node yet")
+            }
+            PodCsrError::StaleIncarnation { claimed, current } => write!(
+                f,
+                "claimed create revision {claimed} is not the Pod's current \
+                 incarnation (create revision {current})"
+            ),
+            PodCsrError::BadCsr(e) => write!(f, "bad certificate signing request: {e}"),
+            PodCsrError::Signing(e) => write!(f, "signing the Pod leaf failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PodCsrError {}
+
+/// The Pod CSR issuer one API member holds: the CA plus the registry
+/// of serials it has issued, per Pod incarnation. Sans-IO apart from
+/// the CA signing itself: the caller supplies the stored Pod, the
+/// requester's identity and role, and the clock.
+pub struct PodCsrIssuer {
+    ca: Ca,
+    issued: Mutex<BTreeMap<PodIdentity, Vec<IssuedPodLeaf>>>,
+}
+
+impl PodCsrIssuer {
+    pub fn new(ca: Ca) -> PodCsrIssuer {
+        PodCsrIssuer {
+            ca,
+            issued: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Authorize and sign one Pod CSR (DER-encoded PKCS#10).
+    ///
+    /// `requester` is the authenticated certificate identity and
+    /// `is_agent` whether it acts with the agent role; `pod` is the
+    /// stored Pod the CSR names (`None` when it does not exist) and
+    /// `claimed_create_revision` the incarnation the agent claims to
+    /// run. Every denial is decided before signing and records
+    /// nothing: a non-agent identity, a missing Pod, a Pod bound to
+    /// another Node (or unbound), and a stale incarnation claim are
+    /// all refused. On success the leaf names exactly
+    /// `pod.<name>.r<create_revision>` whatever the CSR requested, is
+    /// valid for [`POD_LEAF_VALIDITY`] from `now` (clamped to the
+    /// CA), and its serial is recorded under that incarnation before
+    /// the leaf is returned.
+    ///
+    /// Expired registry records are pruned on every call, so the
+    /// registry holds only leaves that could still be presented.
+    /// shortcut: no per-incarnation cap or rate limit; an agent
+    /// renewing normally holds two or three unexpired records, and a
+    /// buggy agent spamming CSRs for its own Pod grows its own entry
+    /// until they expire an hour later. Add a cap with the revocation
+    /// child if that matters.
+    pub fn issue(
+        &self,
+        requester: &str,
+        is_agent: bool,
+        pod: Option<&Pod>,
+        claimed_create_revision: u64,
+        csr_der: &[u8],
+        now: SystemTime,
+    ) -> Result<PodLeafCert, PodCsrError> {
+        self.prune(now);
+        if !is_agent || requester.is_empty() {
+            return Err(PodCsrError::NotAgent);
+        }
+        let Some(pod) = pod else {
+            return Err(PodCsrError::PodNotFound);
+        };
+        if pod.spec.node_name.as_deref() != Some(requester) {
+            return Err(PodCsrError::WrongNode {
+                bound: pod.spec.node_name.clone(),
+            });
+        }
+        let current = pod.metadata.create_revision;
+        if claimed_create_revision != current {
+            return Err(PodCsrError::StaleIncarnation {
+                claimed: claimed_create_revision,
+                current,
+            });
+        }
+        let identity =
+            PodIdentity::new(pod.metadata.name.clone(), current).map_err(PodCsrError::Signing)?;
+        let leaf = self
+            .ca
+            .sign_pod_csr(csr_der, &identity, now, POD_LEAF_VALIDITY)
+            .map_err(|e| match e {
+                fleetr_pki::Error::BadCsr
+                | fleetr_pki::Error::BadCsrSignature
+                | fleetr_pki::Error::UnsupportedCsrKey => PodCsrError::BadCsr(e),
+                e => PodCsrError::Signing(e),
+            })?;
+        self.issued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(identity)
+            .or_default()
+            .push(IssuedPodLeaf {
+                serial: leaf.serial,
+                node: requester.to_string(),
+                not_after: leaf.not_after,
+            });
+        Ok(leaf)
+    }
+
+    /// The serials recorded for one Pod incarnation, in issuance
+    /// order: what revocation revokes when that incarnation is
+    /// deleted or rescheduled. Expired records are pruned on
+    /// [`PodCsrIssuer::issue`], not here, so this may still list a
+    /// just-expired leaf until the next issuance.
+    pub fn issued_serials(&self, identity: &PodIdentity) -> Vec<u128> {
+        self.issued(identity)
+            .into_iter()
+            .map(|leaf| leaf.serial)
+            .collect()
+    }
+
+    /// The full records for one Pod incarnation, in issuance order.
+    pub fn issued(&self, identity: &PodIdentity) -> Vec<IssuedPodLeaf> {
+        self.issued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(identity)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Drop every record whose leaf has expired by `now` (a leaf is
+    /// expired at its `not_after`), and identities left with none.
+    fn prune(&self, now: SystemTime) {
+        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        issued.retain(|_, leaves| {
+            leaves.retain(|leaf| leaf.not_after > now);
+            !leaves.is_empty()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ObjectMeta, PodSpec};
+    use fleetr_pki::Trust;
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    fn t0() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    fn pod(name: &str, node_name: Option<&str>, create_revision: u64) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                create_revision,
+                ..Default::default()
+            },
+            spec: PodSpec {
+                node_name: node_name.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// A CSR for a fresh key requesting `cn` (and it as the only SAN):
+    /// whatever identity it asks for must be ignored.
+    fn csr(cn: &str) -> Vec<u8> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params
+            .serialize_request(&key)
+            .unwrap()
+            .der()
+            .as_ref()
+            .to_vec()
+    }
+
+    fn issuer() -> (PodCsrIssuer, Trust) {
+        let ca = Ca::generate("fleetr-ca", t0(), DAY).unwrap();
+        let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+        (PodCsrIssuer::new(ca), trust)
+    }
+
+    #[test]
+    fn issued_leaf_verifies_as_authorized_pod_identity_and_serial_is_recorded() {
+        let (issuer, trust) = issuer();
+        let pod = pod("web-0", Some("agent-a"), 42);
+        // The CSR asks for another Pod's identity; the leaf must name
+        // the authorized incarnation, not the requested one.
+        let leaf = issuer
+            .issue("agent-a", true, Some(&pod), 42, &csr("pod.evil.r1"), t0())
+            .unwrap();
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        assert_eq!(leaf.identity, identity);
+        assert_eq!(leaf.not_after, t0() + POD_LEAF_VALIDITY);
+        assert_eq!(fleetr_pki::pod_identity_of(&leaf.cert).unwrap(), identity);
+        assert_eq!(trust.verify_pod_client(&leaf.cert, t0()).unwrap(), identity);
+        trust
+            .verify_pod_server(&leaf.cert, &identity, t0())
+            .unwrap();
+        // Not the requested identity, and not a node/agent leaf.
+        let evil = PodIdentity::new("evil", 1).unwrap();
+        assert!(trust.verify_pod_server(&leaf.cert, &evil, t0()).is_err());
+        assert!(trust.verify_client(&leaf.cert, t0()).is_err());
+        // The recorded serial is the leaf's, under its incarnation.
+        assert_eq!(issuer.issued_serials(&identity), vec![leaf.serial]);
+        let records = issuer.issued(&identity);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].node, "agent-a");
+        assert_eq!(records[0].not_after, leaf.not_after);
+        // A renewal mints and records a second serial for the same
+        // incarnation; both stay revocable.
+        let renewed = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&pod),
+                42,
+                &csr("pod.web-0.r42"),
+                t0() + Duration::from_secs(2400),
+            )
+            .unwrap();
+        assert_ne!(renewed.serial, leaf.serial);
+        assert_eq!(
+            issuer.issued_serials(&identity),
+            vec![leaf.serial, renewed.serial]
+        );
+    }
+
+    #[test]
+    fn wrong_node_stale_incarnation_and_non_agent_are_denied_and_issue_nothing() {
+        let (issuer, _trust) = issuer();
+        let bound = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let request = csr("pod.web-0.r42");
+        // Bound to another Node.
+        let err = issuer
+            .issue("agent-b", true, Some(&bound), 42, &request, t0())
+            .unwrap_err();
+        assert!(
+            matches!(&err, PodCsrError::WrongNode { bound: Some(node) } if node == "agent-a"),
+            "{err:?}"
+        );
+        // Unbound: no agent runs it yet.
+        let unbound = pod("web-0", None, 42);
+        let err = issuer
+            .issue("agent-a", true, Some(&unbound), 42, &request, t0())
+            .unwrap_err();
+        assert!(
+            matches!(err, PodCsrError::WrongNode { bound: None }),
+            "{err:?}"
+        );
+        // Stale incarnation: the claim names the previous incarnation
+        // of the same Pod name.
+        let err = issuer
+            .issue("agent-a", true, Some(&bound), 41, &request, t0())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PodCsrError::StaleIncarnation {
+                    claimed: 41,
+                    current: 42
+                }
+            ),
+            "{err:?}"
+        );
+        // Non-agent identities, even naming the bound Node, and an
+        // empty identity claiming to be an agent.
+        for (requester, is_agent) in [("admin", false), ("node-1", false), ("", true)] {
+            let err = issuer
+                .issue(requester, is_agent, Some(&bound), 42, &request, t0())
+                .unwrap_err();
+            assert!(matches!(err, PodCsrError::NotAgent), "{requester}: {err:?}");
+            assert!(err.is_denial());
+        }
+        // Missing Pod.
+        let err = issuer
+            .issue("agent-a", true, None, 42, &request, t0())
+            .unwrap_err();
+        assert!(matches!(err, PodCsrError::PodNotFound), "{err:?}");
+        // Nothing was issued or recorded by any denial.
+        assert!(issuer.issued_serials(&identity).is_empty());
+        assert!(issuer.issued(&identity).is_empty());
+    }
+
+    #[test]
+    fn bad_csr_is_refused_and_records_nothing() {
+        let (issuer, _trust) = issuer();
+        let pod = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        for bad in [Vec::new(), b"not a csr".to_vec()] {
+            let err = issuer
+                .issue("agent-a", true, Some(&pod), 42, &bad, t0())
+                .unwrap_err();
+            assert!(matches!(err, PodCsrError::BadCsr(_)), "{err:?}");
+            assert!(!err.is_denial());
+        }
+        assert!(issuer.issued_serials(&identity).is_empty());
+    }
+
+    #[test]
+    fn expired_records_are_pruned_on_issue() {
+        let (issuer, _trust) = issuer();
+        let pod = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let first = issuer
+            .issue("agent-a", true, Some(&pod), 42, &csr("pod.web-0.r42"), t0())
+            .unwrap();
+        // Two hours later the first leaf is expired; issuing again
+        // prunes its record, leaving only the live serial to revoke.
+        let later = t0() + Duration::from_secs(2 * 3600);
+        let second = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&pod),
+                42,
+                &csr("pod.web-0.r42"),
+                later,
+            )
+            .unwrap();
+        assert_eq!(issuer.issued_serials(&identity), vec![second.serial]);
+        assert_ne!(first.serial, second.serial);
+    }
+}

@@ -23,9 +23,9 @@
 //!   plus `history: true`. `watch` without a kind requires `watch` with
 //!   scope `all` on every kind.
 //! - Scope is `all`, `names: [..]`, or `self`. `self` is the object whose
-//!   name equals the caller's identity, except `status`/`logs` on `Pod`,
-//!   where it is Pods bound to the identity (`spec.node_name`), and
-//!   `update` on `Node`, where the submitted spec must also differ from
+//!   name equals the caller's identity, except `status`/`logs`/`pod-csr`
+//!   on `Pod`, where it is Pods bound to the identity (`spec.node_name`),
+//!   and `update` on `Node`, where the submitted spec must also differ from
 //!   the stored spec at most in `capacity` (fleetr-api#133,
 //!   fleetr-api#135): a `self` grant registers a Node (`create`, any
 //!   spec) and may then update its capacity, but never changes
@@ -77,11 +77,18 @@ pub enum Verb {
     Audit,
     /// `GET /v1/metrics`; kindless.
     Metrics,
+    /// `POST /v1/Pod/{name}/csr` (Pod only; on any other kind it grants
+    /// nothing): request a Pod leaf certificate for a Pod bound to the
+    /// caller (fleetr-api#153). Appended last so the cluster wire tags
+    /// of the earlier verbs (`cluster::verb_tag`, by position in
+    /// [`Verb::ALL`]) do not shift.
+    #[serde(rename = "pod-csr")]
+    PodCsr,
 }
 
 impl Verb {
     /// Every verb, in design-doc order.
-    pub const ALL: [Verb; 12] = [
+    pub const ALL: [Verb; 13] = [
         Verb::Get,
         Verb::List,
         Verb::Watch,
@@ -94,6 +101,7 @@ impl Verb {
         Verb::Plan,
         Verb::Audit,
         Verb::Metrics,
+        Verb::PodCsr,
     ];
 
     /// The wire name, as in stored rules and denial messages.
@@ -111,6 +119,7 @@ impl Verb {
             Verb::Plan => "plan",
             Verb::Audit => "audit",
             Verb::Metrics => "metrics",
+            Verb::PodCsr => "pod-csr",
         }
     }
 
@@ -207,8 +216,9 @@ pub enum Scope {
     All,
     /// Only objects with those exact names.
     Names(Vec<String>),
-    /// Only the object named after the caller; for `status`/`logs` on
-    /// `Pod`, only Pods bound to the caller.
+    /// Only the object named after the caller; for
+    /// `status`/`logs`/`pod-csr` on `Pod`, only Pods bound to the
+    /// caller.
     SelfScope,
 }
 
@@ -403,9 +413,9 @@ pub struct Request {
     /// A time-travel read (`?rev=` / `?time=`); only meaningful for
     /// `get`/`list`, and denied for every other verb.
     pub history: bool,
-    /// For `status`/`logs` on a `Pod`: the stored Pod's
-    /// `spec.node_name`. `None` (missing Pod, or not a Pod status/logs
-    /// request) matches no `self` grant.
+    /// For `status`/`logs`/`pod-csr` on a `Pod`: the stored Pod's
+    /// `spec.node_name`. `None` (missing Pod, or not a Pod
+    /// status/logs/pod-csr request) matches no `self` grant.
     pub pod_node_name: Option<String>,
     /// For `update` on a `Node`: the submitted spec differs from the
     /// stored Node's spec at most in `capacity`. `false` (another field
@@ -760,8 +770,8 @@ fn denial(request: &Request, reason: DenyReason, missing_kind: Option<PolicyKind
 
 /// Does one rule grant this request? Invalid rules (see [`Rule::validate`])
 /// grant nothing beyond their valid reading: a `names`/`self` list or watch
-/// never matches, `self` never matches `bind`, and `logs`/`bind` on a kind
-/// other than `Pod` never match.
+/// never matches, `self` never matches `bind`, and `logs`/`bind`/`pod-csr`
+/// on a kind other than `Pod` never match.
 fn rule_matches(rule: &Rule, request: &Request) -> bool {
     if !rule.verbs.contains(&request.verb) {
         return false;
@@ -779,7 +789,9 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
             if request.verb.is_kindless() || !rule.kinds.contains(kind) {
                 return false;
             }
-            if matches!(request.verb, Verb::Logs | Verb::Bind) && *kind != PolicyKind::Pod {
+            if matches!(request.verb, Verb::Logs | Verb::Bind | Verb::PodCsr)
+                && *kind != PolicyKind::Pod
+            {
                 return false;
             }
             // History reads need the flag; latest reads accept either.
@@ -804,6 +816,7 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
                             | Verb::Delete
                             | Verb::Status
                             | Verb::Logs
+                            | Verb::PodCsr
                     ) {
                         return false;
                     }
@@ -814,7 +827,7 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
                         name.as_deref() == Some(request.identity.as_str())
                             && request.node_spec_capacity_only
                     } else if *kind == PolicyKind::Pod
-                        && matches!(request.verb, Verb::Status | Verb::Logs)
+                        && matches!(request.verb, Verb::Status | Verb::Logs | Verb::PodCsr)
                     {
                         request.pod_node_name.as_deref() == Some(request.identity.as_str())
                     } else {
@@ -935,6 +948,10 @@ pub fn seeded_policy() -> Policy {
                         Scope::SelfScope,
                     ),
                     rule(vec![V::Status], vec![K::Node, K::Pod], Scope::SelfScope),
+                    // Pod leaf issuance for Pods bound to this agent
+                    // only (fleetr-api#153); the issuer core re-checks
+                    // the binding and incarnation at signing time.
+                    rule(vec![V::PodCsr], vec![K::Pod], Scope::SelfScope),
                 ],
             },
         ],
@@ -1236,11 +1253,12 @@ impl Rule {
                             | Verb::Delete
                             | Verb::Status
                             | Verb::Logs
+                            | Verb::PodCsr
                     )
                 }) {
                     errors.invalid(
                         format!("{path}.scope"),
-                        "self scope is valid only with get, create, update, delete, status, and logs",
+                        "self scope is valid only with get, create, update, delete, status, logs, and pod-csr",
                     );
                 }
             }
@@ -1487,7 +1505,9 @@ mod tests {
                 for kind in PolicyKind::ALL {
                     for name in ["alice", "web", "other"] {
                         let mut request = Request::kinded("alice", verb, kind, Some(name));
-                        if kind == PolicyKind::Pod && matches!(verb, Verb::Status | Verb::Logs) {
+                        if kind == PolicyKind::Pod
+                            && matches!(verb, Verb::Status | Verb::Logs | Verb::PodCsr)
+                        {
                             request = request.with_pod_node_name(Some("alice"));
                         }
                         if kind == PolicyKind::Node && verb == Verb::Update {
@@ -1495,10 +1515,12 @@ mod tests {
                             // a change beyond capacity under `self` denies.
                             request = request.with_node_spec_capacity_only(true);
                         }
-                        // A kinded rule never grants plan/audit; logs/bind
-                        // on a non-Pod kind grant nothing.
+                        // A kinded rule never grants plan/audit;
+                        // logs/bind/pod-csr on a non-Pod kind grant
+                        // nothing.
                         let expected = if verb.is_kindless()
-                            || (matches!(verb, Verb::Logs | Verb::Bind) && kind != PolicyKind::Pod)
+                            || (matches!(verb, Verb::Logs | Verb::Bind | Verb::PodCsr)
+                                && kind != PolicyKind::Pod)
                         {
                             false
                         } else {
@@ -1516,9 +1538,13 @@ mod tests {
                                             | Verb::Delete
                                             | Verb::Status
                                             | Verb::Logs
+                                            | Verb::PodCsr
                                     ) && (name == "alice"
                                         || (kind == PolicyKind::Pod
-                                            && matches!(verb, Verb::Status | Verb::Logs)))
+                                            && matches!(
+                                                verb,
+                                                Verb::Status | Verb::Logs | Verb::PodCsr
+                                            )))
                                 }
                             }
                         };
@@ -1633,13 +1659,13 @@ mod tests {
     }
 
     #[test]
-    fn self_scope_pod_status_and_logs_follow_binding() {
+    fn self_scope_pod_status_logs_and_pod_csr_follow_binding() {
         let snapshot = ready(policy_with(vec![rule(
-            vec![Verb::Status, Verb::Logs],
+            vec![Verb::Status, Verb::Logs, Verb::PodCsr],
             vec![PolicyKind::Pod],
             Scope::SelfScope,
         )]));
-        for verb in [Verb::Status, Verb::Logs] {
+        for verb in [Verb::Status, Verb::Logs, Verb::PodCsr] {
             let mine = Request::kinded("alice", verb, PolicyKind::Pod, Some("web"))
                 .with_pod_node_name(Some("alice"));
             assert!(allowed(&snapshot, &mine), "{verb} own Pod");
@@ -1868,6 +1894,26 @@ mod tests {
         let other_pod = Request::kinded("agent-a", Verb::Status, PolicyKind::Pod, Some("web"))
             .with_pod_node_name(Some("node-3"));
         assert!(!ok(other_pod));
+        // pod-csr (fleetr-api#153): the seeded agent may request a leaf
+        // only for a Pod bound to itself; a Pod bound elsewhere, a
+        // missing/unbound Pod, the node role and unknown identities
+        // may not. (`admin` passes policy as break-glass; the issuer
+        // core still refuses a non-agent identity.)
+        let csr = |who: &str, bound: Option<&str>| {
+            Request::kinded(who, Verb::PodCsr, PolicyKind::Pod, Some("web"))
+                .with_pod_node_name(bound)
+        };
+        assert!(ok(csr("agent-a", Some("agent-a"))));
+        assert!(!ok(csr("agent-a", Some("agent-b"))));
+        assert!(!ok(csr("agent-a", None)));
+        assert!(!ok(csr("node-3", Some("node-3"))));
+        assert!(!ok(csr("alice", Some("alice"))));
+        assert_eq!(Verb::PodCsr.as_str(), "pod-csr");
+        assert_eq!(serde_json::to_string(&Verb::PodCsr).unwrap(), "\"pod-csr\"");
+        assert_eq!(
+            serde_json::from_str::<Verb>("\"pod-csr\"").unwrap(),
+            Verb::PodCsr
+        );
         assert!(!may_set_server_owned_field(
             &snapshot,
             "agent-a",
@@ -1895,9 +1941,11 @@ mod tests {
                 Scope::Names(vec!["web".into()]),
             ),
             rule(vec![Verb::Status], vec![PolicyKind::Pod], Scope::SelfScope),
+            rule(vec![Verb::PodCsr], vec![PolicyKind::Pod], Scope::SelfScope),
             // Useless but well-shaped: stored as written.
             rule(vec![Verb::Bind], vec![PolicyKind::Node], Scope::All),
             rule(vec![Verb::Logs], vec![PolicyKind::Node], Scope::All),
+            rule(vec![Verb::PodCsr], vec![PolicyKind::Node], Scope::All),
         ];
         for r in &ok {
             assert_eq!(r.validate(), Ok(()), "{r:?}");
@@ -2316,7 +2364,9 @@ mod tests {
                     {
                         return false;
                     }
-                    if matches!(request.verb, Verb::Logs | Verb::Bind) && *kind != PolicyKind::Pod {
+                    if matches!(request.verb, Verb::Logs | Verb::Bind | Verb::PodCsr)
+                        && *kind != PolicyKind::Pod
+                    {
                         return false;
                     }
                     if request.history
@@ -2339,6 +2389,7 @@ mod tests {
                                     | Verb::Delete
                                     | Verb::Status
                                     | Verb::Logs
+                                    | Verb::PodCsr
                             ) {
                                 return false;
                             }
@@ -2346,7 +2397,7 @@ mod tests {
                                 name.as_deref() == Some(request.identity.as_str())
                                     && request.node_spec_capacity_only
                             } else if *kind == PolicyKind::Pod
-                                && matches!(request.verb, Verb::Status | Verb::Logs)
+                                && matches!(request.verb, Verb::Status | Verb::Logs | Verb::PodCsr)
                             {
                                 request.pod_node_name.as_deref() == Some(request.identity.as_str())
                             } else {
