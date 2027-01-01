@@ -192,7 +192,12 @@ impl PodCsrIssuer {
     /// are held per incarnation: the cap is checked after pruning and
     /// after the authorization denials (so a wrong-Node request still
     /// gets its denial, not the cap error) and before signing, and a
-    /// refused request records nothing.
+    /// refused request records nothing. The registry lock is held
+    /// across the cap check, signing, and recording, so parallel
+    /// requests for one incarnation cannot all observe room under
+    /// the cap before any of them records and mint past it; signing
+    /// is a local operation, so serializing issuance on the lock
+    /// costs no I/O wait.
     pub fn issue(
         &self,
         requester: &str,
@@ -223,12 +228,15 @@ impl PodCsrIssuer {
         }
         let identity =
             PodIdentity::new(pod.metadata.name.clone(), current).map_err(PodCsrError::Signing)?;
-        let held = self
-            .issued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&identity)
-            .map_or(0, Vec::len);
+        // Hold the registry lock across the cap check, signing, and
+        // recording: check-and-record must be atomic with respect to
+        // other issuances, or parallel requests can all pass the cap
+        // check before any of them records. Prune again under the
+        // lock so the count is exact for this call's `now` even if a
+        // concurrent call pruned against an earlier clock.
+        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut issued, now);
+        let held = issued.get(&identity).map_or(0, Vec::len);
         if held >= MAX_UNEXPIRED_LEAVES_PER_INCARNATION {
             return Err(PodCsrError::TooManyLeaves {
                 limit: MAX_UNEXPIRED_LEAVES_PER_INCARNATION,
@@ -243,16 +251,11 @@ impl PodCsrIssuer {
                 | fleetr_pki::Error::UnsupportedCsrKey => PodCsrError::BadCsr(e),
                 e => PodCsrError::Signing(e),
             })?;
-        self.issued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(identity)
-            .or_default()
-            .push(IssuedPodLeaf {
-                serial: leaf.serial,
-                node: requester.to_string(),
-                not_after: leaf.not_after,
-            });
+        issued.entry(identity).or_default().push(IssuedPodLeaf {
+            serial: leaf.serial,
+            node: requester.to_string(),
+            not_after: leaf.not_after,
+        });
         Ok(leaf)
     }
 
@@ -282,11 +285,17 @@ impl PodCsrIssuer {
     /// expired at its `not_after`), and identities left with none.
     fn prune(&self, now: SystemTime) {
         let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
-        issued.retain(|_, leaves| {
-            leaves.retain(|leaf| leaf.not_after > now);
-            !leaves.is_empty()
-        });
+        prune_expired(&mut issued, now);
     }
+}
+
+/// Drop every record whose leaf has expired by `now`, and identities
+/// left with none, from an already-locked registry.
+fn prune_expired(issued: &mut BTreeMap<PodIdentity, Vec<IssuedPodLeaf>>, now: SystemTime) {
+    issued.retain(|_, leaves| {
+        leaves.retain(|leaf| leaf.not_after > now);
+        !leaves.is_empty()
+    });
 }
 
 #[cfg(test)]
@@ -506,6 +515,55 @@ mod tests {
             .issue("agent-a", true, Some(&pod), 42, &request, later)
             .unwrap();
         assert_eq!(issuer.issued_serials(&identity), vec![leaf.serial]);
+    }
+
+    #[test]
+    fn parallel_issuance_never_exceeds_the_unexpired_leaf_cap() {
+        use std::sync::{Arc, Barrier};
+        let (issuer, _trust) = issuer();
+        let issuer = Arc::new(issuer);
+        let pod = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let request = csr("pod.web-0.r42");
+        // Release many parallel requests for one incarnation at once:
+        // the cap check and the recording must be atomic with respect
+        // to other issuances, or parallel spam mints past the cap
+        // even though sequential spam cannot.
+        const THREADS: usize = 64;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let issuer = Arc::clone(&issuer);
+                let barrier = Arc::clone(&barrier);
+                let pod = pod.clone();
+                let request = request.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    issuer.issue("agent-a", true, Some(&pod), 42, &request, t0())
+                })
+            })
+            .collect();
+        let mut serials = Vec::new();
+        let mut refused = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(leaf) => serials.push(leaf.serial),
+                Err(PodCsrError::TooManyLeaves { limit }) => {
+                    assert_eq!(limit, MAX_UNEXPIRED_LEAVES_PER_INCARNATION);
+                    refused += 1;
+                }
+                Err(err) => panic!("unexpected error: {err:?}"),
+            }
+        }
+        assert_eq!(serials.len(), MAX_UNEXPIRED_LEAVES_PER_INCARNATION);
+        assert_eq!(refused, THREADS - MAX_UNEXPIRED_LEAVES_PER_INCARNATION);
+        // Every minted leaf is recorded exactly once, and nothing
+        // past the cap was recorded.
+        let mut recorded = issuer.issued_serials(&identity);
+        assert_eq!(recorded.len(), MAX_UNEXPIRED_LEAVES_PER_INCARNATION);
+        serials.sort_unstable();
+        recorded.sort_unstable();
+        assert_eq!(recorded, serials);
     }
 
     #[test]
