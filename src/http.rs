@@ -50,10 +50,15 @@
 //!   report: a Node the fetcher could not reach belongs in the report's `unavailable`
 //!   list, and a sample too old to trust is flagged `stale`, so missing data is never
 //!   silently presented as zero usage.
-//! - `GET /healthz` returns 200 with `{"status":"ok","revision":N}`, where `N` is the local
-//!   store revision. This is liveness only: it means the process accepts and answers
-//!   requests. It does not report readiness (leader known, applied index caught up), so a
-//!   follower without a leader still returns 200. It reads only the local store and never
+//! - `GET /healthz` returns 200 with
+//!   `{"status":"ok","revision":N,"acceptErrors":{"count":M}}`, where `N` is the local
+//!   store revision and `acceptErrors` reports the accept failures recorded by
+//!   [`Server::serve_with`] (fleetr-api#151): `count` since startup, plus `lastKind`
+//!   and `lastMessage` when an accept has failed. This is liveness only: it means the
+//!   process accepts and answers requests. It does not report readiness (leader known,
+//!   applied index caught up), so a follower without a leader still returns 200, and
+//!   accept errors are reporting only, not a readiness gate: health stays 200 while
+//!   serving however many accepts have failed. It reads only the local store and never
 //!   starts a Raft ReadIndex round, so `N` may lag the leader on a replicated server.
 //!   Probes pass through the same mutual TLS as every other route and need a client
 //!   certificate; there is no unauthenticated listener.
@@ -1643,6 +1648,17 @@ impl Server {
             .clone()
     }
 
+    /// The `GET /healthz` body: local store revision plus the recorded
+    /// accept errors (fleetr-api#151). Reporting only, never a readiness
+    /// gate: the route answers 200 with this body while serving.
+    fn health_body(&self) -> Health {
+        Health {
+            status: "ok".into(),
+            revision: self.lock().store().current_revision(),
+            accept_errors: HealthAcceptErrors::from(&self.accept_errors()),
+        }
+    }
+
     /// Denials dropped by this member's coalescer cap since startup
     /// (fleetr#139); the leader's write-denial drops are counted there.
     pub fn denial_dropped(&self) -> u64 {
@@ -2500,16 +2516,7 @@ impl Server {
         let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         self.authorize_request(actor, &parts.method, &segs, &query, &body)?;
         match (&parts.method, segs.as_slice()) {
-            (&Method::GET, ["healthz"]) => {
-                let revision = self.lock().store().current_revision();
-                Ok(json_resp(
-                    StatusCode::OK,
-                    &Health {
-                        status: "ok".into(),
-                        revision,
-                    },
-                ))
-            }
+            (&Method::GET, ["healthz"]) => Ok(json_resp(StatusCode::OK, &self.health_body())),
             (&Method::POST, ["v1", "plan"]) => {
                 let req: PlanRequest =
                     serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
@@ -3085,9 +3092,45 @@ pub trait MetricsFetcher: Send + Sync {
 
 /// Body of `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Health {
     pub status: String,
     pub revision: Revision,
+    /// Accept failures since startup (fleetr-api#151). Defaulted on
+    /// deserialize so a body from a server predating the field still
+    /// parses, as zero recorded errors.
+    #[serde(default)]
+    pub accept_errors: HealthAcceptErrors,
+}
+
+/// The `acceptErrors` object in the `GET /healthz` body: the wire form
+/// of [`AcceptErrors`], so an operator polling health can see fd-pressure
+/// accept failures (for example EMFILE) without embedding the crate.
+/// Reporting only: health stays 200 while serving (see the module docs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthAcceptErrors {
+    /// Total `accept()` errors since startup.
+    pub count: u64,
+    /// Kind of the most recent accept error (the `Debug` name of
+    /// [`std::io::ErrorKind`], for example `Uncategorized` for EMFILE),
+    /// absent if none has occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_kind: Option<String>,
+    /// Message of the most recent accept error, absent if none has
+    /// occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+}
+
+impl From<&AcceptErrors> for HealthAcceptErrors {
+    fn from(errors: &AcceptErrors) -> Self {
+        HealthAcceptErrors {
+            count: errors.count,
+            last_kind: errors.last_kind.map(|kind| format!("{kind:?}")),
+            last_message: errors.last_message.clone(),
+        }
+    }
 }
 
 /// One pooled HTTP/1 connection: the sender half of a hyper client connection whose
@@ -3717,6 +3760,53 @@ mod accept_backoff_tests {
         assert_eq!(recorded.count, 1);
         assert_eq!(recorded.last_kind, Some(emfile.kind()));
         assert_eq!(recorded.last_message, Some(emfile.to_string()));
+    }
+
+    #[test]
+    fn healthz_reports_accept_errors() {
+        // A fresh server: count zero, no last error, and the JSON body
+        // keeps `status`/`revision` and omits `lastKind`/`lastMessage`.
+        let server = Server::new(Api::new());
+        let fresh = server.health_body();
+        assert_eq!(fresh.status, "ok");
+        assert_eq!(fresh.accept_errors, HealthAcceptErrors::default());
+        let body = serde_json::to_value(&fresh).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["revision"], fresh.revision);
+        assert_eq!(body["acceptErrors"]["count"], 0);
+        assert!(body["acceptErrors"].get("lastKind").is_none());
+        assert!(body["acceptErrors"].get("lastMessage").is_none());
+
+        // Record through the same seam `serve_with` uses on an accept
+        // failure; healthz then reports the count and last error, still
+        // as an "ok" body (reporting, not a readiness gate).
+        let emfile = std::io::Error::from_raw_os_error(24);
+        server
+            .accept_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_error(&emfile);
+        let after = server.health_body();
+        assert_eq!(after.status, "ok");
+        assert_eq!(after.accept_errors.count, 1);
+        assert_eq!(
+            after.accept_errors.last_kind.as_deref(),
+            Some(format!("{:?}", emfile.kind()).as_str())
+        );
+        assert_eq!(after.accept_errors.last_message, Some(emfile.to_string()));
+        let body = serde_json::to_value(&after).unwrap();
+        assert_eq!(body["acceptErrors"]["count"], 1);
+        assert_eq!(
+            body["acceptErrors"]["lastKind"],
+            format!("{:?}", emfile.kind())
+        );
+        assert_eq!(body["acceptErrors"]["lastMessage"], emfile.to_string());
+
+        // A body from a server predating `acceptErrors` still parses,
+        // as zero recorded errors.
+        let old: Health = serde_json::from_str(r#"{"status":"ok","revision":7}"#).unwrap();
+        assert_eq!(old.revision, 7);
+        assert_eq!(old.accept_errors, HealthAcceptErrors::default());
     }
 }
 
