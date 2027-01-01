@@ -538,6 +538,72 @@ pub struct DeploymentSpec {
     pub rollout: Option<RolloutSpec>,
 }
 
+/// Persisted rollout-analysis rollback state (`status.rollback`,
+/// fleetr-api#149), written by the controller so a new leader resumes
+/// rollback decisions instead of re-baselining on the current template
+/// and losing the ability to roll back a rollout that started under
+/// the old leader. A plain data mirror of the controller's tracked
+/// rollout record plus `fleetr-ctrl`'s `RollbackState`, without
+/// depending on that crate; converting between the two is the
+/// integration repo's job. Every field defaults, so a partial block
+/// parses, and the block itself is optional in [`DeploymentStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentRollbackStatus {
+    /// `createRevision` of the Deployment incarnation this record
+    /// belongs to; a same-name recreate starts over. `0` means
+    /// unknown (not read from the store).
+    #[serde(default)]
+    pub create_revision: u64,
+    /// Template as last observed by the controller. Kept so a leader
+    /// that takes over after a template change can still tell which
+    /// template the rollout replaced.
+    #[serde(default)]
+    pub template: PodTemplate,
+    /// Rollout revision: the Deployment's `resourceVersion` when
+    /// `template` was first observed. Stable for the whole rollout,
+    /// because later status writes move only the listed
+    /// `resourceVersion`, not this record.
+    #[serde(default)]
+    pub revision: u64,
+    /// Revision `previous_template` was first observed at, when a
+    /// previous template is recorded.
+    #[serde(default)]
+    pub previous_revision: Option<u64>,
+    /// Template `template` replaced, recorded before the rollout
+    /// started; the rollback target. `None` on first sight (nothing
+    /// to roll back to).
+    #[serde(default)]
+    pub previous_template: Option<PodTemplate>,
+    /// `template` is the one a rollback restored (or a manual revert
+    /// to it): analysis stays off for it, so the rollback landing
+    /// cannot itself accumulate breaches. The next template change
+    /// clears it.
+    #[serde(default)]
+    pub rolled_back: bool,
+    /// Rollout revision the analysis state below belongs to; `None`
+    /// before the first analysis tick. When present it must equal
+    /// `revision` (checked in `validate()`): a state recorded for a
+    /// different rollout must never seed this one.
+    #[serde(default)]
+    pub state_revision: Option<u64>,
+    /// Timestamps (ms) of the breaches accumulated for
+    /// `state_revision` since the last healthy verdict, oldest
+    /// first. Bounded by [`MAX_ROLLBACK_BREACH_TIMES`] and
+    /// non-decreasing (checked in `validate()`).
+    #[serde(default)]
+    pub breach_times_ms: Vec<u64>,
+    /// Latched once rollback is decided for `state_revision`; later
+    /// verdicts for that revision keep the decision.
+    #[serde(default)]
+    pub decided: bool,
+    /// Latched once the rollback action for `state_revision` has
+    /// been emitted, so the sticky decision produces exactly one
+    /// action per rollout revision.
+    #[serde(default)]
+    pub action_emitted: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeploymentStatus {
@@ -560,6 +626,16 @@ pub struct DeploymentStatus {
     /// First ready observation after the wake; anchors warm-up/cooldown.
     #[serde(default)]
     pub wake_ready_since_ms: u64,
+    /// Persisted rollout-analysis rollback state (fleetr-api#149),
+    /// written by the controller. `None` (the default, and what
+    /// objects stored before this field parse as) means no rollout
+    /// is being tracked. Serialized as `null` when absent, like
+    /// `spec.rollout`, so the KCL schema probe sees the field as
+    /// omittable. Status-owned like the rest of this struct: create
+    /// resets it and a spec write carries the stored value, so a
+    /// manifest cannot forge or erase a rollback decision.
+    #[serde(default)]
+    pub rollback: Option<DeploymentRollbackStatus>,
 }
 
 // No `Eq`: see `DeploymentSpec`.
@@ -1030,6 +1106,11 @@ pub const MAX_VOLUME_STATUS_REPLICAS: usize = 16;
 pub const MAX_PROBE_PERIOD_MS: u64 = 86_400_000;
 /// See [`MAX_PROBE_PERIOD_MS`].
 pub const MAX_PROBE_TIMEOUT_MS: u64 = 86_400_000;
+/// Breach timestamps in one persisted rollback state
+/// (`status.rollback.breachTimesMs`). Rollback needs only a handful
+/// of sustained breaches (the controller default is 3), so the bound
+/// only stops an unbounded status write.
+pub const MAX_ROLLBACK_BREACH_TIMES: usize = 1024;
 /// Per-probe success/failure threshold (consecutive results): far above
 /// any sane hysteresis (agent defaults are 1 and 3), small enough that a
 /// threshold can always be reached within a bounded number of periods.
@@ -1725,6 +1806,57 @@ impl Deployment {
             }
         }
         validate_pod_spec(&mut e, "spec.template.spec", &s.template.spec);
+        if let Some(rb) = &self.status.rollback {
+            // The recorded templates are restored verbatim by a
+            // rollback, so they must be as valid as a spec template.
+            validate_labels(
+                &mut e,
+                "status.rollback.template.labels",
+                &rb.template.labels,
+            );
+            validate_pod_spec(&mut e, "status.rollback.template.spec", &rb.template.spec);
+            if let Some(prev) = &rb.previous_template {
+                validate_labels(
+                    &mut e,
+                    "status.rollback.previousTemplate.labels",
+                    &prev.labels,
+                );
+                validate_pod_spec(&mut e, "status.rollback.previousTemplate.spec", &prev.spec);
+            }
+            // Analysis state recorded for another rollout revision
+            // must never seed this one.
+            if let Some(state_revision) = rb.state_revision {
+                if state_revision != rb.revision {
+                    e.push(
+                        "status.rollback.stateRevision",
+                        Reason::OutOfRange {
+                            min: rb.revision,
+                            max: rb.revision,
+                            actual: state_revision,
+                        },
+                    );
+                }
+            }
+            e.cap_len(
+                "status.rollback.breachTimesMs",
+                rb.breach_times_ms.len(),
+                MAX_ROLLBACK_BREACH_TIMES,
+            );
+            // Oldest first: a decreasing pair is not a state the
+            // decision core can have produced.
+            for (i, pair) in rb.breach_times_ms.windows(2).enumerate() {
+                if pair[1] < pair[0] {
+                    e.push(
+                        format!("status.rollback.breachTimesMs[{}]", i + 1),
+                        Reason::OutOfRange {
+                            min: pair[0],
+                            max: u64::MAX,
+                            actual: pair[1],
+                        },
+                    );
+                }
+            }
+        }
         e.finish()
     }
 }
@@ -3523,6 +3655,10 @@ mod tests {
         dep_obj.status = DeploymentStatus {
             replicas: 2,
             ready_replicas: 1,
+            rollback: Some(DeploymentRollbackStatus {
+                template: dep_obj.spec.template.clone(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert_unknown_fields_rejected(
@@ -3536,6 +3672,8 @@ mod tests {
                 "/spec/template/spec/containers/0",
                 "/spec/template/spec/containers/0/readiness/http",
                 "/status",
+                "/status/rollback",
+                "/status/rollback/template",
             ],
         );
 
@@ -3685,6 +3823,141 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<DeploymentStatus>(&json).unwrap(),
             asleep
+        );
+    }
+
+    /// fleetr-api#149: objects stored before `status.rollback` parse
+    /// unchanged (absent = no tracked rollout), the block round-trips
+    /// with every field under its camelCase name, and a partial block
+    /// defaults the rest.
+    #[test]
+    fn rollback_status_defaults_absent_and_round_trips() {
+        let old: DeploymentStatus =
+            serde_json::from_str(r#"{"replicas":2,"readyReplicas":1}"#).unwrap();
+        assert_eq!(old.rollback, None);
+        assert!(serde_json::to_string(&old)
+            .unwrap()
+            .contains(r#""rollback":null"#));
+
+        let mut d = deployment("web");
+        let rollback = DeploymentRollbackStatus {
+            create_revision: 10,
+            template: d.spec.template.clone(),
+            revision: 42,
+            previous_revision: Some(7),
+            previous_template: Some(PodTemplate {
+                labels: labels(&[("app", "web")]),
+                spec: PodSpec {
+                    containers: vec![container("main")],
+                    ..Default::default()
+                },
+            }),
+            rolled_back: false,
+            state_revision: Some(42),
+            breach_times_ms: vec![1_000, 2_000],
+            decided: true,
+            action_emitted: false,
+        };
+        d.status.rollback = Some(rollback.clone());
+        let json = serde_json::to_string(&d.status).unwrap();
+        for field in [
+            r#""createRevision":10"#,
+            r#""revision":42"#,
+            r#""previousRevision":7"#,
+            r#""rolledBack":false"#,
+            r#""stateRevision":42"#,
+            r#""breachTimesMs":[1000,2000]"#,
+            r#""decided":true"#,
+            r#""actionEmitted":false"#,
+        ] {
+            assert!(json.contains(field), "{field} missing from {json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<DeploymentStatus>(&json).unwrap(),
+            d.status
+        );
+        assert_eq!(d.validate(), Ok(()));
+
+        let partial: DeploymentRollbackStatus =
+            serde_json::from_str(r#"{"revision":42,"breachTimesMs":[1000]}"#).unwrap();
+        assert_eq!(partial.revision, 42);
+        assert_eq!(partial.breach_times_ms, vec![1_000]);
+        assert_eq!(partial.previous_template, None);
+        assert!(!partial.decided);
+    }
+
+    /// fleetr-api#149: nonsense rollback state is rejected with its
+    /// `status.rollback.*` path -- an unbounded or out-of-order
+    /// breach list, analysis state for another revision, and a
+    /// recorded template that could not be restored as-is.
+    #[test]
+    fn rollback_status_validation_rejects_nonsense() {
+        let mut d = deployment("web");
+        let valid = DeploymentRollbackStatus {
+            template: d.spec.template.clone(),
+            revision: 42,
+            state_revision: Some(42),
+            breach_times_ms: vec![1_000; MAX_ROLLBACK_BREACH_TIMES],
+            ..Default::default()
+        };
+        d.status.rollback = Some(valid.clone());
+        assert_eq!(d.validate(), Ok(()), "the cap itself is allowed");
+
+        let mut rb = valid.clone();
+        rb.breach_times_ms.push(1_000);
+        d.status.rollback = Some(rb);
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "status.rollback.breachTimesMs".into(),
+                Reason::OutOfRange {
+                    min: 0,
+                    max: MAX_ROLLBACK_BREACH_TIMES as u64,
+                    actual: (MAX_ROLLBACK_BREACH_TIMES + 1) as u64,
+                },
+            )]
+        );
+
+        let mut rb = valid.clone();
+        rb.breach_times_ms = vec![2_000, 1_000];
+        d.status.rollback = Some(rb);
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "status.rollback.breachTimesMs[1]".into(),
+                Reason::OutOfRange {
+                    min: 2_000,
+                    max: u64::MAX,
+                    actual: 1_000,
+                },
+            )]
+        );
+
+        let mut rb = valid.clone();
+        rb.state_revision = Some(41);
+        d.status.rollback = Some(rb);
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "status.rollback.stateRevision".into(),
+                Reason::OutOfRange {
+                    min: 42,
+                    max: 42,
+                    actual: 41,
+                },
+            )]
+        );
+
+        // A previous template with no containers cannot be restored.
+        let mut rb = valid;
+        rb.previous_template = Some(PodTemplate::default());
+        d.status.rollback = Some(rb);
+        assert_eq!(
+            reasons(d.validate()),
+            vec![(
+                "status.rollback.previousTemplate.spec.containers".into(),
+                Reason::Empty,
+            )]
         );
     }
 
