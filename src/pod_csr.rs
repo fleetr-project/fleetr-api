@@ -14,8 +14,11 @@
 //! this core re-checks the binding and incarnation at signing time, so
 //! neither layer alone can mint a leaf for another Node's Pod.
 //!
-//! shortcut: the issued-serial registry is in memory on the issuing
-//! member only. It is not persisted or replicated, and revocation
+//! shortcut: the issued-serial registry lives on the issuing member
+//! only. It can be snapshotted and restored as plain data
+//! ([`PodCsrIssuer::snapshot`] / [`PodCsrIssuer::restore`]), so a
+//! shell that persists the snapshot can carry it across a restart,
+//! but it is not replicated between members and revocation
 //! distribution to agents/Pods is a later child; the one-hour leaf
 //! validity ([`POD_LEAF_VALIDITY`]) bounds what a lost registry can
 //! leave unrevoked. The host does not install an issuer yet
@@ -26,7 +29,7 @@
 
 use crate::types::Pod;
 use fleetr_pki::{Ca, PodIdentity, PodLeafCert};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -58,6 +61,50 @@ pub struct IssuedPodLeaf {
     /// When the leaf expires; records are pruned once past this.
     pub not_after: SystemTime,
 }
+
+/// One registry record as plain data: the Pod incarnation key plus
+/// the issued leaf, for a shell to persist and later hand back to
+/// [`PodCsrIssuer::restore`]. No encoding is defined here; the shell
+/// owns the on-disk format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedLeafSnapshot {
+    /// The Pod incarnation the leaf was issued for.
+    pub identity: PodIdentity,
+    /// The issued-leaf record itself.
+    pub leaf: IssuedPodLeaf,
+}
+
+/// Why restoring an issued-serial snapshot was refused. A refused
+/// restore changes nothing: validation completes before any record
+/// is installed, so there is no partial restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryRestoreError {
+    /// The same serial appears twice, counting records the issuer
+    /// already holds: a serial names one leaf, so a duplicate means
+    /// the snapshot is corrupt or was already restored.
+    DuplicateSerial { serial: u128 },
+    /// One incarnation would hold more than
+    /// [`MAX_UNEXPIRED_LEAVES_PER_INCARNATION`] unexpired leaves,
+    /// counting records the issuer already holds.
+    TooManyLeaves { identity: PodIdentity, limit: usize },
+}
+
+impl fmt::Display for RegistryRestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryRestoreError::DuplicateSerial { serial } => {
+                write!(f, "duplicate issued-leaf serial {serial} in snapshot")
+            }
+            RegistryRestoreError::TooManyLeaves { identity, limit } => write!(
+                f,
+                "snapshot would give Pod incarnation {identity} more than \
+                 the maximum of {limit} unexpired leaves"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegistryRestoreError {}
 
 /// Why a Pod CSR was not signed. The denial variants are refused
 /// before any signing and issue nothing; the HTTP layer maps them to
@@ -279,6 +326,79 @@ impl PodCsrIssuer {
             .get(identity)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Every unexpired registry record as plain data, grouped by
+    /// incarnation (in incarnation order, issuance order within
+    /// one), for the shell to persist. Expired records are pruned
+    /// first, so the snapshot never carries a leaf that can no
+    /// longer be presented.
+    pub fn snapshot(&self, now: SystemTime) -> Vec<IssuedLeafSnapshot> {
+        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut issued, now);
+        issued
+            .iter()
+            .flat_map(|(identity, leaves)| {
+                leaves.iter().map(|leaf| IssuedLeafSnapshot {
+                    identity: identity.clone(),
+                    leaf: leaf.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Install snapshot records into this issuer's registry, e.g.
+    /// into a fresh issuer after a restart, so revocation lookup by
+    /// incarnation and the per-incarnation unexpired-leaf cap keep
+    /// working on the restored records.
+    ///
+    /// Records already expired at `now` are pruned (not restored,
+    /// and not counted by the checks below). The rest is validated
+    /// as a whole before anything is installed: a duplicate serial
+    /// (within the snapshot or against a record already held) or an
+    /// incarnation that would exceed
+    /// [`MAX_UNEXPIRED_LEAVES_PER_INCARNATION`] unexpired leaves
+    /// refuses the whole restore with no partial state. Restored
+    /// records keep their snapshot order within an incarnation.
+    pub fn restore(
+        &self,
+        snapshot: Vec<IssuedLeafSnapshot>,
+        now: SystemTime,
+    ) -> Result<(), RegistryRestoreError> {
+        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        prune_expired(&mut issued, now);
+        let mut serials: BTreeSet<u128> = issued
+            .values()
+            .flat_map(|leaves| leaves.iter().map(|leaf| leaf.serial))
+            .collect();
+        let mut counts: BTreeMap<PodIdentity, usize> = issued
+            .iter()
+            .map(|(identity, leaves)| (identity.clone(), leaves.len()))
+            .collect();
+        let mut live = Vec::new();
+        for record in snapshot {
+            if record.leaf.not_after <= now {
+                continue;
+            }
+            if !serials.insert(record.leaf.serial) {
+                return Err(RegistryRestoreError::DuplicateSerial {
+                    serial: record.leaf.serial,
+                });
+            }
+            let count = counts.entry(record.identity.clone()).or_default();
+            *count += 1;
+            if *count > MAX_UNEXPIRED_LEAVES_PER_INCARNATION {
+                return Err(RegistryRestoreError::TooManyLeaves {
+                    identity: record.identity,
+                    limit: MAX_UNEXPIRED_LEAVES_PER_INCARNATION,
+                });
+            }
+            live.push(record);
+        }
+        for record in live {
+            issued.entry(record.identity).or_default().push(record.leaf);
+        }
+        Ok(())
     }
 
     /// Drop every record whose leaf has expired by `now` (a leaf is
@@ -589,5 +709,150 @@ mod tests {
             .unwrap();
         assert_eq!(issuer.issued_serials(&identity), vec![second.serial]);
         assert_ne!(first.serial, second.serial);
+    }
+
+    fn record(identity: &PodIdentity, serial: u128, not_after: SystemTime) -> IssuedLeafSnapshot {
+        IssuedLeafSnapshot {
+            identity: identity.clone(),
+            leaf: IssuedPodLeaf {
+                serial,
+                node: "agent-a".into(),
+                not_after,
+            },
+        }
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_revocation_lookup_and_the_cap() {
+        let (original, _trust) = issuer();
+        let web_pod = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let other_pod = pod("db-0", Some("agent-a"), 7);
+        let other = PodIdentity::new("db-0", 7).unwrap();
+        let request = csr("pod.web-0.r42");
+        // Fill one incarnation to the cap and record one leaf for
+        // another, then snapshot as a shell persisting it would.
+        let mut serials = Vec::new();
+        for _ in 0..MAX_UNEXPIRED_LEAVES_PER_INCARNATION {
+            serials.push(
+                original
+                    .issue("agent-a", true, Some(&web_pod), 42, &request, t0())
+                    .unwrap()
+                    .serial,
+            );
+        }
+        let other_leaf = original
+            .issue("agent-a", true, Some(&other_pod), 7, &request, t0())
+            .unwrap();
+        let snapshot = original.snapshot(t0());
+        assert_eq!(snapshot.len(), MAX_UNEXPIRED_LEAVES_PER_INCARNATION + 1);
+
+        // Restore into a fresh issuer (a restart): revocation lookup
+        // returns the same serials per incarnation, records intact.
+        let (restored, _trust) = issuer();
+        restored.restore(snapshot, t0()).unwrap();
+        assert_eq!(restored.issued_serials(&identity), serials);
+        assert_eq!(restored.issued_serials(&other), vec![other_leaf.serial]);
+        assert_eq!(restored.issued(&identity), original.issued(&identity));
+        // The cap still refuses a ninth unexpired leaf for the
+        // restored incarnation, and records nothing.
+        let err = restored
+            .issue("agent-a", true, Some(&web_pod), 42, &request, t0())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PodCsrError::TooManyLeaves {
+                    limit: MAX_UNEXPIRED_LEAVES_PER_INCARNATION
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(restored.issued_serials(&identity), serials);
+        // The other incarnation is under its own cap and can issue.
+        restored
+            .issue("agent-a", true, Some(&other_pod), 7, &request, t0())
+            .unwrap();
+        assert_eq!(restored.issued_serials(&other).len(), 2);
+    }
+
+    #[test]
+    fn restore_prunes_expired_records_and_snapshot_omits_them() {
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let (issuer, _trust) = issuer();
+        // One expired record (expired exactly at `now` counts) and
+        // one live: only the live one is restored, and a duplicate
+        // serial shared with the expired record does not refuse the
+        // restore because pruning happens first.
+        issuer
+            .restore(
+                vec![
+                    record(&identity, 1, t0()),
+                    record(&identity, 1, t0() + POD_LEAF_VALIDITY),
+                    record(&identity, 2, t0() - Duration::from_secs(1)),
+                ],
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(issuer.issued_serials(&identity), vec![1]);
+        // A snapshot taken after the live record expires is empty,
+        // and the registry itself was pruned.
+        assert!(issuer.snapshot(t0() + POD_LEAF_VALIDITY).is_empty());
+        assert!(issuer.issued_serials(&identity).is_empty());
+    }
+
+    #[test]
+    fn restore_rejects_duplicate_serials_and_over_cap_with_no_partial_state() {
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let other = PodIdentity::new("db-0", 7).unwrap();
+        let live = t0() + POD_LEAF_VALIDITY;
+        let (issuer, _trust) = issuer();
+        issuer
+            .restore(vec![record(&other, 100, live)], t0())
+            .unwrap();
+
+        // Duplicate within the snapshot, across incarnations: the
+        // valid records around it must not be installed either.
+        let err = issuer
+            .restore(
+                vec![
+                    record(&identity, 1, live),
+                    record(&other, 1, live),
+                    record(&identity, 2, live),
+                ],
+                t0(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RegistryRestoreError::DuplicateSerial { serial: 1 },
+            "{err}"
+        );
+        assert!(issuer.issued_serials(&identity).is_empty());
+        assert_eq!(issuer.issued_serials(&other), vec![100]);
+
+        // Duplicate against a record already held (restoring the
+        // same snapshot twice) is likewise refused whole.
+        let err = issuer
+            .restore(vec![record(&identity, 100, live)], t0())
+            .unwrap_err();
+        assert_eq!(err, RegistryRestoreError::DuplicateSerial { serial: 100 });
+        assert!(issuer.issued_serials(&identity).is_empty());
+
+        // Over the per-incarnation cap: refused whole, nothing
+        // installed for that incarnation.
+        let over_cap: Vec<_> = (0..=MAX_UNEXPIRED_LEAVES_PER_INCARNATION as u128)
+            .map(|serial| record(&identity, serial, live))
+            .collect();
+        let err = issuer.restore(over_cap, t0()).unwrap_err();
+        assert_eq!(
+            err,
+            RegistryRestoreError::TooManyLeaves {
+                identity: identity.clone(),
+                limit: MAX_UNEXPIRED_LEAVES_PER_INCARNATION,
+            }
+        );
+        assert!(issuer.issued_serials(&identity).is_empty());
+        assert_eq!(issuer.issued_serials(&other), vec![100]);
     }
 }
