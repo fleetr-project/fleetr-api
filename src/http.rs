@@ -27,7 +27,9 @@
 //!   `pod.<name>.r<createRevision>` identity is stamped, valid one
 //!   hour. A Pod bound to another Node, a stale incarnation claim and
 //!   a non-agent identity are 403 (and denial-audited when they reach
-//!   the issuer core), a malformed CSR or PEM body is 400, and a
+//!   the issuer core), a malformed CSR or PEM body is 400, an
+//!   incarnation already holding the maximum unexpired leaves is 429
+//!   (not denial-audited), and a
 //!   missing Pod is 404 when the request is otherwise authorized to
 //!   reach the core (the authorization layers deny a missing Pod to a
 //!   self-scoped agent first, as for Pod status). The issuer is
@@ -268,6 +270,10 @@ pub enum ClientError {
     Unavailable(String),
     /// The client's certificate identity may not perform this operation (HTTP 403).
     Forbidden(String),
+    /// The requester is authorized but too frequent (HTTP 429), e.g. a
+    /// Pod incarnation already holds the maximum unexpired leaves.
+    /// Retry after the stated condition clears; not a denial.
+    TooManyRequests(String),
 }
 
 /// One line of a watch stream.
@@ -624,6 +630,7 @@ fn status_of(e: &ClientError) -> StatusCode {
         ClientError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         ClientError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         ClientError::Forbidden(_) => StatusCode::FORBIDDEN,
+        ClientError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS, // 429
     }
 }
 
@@ -2098,13 +2105,17 @@ impl Server {
     /// Map an issuer-core refusal to the wire error, denial-auditing
     /// the authorization denials (stale incarnation, wrong Node,
     /// non-agent) that reached the core. A missing Pod is 404, a bad
-    /// CSR is 400, and a signing failure (e.g. an expired CA) is 503:
+    /// CSR is 400, hitting the per-incarnation unexpired-leaf cap is
+    /// 429 (authorized, just too frequent, so not denial-audited),
+    /// and a signing failure (e.g. an expired CA) is 503:
     /// retrying after the operator fixes the CA can succeed, and
     /// nothing was issued meanwhile.
     fn pod_csr_error(&self, actor: &str, name: &str, e: PodCsrError) -> ClientError {
         match e {
             PodCsrError::PodNotFound => ClientError::Api(Error::NotFound),
             PodCsrError::BadCsr(_) => bad(e.to_string()),
+            // Authorized but too frequent: 429, and not denial-audited.
+            e @ PodCsrError::TooManyLeaves { .. } => ClientError::TooManyRequests(e.to_string()),
             PodCsrError::Signing(_) => ClientError::Unavailable(e.to_string()),
             denial => {
                 self.refresh_rbac();

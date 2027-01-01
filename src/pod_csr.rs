@@ -37,6 +37,15 @@ use std::time::{Duration, SystemTime};
 /// validity is the bound that makes revocation best-effort acceptable.
 pub const POD_LEAF_VALIDITY: Duration = Duration::from_secs(3600);
 
+/// Most unexpired leaves one Pod incarnation may hold at once. A
+/// normally renewing agent holds two or three unexpired records (the
+/// current leaf, its renewal at two thirds of the life, and briefly
+/// the previous one), so 8 is a small multiple of that overlap: ample
+/// headroom for retries and clock skew, while a buggy agent spamming
+/// CSRs for its own Pod cannot grow its registry entry without bound.
+/// Issuance resumes once old leaves expire and are pruned.
+pub const MAX_UNEXPIRED_LEAVES_PER_INCARNATION: usize = 8;
+
 /// One leaf this issuer minted, recorded so revocation can find the
 /// serials issued for a Pod incarnation (on Pod deletion, or for the
 /// old Node's leaf on reschedule).
@@ -53,7 +62,8 @@ pub struct IssuedPodLeaf {
 /// Why a Pod CSR was not signed. The denial variants are refused
 /// before any signing and issue nothing; the HTTP layer maps them to
 /// 403 (404 for [`PodCsrError::PodNotFound`]), [`PodCsrError::BadCsr`]
-/// to 400, and [`PodCsrError::Signing`] to 503.
+/// to 400, [`PodCsrError::TooManyLeaves`] to 429, and
+/// [`PodCsrError::Signing`] to 503.
 #[derive(Debug)]
 pub enum PodCsrError {
     /// The requester is not an agent identity. Only the agent of the
@@ -73,6 +83,12 @@ pub enum PodCsrError {
     /// proof-of-possession signature, or an unsupported key algorithm
     /// (see [`Ca::sign_pod_csr`]).
     BadCsr(fleetr_pki::Error),
+    /// The incarnation already holds
+    /// [`MAX_UNEXPIRED_LEAVES_PER_INCARNATION`] unexpired leaves.
+    /// The requester is authorized, just too frequent, so this is not
+    /// a denial (no denial-audit reason); retrying after old leaves
+    /// expire can succeed.
+    TooManyLeaves { limit: usize },
     /// Signing failed for a reason that is not the requester's fault,
     /// e.g. the CA has expired.
     Signing(fleetr_pki::Error),
@@ -100,7 +116,9 @@ impl PodCsrError {
             PodCsrError::PodNotFound => Some("pod not found"),
             PodCsrError::WrongNode { .. } => Some("pod bound to another node"),
             PodCsrError::StaleIncarnation { .. } => Some("stale pod incarnation"),
-            PodCsrError::BadCsr(_) | PodCsrError::Signing(_) => None,
+            PodCsrError::BadCsr(_)
+            | PodCsrError::TooManyLeaves { .. }
+            | PodCsrError::Signing(_) => None,
         }
     }
 }
@@ -122,6 +140,11 @@ impl fmt::Display for PodCsrError {
                 f,
                 "claimed create revision {claimed} is not the Pod's current \
                  incarnation (create revision {current})"
+            ),
+            PodCsrError::TooManyLeaves { limit } => write!(
+                f,
+                "Pod incarnation already holds the maximum of {limit} unexpired leaves; \
+                 retry after old leaves expire"
             ),
             PodCsrError::BadCsr(e) => write!(f, "bad certificate signing request: {e}"),
             PodCsrError::Signing(e) => write!(f, "signing the Pod leaf failed: {e}"),
@@ -164,12 +187,12 @@ impl PodCsrIssuer {
     /// the leaf is returned.
     ///
     /// Expired registry records are pruned on every call, so the
-    /// registry holds only leaves that could still be presented.
-    /// shortcut: no per-incarnation cap or rate limit; an agent
-    /// renewing normally holds two or three unexpired records, and a
-    /// buggy agent spamming CSRs for its own Pod grows its own entry
-    /// until they expire an hour later. Add a cap with the revocation
-    /// child if that matters.
+    /// registry holds only leaves that could still be presented. At
+    /// most [`MAX_UNEXPIRED_LEAVES_PER_INCARNATION`] unexpired leaves
+    /// are held per incarnation: the cap is checked after pruning and
+    /// after the authorization denials (so a wrong-Node request still
+    /// gets its denial, not the cap error) and before signing, and a
+    /// refused request records nothing.
     pub fn issue(
         &self,
         requester: &str,
@@ -200,6 +223,17 @@ impl PodCsrIssuer {
         }
         let identity =
             PodIdentity::new(pod.metadata.name.clone(), current).map_err(PodCsrError::Signing)?;
+        let held = self
+            .issued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&identity)
+            .map_or(0, Vec::len);
+        if held >= MAX_UNEXPIRED_LEAVES_PER_INCARNATION {
+            return Err(PodCsrError::TooManyLeaves {
+                limit: MAX_UNEXPIRED_LEAVES_PER_INCARNATION,
+            });
+        }
         let leaf = self
             .ca
             .sign_pod_csr(csr_der, &identity, now, POD_LEAF_VALIDITY)
@@ -421,6 +455,57 @@ mod tests {
             assert!(!err.is_denial());
         }
         assert!(issuer.issued_serials(&identity).is_empty());
+    }
+
+    #[test]
+    fn unexpired_leaf_cap_refuses_before_signing_and_resumes_after_expiry() {
+        let (issuer, _trust) = issuer();
+        let pod = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let request = csr("pod.web-0.r42");
+        // Issuing up to the cap succeeds; every leaf is recorded.
+        let mut serials = Vec::new();
+        for _ in 0..MAX_UNEXPIRED_LEAVES_PER_INCARNATION {
+            let leaf = issuer
+                .issue("agent-a", true, Some(&pod), 42, &request, t0())
+                .unwrap();
+            serials.push(leaf.serial);
+        }
+        assert_eq!(issuer.issued_serials(&identity), serials);
+        // The next request is refused with the cap error, is not a
+        // denial, and mints/records nothing.
+        let err = issuer
+            .issue("agent-a", true, Some(&pod), 42, &request, t0())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PodCsrError::TooManyLeaves {
+                    limit: MAX_UNEXPIRED_LEAVES_PER_INCARNATION
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!err.is_denial());
+        assert_eq!(err.denial_reason(), None);
+        assert_eq!(issuer.issued_serials(&identity), serials);
+        // A wrong-Node request at the cap still gets its denial, not
+        // the cap error: authorization runs first.
+        let err = issuer
+            .issue("agent-b", true, Some(&pod), 42, &request, t0())
+            .unwrap_err();
+        assert!(
+            matches!(&err, PodCsrError::WrongNode { bound: Some(node) } if node == "agent-a"),
+            "{err:?}"
+        );
+        assert_eq!(issuer.issued_serials(&identity), serials);
+        // Once the held leaves expire, pruning frees the cap and
+        // issuance succeeds again, recording only the new leaf.
+        let later = t0() + POD_LEAF_VALIDITY;
+        let leaf = issuer
+            .issue("agent-a", true, Some(&pod), 42, &request, later)
+            .unwrap();
+        assert_eq!(issuer.issued_serials(&identity), vec![leaf.serial]);
     }
 
     #[test]
