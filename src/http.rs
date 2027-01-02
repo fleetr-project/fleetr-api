@@ -39,6 +39,30 @@
 //!   precondition in fleetr-pki's `docs/pod-mtls.md`). Issued serials
 //!   are recorded in memory on the issuing member for revocation
 //!   ([`Server::pod_csr_issued_serials`]).
+//! - `POST /v1/Service/{name}/csr` with a [`ServiceCsrRequest`] body
+//!   (`{"podName":..,"createRevision":..,"csrPem":..}`) signs a Service
+//!   leaf certificate for `svc.<name>`, returning a
+//!   [`ServiceCsrResponse`] of the same shape as [`PodCsrResponse`].
+//!   Only the agent of the Node the named endpoint Pod incarnation is
+//!   bound to may ask, and only when the Service selector designates
+//!   that Pod an endpoint (fleetr-api#159, see [`crate::service_csr`]
+//!   for the policy, including why readiness is not required): the
+//!   identity the CSR requested is ignored and the authorized
+//!   `svc.<name>` identity is stamped, valid one hour. A Pod bound to
+//!   another Node, a stale incarnation claim, a Pod the selector does
+//!   not designate and a non-agent identity are 403 (and
+//!   denial-audited when they reach the issuer core), a malformed CSR
+//!   or PEM body is 400, an endpoint incarnation already holding the
+//!   maximum unexpired leaves for the Service is 429 (not
+//!   denial-audited), and a missing Service or Pod is 404 when the
+//!   request is otherwise authorized to reach the core (the
+//!   authorization layers deny a missing Service or endpoint first).
+//!   The issuer is host-installed
+//!   ([`Server::set_service_csr_issuer`]); without one the route
+//!   answers `Unavailable` (503), and the host does not install one
+//!   yet, so no Service leaf is issued for real traffic. Issued
+//!   serials are recorded in memory on the issuing member for
+//!   revocation ([`Server::service_csr_issued_serials`]).
 //! - `GET /v1/{Kind}/{name}` get, `GET /v1/{Kind}` list as `{"items":[..],"revision":N}`;
 //!   both take `?rev=N` or `?time=MS` (ms since the Unix epoch) for time travel.
 //! - `GET /v1/watch?from=N[&kind=Kind]` streams one JSON [`WatchLine`] per line.
@@ -123,6 +147,7 @@
 //! | `POST /v1/Pod/{name}/bind` | yes | yes | no |
 //! | `GET /v1/Pod/{name}/logs` | yes | no | no |
 //! | `POST /v1/Pod/{name}/csr` | no | no | Pods bound to its own Node |
+//! | `POST /v1/Service/{name}/csr` | no | no | endpoint Pod incarnations bound to its own Node |
 //!
 //! Two fields are narrower than their rows: a Node's `status.podCidr` and a Service's
 //! `status.clusterIp` (the addresses the controller allocated) are server-owned, so only
@@ -142,11 +167,12 @@
 //! The verb matrix itself is server configuration too (fleetr-api#137): the host may
 //! install a [`VerbMatrix`] with [`Server::set_verb_matrix`], granting or denying a
 //! whole verb ([`MatrixVerb`]: read, history, watch, plan, audit, metrics, logs,
-//! bind, create, update, status, delete, health, pod-csr) per role. `pod-csr`
-//! is the one verb whose guardrail admits no Admin/Node exception: only an
-//! Agent, and only for a Pod bound to its identity, may request a Pod leaf,
-//! so granting the verb to another role still issues nothing (the issuer
-//! core refuses a non-agent identity as well). The default matrix is
+//! bind, create, update, status, delete, health, pod-csr, service-csr) per
+//! role. `pod-csr` and `service-csr` are the verbs whose guardrail admits no
+//! Admin/Node exception: only an Agent, and only for a Pod (or, for a
+//! Service leaf, an endpoint Pod incarnation) bound to its identity, may
+//! request a leaf, so granting either verb to another role still issues
+//! nothing (the issuer cores refuse a non-agent identity as well). The default matrix is
 //! exactly the table above, so with nothing installed decisions are unchanged. A
 //! granted verb is necessary, not sufficient: the kind and self-scope guardrails
 //! above still apply (an Agent granted `delete` may delete only its own Node/Lease;
@@ -188,10 +214,11 @@
 //! check of a write verb is advisory only (design doc section 3): a
 //! stale snapshot here must neither resurrect a revoked write nor deny a
 //! just-granted one, so would-deny writes are recorded and forwarded for
-//! the leader to decide; reads, watch, logs, plan, audit, metrics and
-//! pod-csr still deny locally (pod-csr signs on this member, so there
-//! is no leader write to defer to; the issuer core re-checks the
-//! binding and incarnation against a linearizable read). The host installs mode and snapshot with
+//! the leader to decide; reads, watch, logs, plan, audit, metrics,
+//! pod-csr and service-csr still deny locally (the CSR routes sign on
+//! this member, so there is no leader write to defer to; the issuer
+//! cores re-check the binding and incarnation against a linearizable
+//! read). The host installs mode and snapshot with
 //! [`Server::set_rbac`], or store-backed evaluation with
 //! [`Server::set_rbac_from_store`]; the default snapshot is the seeded
 //! policy of design doc section 5. Role/Binding writes additionally pass
@@ -216,6 +243,7 @@ use crate::policy::{
     DenialCoalescer, DenialRecord, PolicyKind, PolicySnapshot, PolicyWrite,
     Request as PolicyRequest, Verb,
 };
+use crate::service_csr::{is_service_endpoint, ServiceCsrError, ServiceCsrIssuer};
 
 pub use crate::cluster::RbacMode;
 use crate::request_metrics::RequestRecorder;
@@ -551,6 +579,7 @@ pub struct Server {
     log_fetcher: Mutex<Option<Arc<dyn LogFetcher>>>,
     metrics_fetcher: Mutex<Option<Arc<dyn MetricsFetcher>>>,
     pod_csr_issuer: Mutex<Option<Arc<PodCsrIssuer>>>,
+    service_csr_issuer: Mutex<Option<Arc<ServiceCsrIssuer>>>,
     rbac: Arc<Mutex<RbacState>>,
     /// Host-installed identity-to-role overrides (fleetr-api#120); empty
     /// means the built-in [`role_of`] defaults for every identity.
@@ -704,14 +733,16 @@ pub enum MatrixVerb {
     Status,
     /// `DELETE /v1/{Kind}/{name}`.
     Delete,
-    /// `POST /v1/Pod/{name}/csr`. Appended last so earlier verbs keep
-    /// their declaration order.
+    /// `POST /v1/Pod/{name}/csr`. Appended after the original verbs so
+    /// they keep their declaration order.
     PodCsr,
+    /// `POST /v1/Service/{name}/csr`. Appended last, like `PodCsr`.
+    ServiceCsr,
 }
 
 impl MatrixVerb {
     /// Every verb, in declaration order.
-    pub const ALL: [MatrixVerb; 14] = [
+    pub const ALL: [MatrixVerb; 15] = [
         MatrixVerb::Health,
         MatrixVerb::Read,
         MatrixVerb::History,
@@ -726,6 +757,7 @@ impl MatrixVerb {
         MatrixVerb::Status,
         MatrixVerb::Delete,
         MatrixVerb::PodCsr,
+        MatrixVerb::ServiceCsr,
     ];
 
     /// The configuration name of this verb (see [`VerbMatrix::from_names`]).
@@ -745,6 +777,7 @@ impl MatrixVerb {
             MatrixVerb::Status => "status",
             MatrixVerb::Delete => "delete",
             MatrixVerb::PodCsr => "pod-csr",
+            MatrixVerb::ServiceCsr => "service-csr",
         }
     }
 
@@ -775,10 +808,11 @@ impl Role {
 /// [`Server::set_verb_matrix`]. The [`Default`] is exactly the matrix in
 /// the module docs: `Admin` every verb, `Node` health/read/bind/create/
 /// update/status/delete, `Agent` health/read/create/update/status/
-/// pod-csr, with the kind and self-scope guardrails of the module docs
-/// applied on top of every granted verb (for `pod-csr` the guardrail
-/// admits only an Agent asking for a Pod bound to itself, so the
-/// `Admin` grant of every verb still issues no Pod leaf). In
+/// pod-csr/service-csr, with the kind and self-scope guardrails of the
+/// module docs applied on top of every granted verb (for `pod-csr` and
+/// `service-csr` the guardrail admits only an Agent asking for a Pod,
+/// or an endpoint Pod incarnation, bound to itself, so the `Admin`
+/// grant of every verb still issues no leaf). In
 /// [`RbacMode::Enforce`] the policy snapshot replaces this matrix, as
 /// before.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -800,7 +834,7 @@ impl Default for VerbMatrix {
                 ),
                 (
                     Role::Agent,
-                    [Health, Read, Create, Update, Status, PodCsr]
+                    [Health, Read, Create, Update, Status, PodCsr, ServiceCsr]
                         .into_iter()
                         .collect(),
                 ),
@@ -942,8 +976,11 @@ fn authorize(
 /// and self-scope guardrails of the module docs. With the default
 /// matrix the decisions are exactly the pre-configuration ones.
 /// `pod_node_name` is the stored Pod's `spec.node_name` for a Pod status
-/// write or Pod CSR request (`None` when the Pod is missing or
-/// unbound); other routes ignore it. `node_spec_capacity_only` says a
+/// write or Pod CSR request, and for a Service CSR request the
+/// `spec.node_name` of the named endpoint Pod when the Service
+/// selector designates it (`None` when the Pod or Service is missing,
+/// the Pod is unbound, or the selector does not designate it); other
+/// routes ignore it. `node_spec_capacity_only` says a
 /// Node update's submitted spec differs from the stored Node's spec at
 /// most in `capacity` (`false` when another field differs or the Node
 /// is missing); only an
@@ -1028,6 +1065,25 @@ fn authorize_with_matrix(
             } else {
                 forbidden(format!(
                     "{who} may not request a leaf certificate for Pod {name}"
+                ))
+            }
+        }
+        (&Method::POST, ["v1", "Service", name, "csr"]) => {
+            // Only the agent of the Node the named endpoint Pod
+            // incarnation is bound to may hold a Service leaf
+            // (fleetr-api#159): the verb, the Agent role and the
+            // endpoint binding must all hold, so Admin (granted every
+            // verb by default) and Node are denied here and again by
+            // the issuer core. `pod_node_name` is filled only for a
+            // selector-designated endpoint, so a missing Service, a
+            // missing or unbound Pod, and a non-endpoint Pod match
+            // no agent.
+            if allows(MatrixVerb::ServiceCsr) && role == Role::Agent && pod_node_name == Some(actor)
+            {
+                Ok(())
+            } else {
+                forbidden(format!(
+                    "{who} may not request a leaf certificate for Service {name}"
                 ))
             }
         }
@@ -1135,11 +1191,16 @@ fn authorize_with_matrix(
 /// The RBAC question one routable request asks, or `None` for healthz and
 /// unroutable requests (the router answers those). `pod_node_name` reads
 /// the stored Pod for `status`/`logs`/`pod-csr` self-scope; a missing
-/// Pod matches no self grant. `node_spec_capacity_only` compares a Node
+/// Pod matches no self grant. `service_endpoint_node_name` reads the
+/// stored Service and the endpoint Pod the request body names for
+/// `service-csr` self-scope, returning that Pod's `spec.node_name`
+/// only when the Service selector designates it an endpoint; anything
+/// else matches no self grant. `node_spec_capacity_only` compares a Node
 /// update's submitted spec with the stored Node's spec; a missing Node
 /// or a change beyond `capacity` matches no `self` grant for the update
 /// (fleetr-api#133,
 /// fleetr-api#135).
+#[allow(clippy::too_many_arguments)]
 fn policy_request(
     actor: &str,
     method: &Method,
@@ -1147,6 +1208,7 @@ fn policy_request(
     query: &str,
     body: &[u8],
     pod_node_name: impl Fn(&str) -> Option<String>,
+    service_endpoint_node_name: impl Fn(&str, &[u8]) -> Option<String>,
     node_spec_capacity_only: impl Fn(&str, &[u8]) -> bool,
 ) -> Option<PolicyRequest> {
     let kinded = |verb: Verb, kind: Kind, name: Option<&str>| {
@@ -1171,6 +1233,10 @@ fn policy_request(
         }
         (&Method::POST, ["v1", "Pod", name, "csr"]) => Some(
             kinded(Verb::PodCsr, Kind::Pod, Some(name)).with_pod_node_name(pod_node_name(name)),
+        ),
+        (&Method::POST, ["v1", "Service", name, "csr"]) => Some(
+            kinded(Verb::ServiceCsr, Kind::Service, Some(name))
+                .with_pod_node_name(service_endpoint_node_name(name, body)),
         ),
         (&Method::PUT, ["v1", kind, name, "status"]) => {
             let kind = parse_kind(kind).ok()?;
@@ -1410,6 +1476,7 @@ impl Server {
             log_fetcher: Mutex::new(None),
             metrics_fetcher: Mutex::new(None),
             pod_csr_issuer: Mutex::new(None),
+            service_csr_issuer: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
             identity_roles: Mutex::new(BTreeMap::new()),
             verb_matrix: Mutex::new(VerbMatrix::default()),
@@ -1438,6 +1505,7 @@ impl Server {
             log_fetcher: Mutex::new(None),
             metrics_fetcher: Mutex::new(None),
             pod_csr_issuer: Mutex::new(None),
+            service_csr_issuer: Mutex::new(None),
             rbac: Arc::new(Mutex::new(RbacState::default())),
             identity_roles: Mutex::new(BTreeMap::new()),
             verb_matrix: Mutex::new(VerbMatrix::default()),
@@ -1501,6 +1569,34 @@ impl Server {
     /// is in memory on this member only (see [`crate::pod_csr`]).
     pub fn pod_csr_issued_serials(&self, identity: &fleetr_pki::PodIdentity) -> Vec<u128> {
         self.pod_csr_issuer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(Vec::new, |issuer| issuer.issued_serials(identity))
+    }
+
+    /// Install the Service CSR issuer behind
+    /// `POST /v1/Service/{name}/csr` (fleetr-api#159), replacing any
+    /// earlier one. Without one the route answers `Unavailable`
+    /// (503): the host does not install one yet, so no Service leaf
+    /// is issued for real traffic until the delivery child enables
+    /// it (see [`crate::service_csr`]). Replacing the issuer drops
+    /// the old one's issued-serial registry with it.
+    pub fn set_service_csr_issuer(&self, issuer: Arc<ServiceCsrIssuer>) {
+        *self
+            .service_csr_issuer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(issuer);
+    }
+
+    /// Every serial this member's Service CSR issuer has recorded
+    /// for one Service, across its endpoint incarnations, in
+    /// (endpoint, issuance) order: what revocation revokes when the
+    /// Service is deleted. Empty when no issuer is installed or
+    /// nothing was issued for it. The registry is in memory on this
+    /// member only (see [`crate::service_csr`]).
+    pub fn service_csr_issued_serials(&self, identity: &fleetr_pki::ServiceIdentity) -> Vec<u128> {
+        self.service_csr_issuer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -2142,6 +2238,119 @@ impl Server {
         }
     }
 
+    /// Sign a Service leaf for Service `name` from the agent's CSR
+    /// (fleetr-api#159). Authorization already ran at the choke
+    /// point ([`Server::authorize_request`]); this re-reads the
+    /// stored Service and the named endpoint Pod at one linearizable
+    /// point and lets the issuer core decide against that state, so
+    /// a Pod rescheduled, re-created or deselected since the
+    /// authorization read is denied here, not signed for. Core
+    /// denials that reach this point (a stale incarnation claim, a
+    /// non-endpoint Pod, or a wrong-Node/non-agent request an
+    /// all-scope policy grant or break-glass `admin` let through)
+    /// are denial-audited like policy denials; a missing Service or
+    /// Pod is 404 and not audited. Nothing is written to the store:
+    /// the issued serial is recorded in the issuer's in-memory
+    /// registry only.
+    async fn service_csr(
+        &self,
+        actor: &str,
+        name: &str,
+        req: &ServiceCsrRequest,
+    ) -> Result<ServiceCsrResponse, ClientError> {
+        let issuer = self
+            .service_csr_issuer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                ClientError::Unavailable("no Service CSR issuer installed on this server".into())
+            })?;
+        let csr_der = decode_csr_pem(&req.csr_pem)?;
+        let at = self.read_point().await?;
+        // Pin one revision so the Service and the Pod describe the
+        // same moment: the selector checked is the selector stored
+        // alongside the Pod it is checked against.
+        let (service, pod) = self
+            .read(|r| -> Result<(Option<Service>, Option<Pod>), Error> {
+                let (services, revision) = r.list::<Service>(at)?;
+                let service = services
+                    .into_iter()
+                    .find(|service| service.metadata.name == name);
+                let pod = match r.get::<Pod>(&req.pod_name, Some(revision)) {
+                    Ok(pod) => Some(pod),
+                    Err(Error::NotFound) => None,
+                    Err(e) => return Err(e),
+                };
+                Ok((service, pod))
+            })
+            .map_err(ClientError::Api)?;
+        let is_agent = self.role(actor) == Some(Role::Agent);
+        match issuer.issue(
+            actor,
+            is_agent,
+            service.as_ref(),
+            pod.as_ref(),
+            req.create_revision,
+            &csr_der,
+            SystemTime::now(),
+        ) {
+            Ok(leaf) => Ok(ServiceCsrResponse {
+                identity: leaf.identity.to_string(),
+                serial: format!("{:032x}", leaf.serial),
+                cert_pem: leaf.to_pem(),
+                not_after_ms: leaf
+                    .not_after
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64),
+            }),
+            Err(e) => Err(self.service_csr_error(actor, name, e)),
+        }
+    }
+
+    /// Map an issuer-core refusal to the wire error, denial-auditing
+    /// the authorization denials (stale incarnation, non-endpoint
+    /// Pod, wrong Node, non-agent) that reached the core. A missing
+    /// Service or Pod is 404, a bad CSR is 400, hitting the
+    /// per-holder unexpired-leaf cap is 429 (authorized, just too
+    /// frequent, so not denial-audited), and a signing failure
+    /// (e.g. an expired CA) is 503.
+    fn service_csr_error(&self, actor: &str, name: &str, e: ServiceCsrError) -> ClientError {
+        match e {
+            ServiceCsrError::ServiceNotFound | ServiceCsrError::PodNotFound => {
+                ClientError::Api(Error::NotFound)
+            }
+            ServiceCsrError::BadCsr(_) => bad(e.to_string()),
+            // Authorized but too frequent: 429, and not denial-audited.
+            e @ ServiceCsrError::TooManyLeaves { .. } => {
+                ClientError::TooManyRequests(e.to_string())
+            }
+            ServiceCsrError::Signing(_) => ClientError::Unavailable(e.to_string()),
+            denial => {
+                self.refresh_rbac();
+                let policy_revision = self
+                    .rbac
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot
+                    .revision();
+                if let Some(reason) = denial.denial_reason() {
+                    self.record_denial_reason(
+                        actor,
+                        Verb::ServiceCsr,
+                        PolicyKind::Service,
+                        name,
+                        reason,
+                        policy_revision,
+                    );
+                }
+                ClientError::Forbidden(format!(
+                    "forbidden: identity {actor:?} may not service-csr Service/{name} ({denial})"
+                ))
+            }
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Core> {
         // A panic while holding the lock leaves the state consistent (writes are single
         // store applies), so a poisoned lock is still usable.
@@ -2625,6 +2834,23 @@ impl Server {
                     .ok()
                     .and_then(|pod| pod.spec.node_name)
             },
+            // The endpoint Pod a Service CSR request names, read
+            // against the stored Service selector the same way: the
+            // local store, which may lag the leader on a replicated
+            // server. Only a selector-designated endpoint yields its
+            // Node; a missing Service or Pod, an unparseable body and
+            // a non-endpoint Pod match no self grant, and the issuer
+            // core re-checks against a linearizable read.
+            |name, body| {
+                let req: ServiceCsrRequest = serde_json::from_slice(body).ok()?;
+                let service = self.read(|r| r.get::<Service>(name, None)).ok()?;
+                let pod = self.read(|r| r.get::<Pod>(&req.pod_name, None)).ok()?;
+                if is_service_endpoint(&service, &pod) {
+                    pod.spec.node_name
+                } else {
+                    None
+                }
+            },
             // The stored Node is read the same way as the stored Pod
             // above: the local store, which may lag the leader on a
             // replicated server (module docs, fleetr-api#133). A missing
@@ -2773,6 +2999,14 @@ impl Server {
                     &self.pod_csr(actor, name, &req).await?,
                 ))
             }
+            (&Method::POST, ["v1", "Service", name, "csr"]) => {
+                let req: ServiceCsrRequest =
+                    serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+                Ok(json_resp(
+                    StatusCode::OK,
+                    &self.service_csr(actor, name, &req).await?,
+                ))
+            }
             (&Method::PUT, ["v1", kind, name, "status"]) => {
                 let call = Call {
                     method: &Method::PUT,
@@ -2905,7 +3139,7 @@ impl Server {
 /// The route template a request counts under in
 /// [`Server::request_metrics`]: the matched route with kind and name
 /// replaced by placeholders, so cardinality is bounded by this table
-/// (14 templates) plus [`UNMATCHED_ROUTE`]. An unknown kind, an
+/// (15 templates) plus [`UNMATCHED_ROUTE`]. An unknown kind, an
 /// unsupported method on a known path, and every other path are
 /// `unmatched`, never a per-path entry. This mirrors the match in
 /// `route`/`object_call`; keep them in step.
@@ -2920,6 +3154,7 @@ fn route_template(method: &Method, path: &str) -> &'static str {
         (&Method::POST, ["v1", "audit"]) => "POST /v1/audit",
         (&Method::POST, ["v1", "Pod", _, "bind"]) => "POST /v1/Pod/{name}/bind",
         (&Method::POST, ["v1", "Pod", _, "csr"]) => "POST /v1/Pod/{name}/csr",
+        (&Method::POST, ["v1", "Service", _, "csr"]) => "POST /v1/Service/{name}/csr",
         (&Method::PUT, ["v1", kind, _, "status"]) if parse_kind(kind).is_ok() => {
             "PUT /v1/{kind}/{name}/status"
         }
@@ -2969,12 +3204,39 @@ pub struct PodCsrResponse {
     pub not_after_ms: u64,
 }
 
+/// Body of `POST /v1/Service/{name}/csr`: the endpoint Pod
+/// incarnation the agent claims to run and its certificate signing
+/// request as PEM text. The identity the CSR requests is ignored;
+/// the server stamps the authorized Service identity (see
+/// [`crate::service_csr`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceCsrRequest {
+    pub pod_name: String,
+    pub create_revision: u64,
+    pub csr_pem: String,
+}
+
+/// Body of a `POST /v1/Service/{name}/csr` answer: the signed
+/// Service leaf. `identity` is the stamped `svc.<name>` identity,
+/// `serial` its serial as 32 hex digits (the revocation name), and
+/// `not_after_ms` its expiry as ms since the Unix epoch. The leaf's
+/// private key never left the agent; only the certificate returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServiceCsrResponse {
+    pub identity: String,
+    pub serial: String,
+    pub cert_pem: String,
+    pub not_after_ms: u64,
+}
+
 /// Largest accepted CSR PEM text. A P-384 CSR is well under a kilobyte
 /// of DER; this bounds the untrusted text before parsing (the DER cap
 /// itself is in `fleetr_pki::Ca::sign_pod_csr`).
 const MAX_CSR_PEM: usize = 64 * 1024;
 
-/// Decode the one CSR PEM block a [`PodCsrRequest`] carries: exactly
+/// Decode the one CSR PEM block a CSR request carries: exactly
 /// one block, tagged `CERTIFICATE REQUEST` (or the legacy
 /// `NEW CERTIFICATE REQUEST`), with nothing but whitespace around it.
 /// Anything else is a bad request, never a guess at which block the
@@ -3748,6 +4010,37 @@ impl Client {
             .await
     }
 
+    /// Requests a Service leaf certificate for Service `service`
+    /// on behalf of endpoint Pod `pod` at incarnation
+    /// `create_revision`, from a PEM-encoded CSR (`POST
+    /// /v1/Service/{service}/csr`, fleetr-api#159). Only the agent
+    /// of the Node that Pod incarnation is bound to may ask, and
+    /// only when the Service selector designates the Pod an
+    /// endpoint; the signed leaf names the authorized Service
+    /// identity whatever the CSR requested. `Unavailable` when the
+    /// server has no Service CSR issuer installed.
+    pub async fn service_csr(
+        &self,
+        service: &str,
+        pod: &str,
+        create_revision: Revision,
+        csr_pem: &str,
+    ) -> Result<ServiceCsrResponse, ClientError> {
+        let req = ServiceCsrRequest {
+            pod_name: pod.to_string(),
+            create_revision,
+            csr_pem: csr_pem.to_string(),
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| bad(e.to_string()))?;
+        self.call(
+            Method::POST,
+            &format!("/v1/Service/{service}/csr"),
+            None,
+            body,
+        )
+        .await
+    }
+
     /// Deletes `name`, only if still at `expected` when given; returns the delete revision.
     pub async fn delete<T: Resource>(
         &self,
@@ -4414,7 +4707,7 @@ mod role_tests {
         );
         assert_eq!(
             matrix.verbs(Role::Agent),
-            &[Health, Read, Create, Update, Status, PodCsr]
+            &[Health, Read, Create, Update, Status, PodCsr, ServiceCsr]
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         );
@@ -4511,10 +4804,91 @@ mod role_tests {
             "",
             b"{}",
             |_| Some("agent-a".to_string()),
+            |_, _| None,
             |_, _| false,
         )
         .unwrap();
         assert_eq!(request.verb, Verb::PodCsr);
+        assert_eq!(request.pod_node_name.as_deref(), Some("agent-a"));
+    }
+
+    #[test]
+    fn service_csr_is_agent_only_for_endpoint_pods_bound_to_the_agent() {
+        // fleetr-api#159: the matrix arm needs the verb, the Agent
+        // role and the endpoint binding; Admin holds every verb by
+        // default and is still denied, as is Node. The binding
+        // argument is filled only for a selector-designated
+        // endpoint, so `None` covers a missing Service, a missing
+        // or unbound Pod and a non-endpoint Pod alike.
+        let segs = ["v1", "Service", "web", "csr"];
+        let ok = |who: &str, bound: Option<&str>| {
+            authorize(
+                who,
+                role_of(who),
+                &Method::POST,
+                &segs,
+                "",
+                b"{}",
+                bound,
+                false,
+            )
+            .is_ok()
+        };
+        assert!(ok("agent-a", Some("agent-a")));
+        assert!(!ok("agent-a", Some("agent-b")), "bound to another Node");
+        assert!(!ok("agent-a", None), "no designated endpoint");
+        assert!(!ok("admin", Some("admin")));
+        assert!(!ok("node-1", Some("node-1")));
+        // Granting the verb to Admin/Node changes nothing (the role
+        // guardrail is not configurable); revoking it from Agent
+        // denies even its own endpoint.
+        let matrix = VerbMatrix::default()
+            .grant(Role::Node, MatrixVerb::ServiceCsr)
+            .revoke(Role::Agent, MatrixVerb::ServiceCsr)
+            .unwrap();
+        for (who, bound) in [
+            ("admin", "admin"),
+            ("node-1", "node-1"),
+            ("agent-a", "agent-a"),
+        ] {
+            assert!(
+                authorize_with_matrix(
+                    &matrix,
+                    who,
+                    role_of(who),
+                    &Method::POST,
+                    &segs,
+                    "",
+                    b"{}",
+                    Some(bound),
+                    false,
+                )
+                .is_err(),
+                "{who} must not service-csr under a configured matrix"
+            );
+        }
+        assert_eq!(MatrixVerb::ServiceCsr.name(), "service-csr");
+        assert_eq!(
+            route_template(&Method::POST, "/v1/Service/web/csr"),
+            "POST /v1/Service/{name}/csr"
+        );
+        // The RBAC question carries the endpoint binding for
+        // self-scope, from the endpoint closure, not the Pod one.
+        let request = policy_request(
+            "agent-a",
+            &Method::POST,
+            &segs,
+            "",
+            b"{}",
+            |_| Some("agent-b".to_string()),
+            |name, _| {
+                assert_eq!(name, "web");
+                Some("agent-a".to_string())
+            },
+            |_, _| false,
+        )
+        .unwrap();
+        assert_eq!(request.verb, Verb::ServiceCsr);
         assert_eq!(request.pod_node_name.as_deref(), Some("agent-a"));
     }
 

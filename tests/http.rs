@@ -2289,3 +2289,182 @@ async fn pod_csr_issues_leaf_only_to_the_bound_agent() {
     assert_eq!(resp.identity, identity.to_string());
     assert_eq!(c.server.pod_csr_issued_serials(&identity).len(), 2);
 }
+
+#[tokio::test]
+async fn service_csr_issues_leaf_only_to_the_endpoint_agent() {
+    use fleetr_api::service_csr::ServiceCsrIssuer;
+    use fleetr_api::types::{Service, ServicePort, ServiceSpec};
+    use fleetr_pki::ServiceIdentity;
+    let c = start().await;
+    let admin = c.client("admin");
+    // An endpoint Pod bound to agent-a, a Pod the selector does not
+    // designate bound to the same agent, and the Service selecting
+    // only the first.
+    let mut endpoint = pod("web-0", "img");
+    endpoint.metadata.labels =
+        std::collections::BTreeMap::from([("app".to_string(), "web".to_string())]);
+    endpoint.spec.node_name = Some("agent-a".into());
+    let created = admin.create(&endpoint, None).await.unwrap();
+    let rev = created.metadata.create_revision;
+    assert!(rev > 0);
+    let mut other = pod("db-0", "img");
+    other.metadata.labels =
+        std::collections::BTreeMap::from([("app".to_string(), "db".to_string())]);
+    other.spec.node_name = Some("agent-a".into());
+    let other_created = admin.create(&other, None).await.unwrap();
+    let service = Service {
+        metadata: ObjectMeta {
+            name: "web".into(),
+            ..Default::default()
+        },
+        spec: ServiceSpec {
+            selector: std::collections::BTreeMap::from([("app".to_string(), "web".to_string())]),
+            ports: vec![ServicePort {
+                name: "http".into(),
+                port: 80,
+                target_port: 8080,
+                ..Default::default()
+            }],
+        },
+        ..Default::default()
+    };
+    admin.create(&service, None).await.unwrap();
+    let identity = ServiceIdentity::new("web").unwrap();
+    let agent_a = c.client("agent-a");
+
+    // No issuer installed: Unavailable, even for the endpoint agent.
+    let err = agent_a
+        .service_csr("web", "web-0", rev, &csr_pem("svc.web"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Unavailable(m) if m.contains("no Service CSR issuer")),
+        "{err:?}"
+    );
+
+    // Install an issuer on its own CA; leaves verify under it.
+    let now = SystemTime::now();
+    let ca = Ca::generate("fleetr-ca", now, HOUR).unwrap();
+    let trust = Trust::new(&[ca.cert().clone()]).unwrap();
+    c.server
+        .set_service_csr_issuer(Arc::new(ServiceCsrIssuer::new(ca)));
+
+    // Wrong Node, admin and Node-role identities are denied; a
+    // non-endpoint Pod, a missing Service and a missing Pod are
+    // denied at authorization (the self-scope matches no agent).
+    // None of them issues anything.
+    for who in ["agent-b", "admin", "node-1"] {
+        let err = c
+            .client(who)
+            .service_csr("web", "web-0", rev, &csr_pem("svc.web"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Forbidden(_)), "{who}: {err:?}");
+    }
+    for (svc, pod_name, claimed) in [
+        ("web", "db-0", other_created.metadata.create_revision),
+        ("ghost", "web-0", rev),
+        ("web", "ghost", rev),
+    ] {
+        let err = agent_a
+            .service_csr(svc, pod_name, claimed, &csr_pem("svc.web"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Forbidden(_)),
+            "{svc}/{pod_name}: {err:?}"
+        );
+    }
+    // A stale incarnation claim by the endpoint agent is denied,
+    // and a malformed PEM body is a bad request.
+    let err = agent_a
+        .service_csr("web", "web-0", rev + 99, &csr_pem("svc.web"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Forbidden(_)), "{err:?}");
+    let err = agent_a
+        .service_csr("web", "web-0", rev, "not pem")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err:?}");
+    assert!(c.server.service_csr_issued_serials(&identity).is_empty());
+
+    // The stale-incarnation denial that reached the issuer core is
+    // denial-audited under the service-csr verb.
+    c.server.flush_denial_audit();
+    let entries = admin.audit(&AuditFilter::default()).await.unwrap();
+    let denial = entries
+        .iter()
+        .filter_map(|e| e.denial.as_ref().map(|d| (e, d)))
+        .find(|(_, d)| d.verb == "service-csr")
+        .expect("service-csr denial recorded");
+    assert_eq!(denial.0.actor, "agent-a");
+    assert_eq!(denial.1.kind.as_deref(), Some("Service"));
+    assert_eq!(denial.1.name.as_deref(), Some("web"));
+    assert_eq!(denial.1.reason, "stale pod incarnation");
+
+    // Happy path: the CSR asks for another Service, the leaf names
+    // the authorized Service, verifies as it, and its serial is
+    // the one recorded for revocation.
+    let before_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let resp = agent_a
+        .service_csr("web", "web-0", rev, &csr_pem("svc.evil"))
+        .await
+        .unwrap();
+    assert_eq!(resp.identity, identity.to_string());
+    assert_eq!(resp.serial.len(), 32);
+    assert!(resp.serial.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(
+        resp.not_after_ms >= before_ms + 3_590_000 && resp.not_after_ms <= before_ms + 3_610_000,
+        "one-hour validity: {} vs {before_ms}",
+        resp.not_after_ms
+    );
+    let cert = pem::parse(&resp.cert_pem).unwrap();
+    assert_eq!(cert.tag(), "CERTIFICATE");
+    let cert = rustls::pki_types::CertificateDer::from(cert.contents().to_vec());
+    assert_eq!(fleetr_pki::service_identity_of(&cert).unwrap(), identity);
+    trust
+        .verify_service_server(&cert, &identity, SystemTime::now())
+        .unwrap();
+    let serial = u128::from_str_radix(&resp.serial, 16).unwrap();
+    assert_eq!(c.server.service_csr_issued_serials(&identity), vec![serial]);
+
+    // Enforce mode: the seeded policy grants the endpoint agent,
+    // denies the wrong agent and the non-endpoint Pod, and
+    // break-glass `admin` passes policy only to be refused by the
+    // issuer core as a non-agent identity.
+    c.server.set_rbac(
+        fleetr_api::http::RbacMode::Enforce,
+        fleetr_api::policy::PolicySnapshot::Ready {
+            revision: 1,
+            policy: fleetr_api::policy::seeded_policy(),
+        },
+    );
+    for who in ["agent-b", "admin", "node-1"] {
+        let err = c
+            .client(who)
+            .service_csr("web", "web-0", rev, &csr_pem("svc.web"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Forbidden(_)), "{who}: {err:?}");
+    }
+    let err = agent_a
+        .service_csr(
+            "web",
+            "db-0",
+            other_created.metadata.create_revision,
+            &csr_pem("svc.web"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::Forbidden(_)), "{err:?}");
+    let resp = agent_a
+        .service_csr("web", "web-0", rev, &csr_pem("svc.web"))
+        .await
+        .unwrap();
+    assert_eq!(resp.identity, identity.to_string());
+    assert_eq!(c.server.service_csr_issued_serials(&identity).len(), 2);
+}
