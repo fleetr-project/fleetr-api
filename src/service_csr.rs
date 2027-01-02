@@ -862,6 +862,48 @@ mod tests {
             matches!(&err, ServiceCsrError::WrongNode { bound: Some(node) } if node == "agent-a"),
             "{err:?}"
         );
+        // A non-endpoint request at the cap likewise gets its
+        // denial: the same incarnation, but no longer carrying the
+        // selector label, is refused as not an endpoint rather than
+        // for the cap.
+        let relabeled = pod("web-0", Some("agent-a"), 42, &[("app", "db")]);
+        let err = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&relabeled),
+                42,
+                &request,
+                t0(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ServiceCsrError::NotEndpoint), "{err:?}");
+        // The cap is checked before signing: a malformed CSR at the
+        // cap gets the cap error, not BadCsr. If the check moved
+        // after signing, signing this CSR would fail first and this
+        // assertion would see BadCsr instead.
+        let err = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&endpoint),
+                42,
+                b"not a csr",
+                t0(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ServiceCsrError::TooManyLeaves {
+                    limit: MAX_UNEXPIRED_LEAVES_PER_SERVICE_ENDPOINT
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(issuer.issued_serials_for(&identity, &holder), serials);
         // Another endpoint replica of the same Service is under its
         // own cap and can still issue: the cap is per holder, so
         // replica count alone never refuses a legitimate endpoint.
@@ -1163,6 +1205,24 @@ mod tests {
             }
         );
         assert!(issuer.issued_serials_for(&identity, &holder).is_empty());
+        assert_eq!(issuer.issued_serials_for(&identity, &other), vec![100]);
+
+        // The cap also counts records already held: `other` holds
+        // one live leaf, so restoring a further cap's worth for it
+        // would exceed the cap even though the snapshot alone is
+        // exactly at it. Refused whole; the held record stays.
+        let at_cap: Vec<_> = (0..MAX_UNEXPIRED_LEAVES_PER_SERVICE_ENDPOINT as u128)
+            .map(|serial| record(&identity, &other, 200 + serial, live))
+            .collect();
+        let err = issuer.restore(at_cap, t0()).unwrap_err();
+        assert_eq!(
+            err,
+            ServiceRegistryRestoreError::TooManyLeaves {
+                service: identity.clone(),
+                pod: other.clone(),
+                limit: MAX_UNEXPIRED_LEAVES_PER_SERVICE_ENDPOINT,
+            }
+        );
         assert_eq!(issuer.issued_serials_for(&identity, &other), vec![100]);
     }
 }
