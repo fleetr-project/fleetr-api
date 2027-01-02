@@ -6,4 +6,5 @@ pub mod http;
 pub mod pod_csr;
 pub mod policy;
 pub mod request_metrics;
+pub mod service_csr;
 pub mod types;

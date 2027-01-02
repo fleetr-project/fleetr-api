@@ -25,6 +25,8 @@
 //! - Scope is `all`, `names: [..]`, or `self`. `self` is the object whose
 //!   name equals the caller's identity, except `status`/`logs`/`pod-csr`
 //!   on `Pod`, where it is Pods bound to the identity (`spec.node_name`),
+//!   and `service-csr` on `Service`, where it is Services with an
+//!   endpoint Pod incarnation bound to the identity (fleetr-api#159),
 //!   and `update` on `Node`, where the submitted spec must also differ from
 //!   the stored spec at most in `capacity` (fleetr-api#133,
 //!   fleetr-api#135): a `self` grant registers a Node (`create`, any
@@ -84,11 +86,18 @@ pub enum Verb {
     /// [`Verb::ALL`]) do not shift.
     #[serde(rename = "pod-csr")]
     PodCsr,
+    /// `POST /v1/Service/{name}/csr` (Service only; on any other kind
+    /// it grants nothing): request a Service leaf certificate for an
+    /// endpoint Pod incarnation bound to the caller
+    /// (fleetr-api#159). Appended last, like `PodCsr`, so the cluster
+    /// wire tags of the earlier verbs do not shift.
+    #[serde(rename = "service-csr")]
+    ServiceCsr,
 }
 
 impl Verb {
     /// Every verb, in design-doc order.
-    pub const ALL: [Verb; 13] = [
+    pub const ALL: [Verb; 14] = [
         Verb::Get,
         Verb::List,
         Verb::Watch,
@@ -102,6 +111,7 @@ impl Verb {
         Verb::Audit,
         Verb::Metrics,
         Verb::PodCsr,
+        Verb::ServiceCsr,
     ];
 
     /// The wire name, as in stored rules and denial messages.
@@ -120,6 +130,7 @@ impl Verb {
             Verb::Audit => "audit",
             Verb::Metrics => "metrics",
             Verb::PodCsr => "pod-csr",
+            Verb::ServiceCsr => "service-csr",
         }
     }
 
@@ -218,7 +229,8 @@ pub enum Scope {
     Names(Vec<String>),
     /// Only the object named after the caller; for
     /// `status`/`logs`/`pod-csr` on `Pod`, only Pods bound to the
-    /// caller.
+    /// caller, and for `service-csr` on `Service`, only Services
+    /// with an endpoint Pod incarnation bound to the caller.
     SelfScope,
 }
 
@@ -414,8 +426,12 @@ pub struct Request {
     /// `get`/`list`, and denied for every other verb.
     pub history: bool,
     /// For `status`/`logs`/`pod-csr` on a `Pod`: the stored Pod's
-    /// `spec.node_name`. `None` (missing Pod, or not a Pod
-    /// status/logs/pod-csr request) matches no `self` grant.
+    /// `spec.node_name`. For `service-csr` on a `Service`: the
+    /// `spec.node_name` of the endpoint Pod incarnation the request
+    /// names, when that Pod exists and the Service selector
+    /// designates it an endpoint. `None` (missing Pod or Service, a
+    /// Pod the selector does not designate, or not such a request)
+    /// matches no `self` grant.
     pub pod_node_name: Option<String>,
     /// For `update` on a `Node`: the submitted spec differs from the
     /// stored Node's spec at most in `capacity`. `false` (another field
@@ -770,8 +786,9 @@ fn denial(request: &Request, reason: DenyReason, missing_kind: Option<PolicyKind
 
 /// Does one rule grant this request? Invalid rules (see [`Rule::validate`])
 /// grant nothing beyond their valid reading: a `names`/`self` list or watch
-/// never matches, `self` never matches `bind`, and `logs`/`bind`/`pod-csr`
-/// on a kind other than `Pod` never match.
+/// never matches, `self` never matches `bind`, `logs`/`bind`/`pod-csr`
+/// on a kind other than `Pod` never match, and `service-csr` on a kind
+/// other than `Service` never matches.
 fn rule_matches(rule: &Rule, request: &Request) -> bool {
     if !rule.verbs.contains(&request.verb) {
         return false;
@@ -792,6 +809,9 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
             if matches!(request.verb, Verb::Logs | Verb::Bind | Verb::PodCsr)
                 && *kind != PolicyKind::Pod
             {
+                return false;
+            }
+            if request.verb == Verb::ServiceCsr && *kind != PolicyKind::Service {
                 return false;
             }
             // History reads need the flag; latest reads accept either.
@@ -817,6 +837,7 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
                             | Verb::Status
                             | Verb::Logs
                             | Verb::PodCsr
+                            | Verb::ServiceCsr
                     ) {
                         return false;
                     }
@@ -826,9 +847,16 @@ fn rule_matches(rule: &Rule, request: &Request) -> bool {
                         // `unschedulable` (fleetr-api#133, fleetr-api#135).
                         name.as_deref() == Some(request.identity.as_str())
                             && request.node_spec_capacity_only
-                    } else if *kind == PolicyKind::Pod
-                        && matches!(request.verb, Verb::Status | Verb::Logs | Verb::PodCsr)
+                    } else if (*kind == PolicyKind::Pod
+                        && matches!(request.verb, Verb::Status | Verb::Logs | Verb::PodCsr))
+                        || (*kind == PolicyKind::Service && request.verb == Verb::ServiceCsr)
                     {
+                        // For `service-csr` the caller filled
+                        // `pod_node_name` only when the named Pod is
+                        // a selector-designated endpoint of this
+                        // Service, so equality is "an endpoint
+                        // incarnation bound to the caller"; the
+                        // issuer core re-checks all of it.
                         request.pod_node_name.as_deref() == Some(request.identity.as_str())
                     } else {
                         name.as_deref() == Some(request.identity.as_str())
@@ -952,6 +980,11 @@ pub fn seeded_policy() -> Policy {
                     // only (fleetr-api#153); the issuer core re-checks
                     // the binding and incarnation at signing time.
                     rule(vec![V::PodCsr], vec![K::Pod], Scope::SelfScope),
+                    // Service leaf issuance for endpoint Pod
+                    // incarnations bound to this agent only
+                    // (fleetr-api#159); the issuer core re-checks
+                    // the binding, incarnation and selector.
+                    rule(vec![V::ServiceCsr], vec![K::Service], Scope::SelfScope),
                 ],
             },
         ],
@@ -1254,11 +1287,12 @@ impl Rule {
                             | Verb::Status
                             | Verb::Logs
                             | Verb::PodCsr
+                            | Verb::ServiceCsr
                     )
                 }) {
                     errors.invalid(
                         format!("{path}.scope"),
-                        "self scope is valid only with get, create, update, delete, status, logs, and pod-csr",
+                        "self scope is valid only with get, create, update, delete, status, logs, pod-csr, and service-csr",
                     );
                 }
             }
@@ -1505,8 +1539,9 @@ mod tests {
                 for kind in PolicyKind::ALL {
                     for name in ["alice", "web", "other"] {
                         let mut request = Request::kinded("alice", verb, kind, Some(name));
-                        if kind == PolicyKind::Pod
-                            && matches!(verb, Verb::Status | Verb::Logs | Verb::PodCsr)
+                        if (kind == PolicyKind::Pod
+                            && matches!(verb, Verb::Status | Verb::Logs | Verb::PodCsr))
+                            || (kind == PolicyKind::Service && verb == Verb::ServiceCsr)
                         {
                             request = request.with_pod_node_name(Some("alice"));
                         }
@@ -1516,11 +1551,13 @@ mod tests {
                             request = request.with_node_spec_capacity_only(true);
                         }
                         // A kinded rule never grants plan/audit;
-                        // logs/bind/pod-csr on a non-Pod kind grant
+                        // logs/bind/pod-csr on a non-Pod kind and
+                        // service-csr on a non-Service kind grant
                         // nothing.
                         let expected = if verb.is_kindless()
                             || (matches!(verb, Verb::Logs | Verb::Bind | Verb::PodCsr)
                                 && kind != PolicyKind::Pod)
+                            || (verb == Verb::ServiceCsr && kind != PolicyKind::Service)
                         {
                             false
                         } else {
@@ -1539,12 +1576,15 @@ mod tests {
                                             | Verb::Status
                                             | Verb::Logs
                                             | Verb::PodCsr
+                                            | Verb::ServiceCsr
                                     ) && (name == "alice"
                                         || (kind == PolicyKind::Pod
                                             && matches!(
                                                 verb,
                                                 Verb::Status | Verb::Logs | Verb::PodCsr
-                                            )))
+                                            ))
+                                        || (kind == PolicyKind::Service
+                                            && verb == Verb::ServiceCsr))
                                 }
                             }
                         };
@@ -1914,6 +1954,64 @@ mod tests {
             serde_json::from_str::<Verb>("\"pod-csr\"").unwrap(),
             Verb::PodCsr
         );
+        // service-csr (fleetr-api#159): the seeded agent may request
+        // a Service leaf only when the endpoint Pod incarnation it
+        // names is bound to itself (`pod_node_name` filled by the
+        // caller only for a selector-designated endpoint); another
+        // Node's endpoint, no endpoint, the node role and unknown
+        // identities may not.
+        let svc_csr = |who: &str, bound: Option<&str>| {
+            Request::kinded(who, Verb::ServiceCsr, PolicyKind::Service, Some("web"))
+                .with_pod_node_name(bound)
+        };
+        assert!(ok(svc_csr("agent-a", Some("agent-a"))));
+        assert!(!ok(svc_csr("agent-a", Some("agent-b"))));
+        assert!(!ok(svc_csr("agent-a", None)));
+        assert!(!ok(svc_csr("node-3", Some("node-3"))));
+        assert!(!ok(svc_csr("alice", Some("alice"))));
+        assert_eq!(Verb::ServiceCsr.as_str(), "service-csr");
+        assert_eq!(
+            serde_json::to_string(&Verb::ServiceCsr).unwrap(),
+            "\"service-csr\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Verb>("\"service-csr\"").unwrap(),
+            Verb::ServiceCsr
+        );
+        // A `service-csr` grant on a non-Service kind grants
+        // nothing, even with scope `all` and a matching binding.
+        let wrong_kind = Policy {
+            roles: vec![PolicyRole {
+                name: "r".into(),
+                rules: vec![rule(
+                    vec![Verb::ServiceCsr],
+                    vec![PolicyKind::Pod],
+                    Scope::All,
+                )],
+            }],
+            bindings: vec![PolicyBinding {
+                name: "b".into(),
+                subject: Subject::Exact("agent-a".into()),
+                roles: vec!["r".into()],
+            }],
+        };
+        assert_eq!(
+            wrong_kind.evaluate(&Request::kinded(
+                "agent-a",
+                Verb::ServiceCsr,
+                PolicyKind::Pod,
+                Some("web"),
+            )),
+            Decision::Deny(Denial {
+                identity: "agent-a".into(),
+                verb: Verb::ServiceCsr,
+                kind: Some(PolicyKind::Pod),
+                name: Some("web".into()),
+                history: false,
+                reason: DenyReason::NoMatchingRule,
+                missing_kind: None,
+            })
+        );
         assert!(!may_set_server_owned_field(
             &snapshot,
             "agent-a",
@@ -1942,6 +2040,11 @@ mod tests {
             ),
             rule(vec![Verb::Status], vec![PolicyKind::Pod], Scope::SelfScope),
             rule(vec![Verb::PodCsr], vec![PolicyKind::Pod], Scope::SelfScope),
+            rule(
+                vec![Verb::ServiceCsr],
+                vec![PolicyKind::Service],
+                Scope::SelfScope,
+            ),
             // Useless but well-shaped: stored as written.
             rule(vec![Verb::Bind], vec![PolicyKind::Node], Scope::All),
             rule(vec![Verb::Logs], vec![PolicyKind::Node], Scope::All),
