@@ -53,10 +53,12 @@
 //! restart, but it is not replicated between members and revocation
 //! distribution to agents/Pods is a later child; the one-hour leaf
 //! validity bounds what a lost registry can leave unrevoked. The
-//! host does not install an issuer yet
-//! ([`crate::http::Server::set_service_csr_issuer`]), so no Service
-//! leaf is issued for real traffic until the delivery child enables
-//! it.
+//! revoked set ([`ServiceCsrIssuer::revoke`] /
+//! [`ServiceCsrIssuer::revoke_for`]) is not yet in the snapshot
+//! either, so a restart loses it and the one-hour validity remains
+//! the bound until the persistence follow-up. The integration host
+//! installs an issuer when it has CA credentials (fleetr#308), so
+//! Service leaves are issued for real traffic in that configuration.
 
 use crate::types::{Pod, Service};
 use fleetr_pki::{Ca, PodIdentity, ServiceIdentity, ServiceLeafCert};
@@ -111,6 +113,23 @@ pub struct IssuedServiceLeaf {
     /// The agent identity (Node name) the leaf was issued to.
     pub node: String,
     /// When the leaf expires; records are pruned once past this.
+    pub not_after: SystemTime,
+}
+
+/// One revoked Service leaf: the serial, the Service it names, the
+/// endpoint Pod incarnation it was issued to, and when it expires.
+/// Records are pruned once expired, like issued records, so the
+/// revoked set is bounded by leaf validity and cannot grow without
+/// bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedServiceLeaf {
+    /// The revoked leaf's serial.
+    pub serial: u128,
+    /// The Service the leaf names.
+    pub service: ServiceIdentity,
+    /// The endpoint Pod incarnation the leaf was issued to.
+    pub pod: PodIdentity,
+    /// When the leaf expires; the record is pruned once past this.
     pub not_after: SystemTime,
 }
 
@@ -294,6 +313,7 @@ type RegistryKey = (ServiceIdentity, PodIdentity);
 pub struct ServiceCsrIssuer {
     ca: Ca,
     issued: Mutex<BTreeMap<RegistryKey, Vec<IssuedServiceLeaf>>>,
+    revoked: Mutex<Vec<RevokedServiceLeaf>>,
 }
 
 impl ServiceCsrIssuer {
@@ -301,6 +321,7 @@ impl ServiceCsrIssuer {
         ServiceCsrIssuer {
             ca,
             issued: Mutex::new(BTreeMap::new()),
+            revoked: Mutex::new(Vec::new()),
         }
     }
 
@@ -446,11 +467,124 @@ impl ServiceCsrIssuer {
             .unwrap_or_default()
     }
 
+    /// Revoke every unexpired leaf issued for one Service, across
+    /// its endpoint incarnations: move those issued records into
+    /// the revoked set and return the revoked serials in (endpoint,
+    /// issuance) order. Expired records are pruned first and are
+    /// not returned (an expired leaf needs no revocation). Revoking
+    /// an unknown or already-revoked Service is a no-op returning
+    /// empty, never an error. A revoked serial stays revoked even
+    /// if the same identity is issued a fresh leaf afterwards; the
+    /// fresh leaf's serial is not revoked.
+    pub fn revoke(&self, service: &ServiceIdentity, now: SystemTime) -> Vec<u128> {
+        let records = {
+            let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired(&mut issued, now);
+            let keys: Vec<RegistryKey> = issued
+                .keys()
+                .filter(|(svc, _)| svc == service)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .flat_map(|key| {
+                    issued
+                        .remove(&key)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(move |leaf| (key.clone(), leaf))
+                })
+                .collect::<Vec<_>>()
+        };
+        self.record_revoked(records, now)
+    }
+
+    /// Revoke every unexpired leaf issued for one (Service,
+    /// endpoint Pod incarnation) pair, without touching other
+    /// endpoints of the same Service, and return the revoked
+    /// serials in issuance order. Expired records are pruned first
+    /// and are not returned. Revoking an unknown or
+    /// already-revoked pair is a no-op returning empty, never an
+    /// error, and a revoked serial stays revoked across a fresh
+    /// issuance for the same pair.
+    pub fn revoke_for(
+        &self,
+        service: &ServiceIdentity,
+        pod: &PodIdentity,
+        now: SystemTime,
+    ) -> Vec<u128> {
+        let key = (service.clone(), pod.clone());
+        let records = {
+            let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired(&mut issued, now);
+            issued
+                .remove(&key)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|leaf| (key.clone(), leaf))
+                .collect::<Vec<_>>()
+        };
+        self.record_revoked(records, now)
+    }
+
+    /// Move removed issued records into the revoked set (pruning
+    /// expired revoked records first) and return their serials.
+    fn record_revoked(
+        &self,
+        records: Vec<(RegistryKey, IssuedServiceLeaf)>,
+        now: SystemTime,
+    ) -> Vec<u128> {
+        let serials: Vec<u128> = records.iter().map(|(_, leaf)| leaf.serial).collect();
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
+        revoked.extend(
+            records
+                .into_iter()
+                .map(|((service, pod), leaf)| RevokedServiceLeaf {
+                    serial: leaf.serial,
+                    service,
+                    pod,
+                    not_after: leaf.not_after,
+                }),
+        );
+        serials
+    }
+
+    /// Every unexpired revoked record, in revocation order (the
+    /// order [`ServiceCsrIssuer::revoke`] /
+    /// [`ServiceCsrIssuer::revoke_for`] returned them within one
+    /// call): what revocation distribution distributes. Expired
+    /// records are pruned on access.
+    pub fn revoked(&self, now: SystemTime) -> Vec<RevokedServiceLeaf> {
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
+        revoked.clone()
+    }
+
+    /// The serials of every unexpired revoked leaf, in the same
+    /// order as [`ServiceCsrIssuer::revoked`]. Expired records are
+    /// pruned on access.
+    pub fn revoked_serials(&self, now: SystemTime) -> Vec<u128> {
+        self.revoked(now)
+            .into_iter()
+            .map(|leaf| leaf.serial)
+            .collect()
+    }
+
+    /// Whether `serial` names an unexpired revoked leaf. Expired
+    /// records are pruned on access, so an expired revoked leaf
+    /// reports `false`: it can no longer be presented anyway.
+    pub fn is_revoked(&self, serial: u128, now: SystemTime) -> bool {
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
+        revoked.iter().any(|leaf| leaf.serial == serial)
+    }
+
     /// Every unexpired registry record as plain data, grouped by
     /// (Service, endpoint incarnation) in that order, issuance
     /// order within one, for the shell to persist. Expired records
     /// are pruned first, so the snapshot never carries a leaf that
-    /// can no longer be presented.
+    /// can no longer be presented. The revoked set is not part of
+    /// the snapshot (see the module docs).
     pub fn snapshot(&self, now: SystemTime) -> Vec<IssuedServiceLeafSnapshot> {
         let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut issued, now);
@@ -486,9 +620,17 @@ impl ServiceCsrIssuer {
     ) -> Result<(), ServiceRegistryRestoreError> {
         let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut issued, now);
+        // A revoked serial counts as held: restoring it as issued
+        // would resurrect a revoked leaf in the registry.
+        let revoked_serials = {
+            let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+            prune_revoked(&mut revoked, now);
+            revoked.iter().map(|leaf| leaf.serial).collect::<Vec<_>>()
+        };
         let mut serials: BTreeSet<u128> = issued
             .values()
             .flat_map(|leaves| leaves.iter().map(|leaf| leaf.serial))
+            .chain(revoked_serials)
             .collect();
         let mut counts: BTreeMap<RegistryKey, usize> = issued
             .iter()
@@ -528,9 +670,19 @@ impl ServiceCsrIssuer {
     /// Drop every record whose leaf has expired by `now` (a leaf is
     /// expired at its `not_after`), and holders left with none.
     fn prune(&self, now: SystemTime) {
-        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
-        prune_expired(&mut issued, now);
+        {
+            let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired(&mut issued, now);
+        }
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
     }
+}
+
+/// Drop every revoked record whose leaf has expired by `now` from
+/// an already-locked revoked set.
+fn prune_revoked(revoked: &mut Vec<RevokedServiceLeaf>, now: SystemTime) {
+    revoked.retain(|leaf| leaf.not_after > now);
 }
 
 /// Drop every record whose leaf has expired by `now`, and holders
@@ -1224,5 +1376,158 @@ mod tests {
             }
         );
         assert_eq!(issuer.issued_serials_for(&identity, &other), vec![100]);
+    }
+
+    #[test]
+    fn revoke_for_pair_leaves_other_endpoints_and_reissue_is_not_revoked() {
+        let (issuer, _trust) = issuer();
+        let svc = web_service();
+        let endpoint = web_pod();
+        let identity = ServiceIdentity::new("web").unwrap();
+        let holder = PodIdentity::new("web-0", 42).unwrap();
+        let replica = pod("web-1", Some("agent-b"), 43, &[("app", "web")]);
+        let replica_holder = PodIdentity::new("web-1", 43).unwrap();
+        let request = csr("svc.web");
+        let first = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&endpoint),
+                42,
+                &request,
+                t0(),
+            )
+            .unwrap();
+        let second = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&endpoint),
+                42,
+                &request,
+                t0() + Duration::from_secs(60),
+            )
+            .unwrap();
+        let replica_leaf = issuer
+            .issue(
+                "agent-b",
+                true,
+                Some(&svc),
+                Some(&replica),
+                43,
+                &request,
+                t0(),
+            )
+            .unwrap();
+
+        // Pair revoke returns exactly that holder's live serials in
+        // issuance order and records them: a revoke that only
+        // deleted the issued records would leave
+        // is_revoked/revoked_serials empty here. The other endpoint
+        // of the same Service stays live.
+        let now = t0() + Duration::from_secs(120);
+        assert_eq!(
+            issuer.revoke_for(&identity, &holder, now),
+            vec![first.serial, second.serial]
+        );
+        assert!(issuer.issued_serials_for(&identity, &holder).is_empty());
+        assert_eq!(
+            issuer.issued_serials_for(&identity, &replica_holder),
+            vec![replica_leaf.serial]
+        );
+        assert_eq!(issuer.issued_serials(&identity), vec![replica_leaf.serial]);
+        assert!(issuer.is_revoked(first.serial, now));
+        assert!(issuer.is_revoked(second.serial, now));
+        assert!(!issuer.is_revoked(replica_leaf.serial, now));
+        let records = issuer.revoked(now);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].service, identity);
+        assert_eq!(records[0].pod, holder);
+        assert_eq!(records[0].not_after, first.not_after);
+
+        // Double pair revoke and revoking an unknown pair are empty
+        // no-ops, and the revoked set does not grow.
+        assert!(issuer.revoke_for(&identity, &holder, now).is_empty());
+        let unknown = PodIdentity::new("nope-0", 1).unwrap();
+        assert!(issuer.revoke_for(&identity, &unknown, now).is_empty());
+        assert_eq!(issuer.revoked_serials(now).len(), 2);
+
+        // Re-issuing for the same pair mints a fresh leaf that is
+        // not revoked, while the old serials stay revoked.
+        let fresh = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&endpoint),
+                42,
+                &request,
+                now,
+            )
+            .unwrap();
+        assert!(!issuer.is_revoked(fresh.serial, now));
+        assert!(issuer.is_revoked(first.serial, now));
+
+        // Revoking the whole Service then takes every remaining
+        // endpoint's leaves, in (endpoint, issuance) order.
+        assert_eq!(
+            issuer.revoke(&identity, now),
+            vec![fresh.serial, replica_leaf.serial]
+        );
+        assert!(issuer.issued_serials(&identity).is_empty());
+        assert!(issuer.is_revoked(fresh.serial, now));
+        assert!(issuer.is_revoked(replica_leaf.serial, now));
+        assert_eq!(issuer.revoked_serials(now).len(), 4);
+        // Double Service revoke and an unknown Service are empty.
+        assert!(issuer.revoke(&identity, now).is_empty());
+        let unknown_service = ServiceIdentity::new("nope").unwrap();
+        assert!(issuer.revoke(&unknown_service, now).is_empty());
+        assert_eq!(issuer.revoked_serials(now).len(), 4);
+    }
+
+    #[test]
+    fn revoke_prunes_expired_records_and_revoked_set_expires() {
+        let (issuer, _trust) = issuer();
+        let svc = web_service();
+        let endpoint = web_pod();
+        let identity = ServiceIdentity::new("web").unwrap();
+        let request = csr("svc.web");
+        let early = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&endpoint),
+                42,
+                &request,
+                t0(),
+            )
+            .unwrap();
+        let late = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&svc),
+                Some(&endpoint),
+                42,
+                &request,
+                t0() + Duration::from_secs(1800),
+            )
+            .unwrap();
+        // At the early leaf's expiry only the late leaf is live:
+        // revoke returns it alone and the expired serial is neither
+        // returned nor recorded as revoked.
+        let at_expiry = t0() + SERVICE_LEAF_VALIDITY;
+        assert_eq!(issuer.revoke(&identity, at_expiry), vec![late.serial]);
+        assert!(!issuer.is_revoked(early.serial, at_expiry));
+        assert!(issuer.is_revoked(late.serial, at_expiry));
+        // Once the revoked leaf itself expires, the record is pruned
+        // on access: the set cannot grow without bound.
+        let after = late.not_after;
+        assert!(issuer.revoked_serials(after).is_empty());
+        assert!(!issuer.is_revoked(late.serial, after));
+        assert!(issuer.revoked(after).is_empty());
     }
 }

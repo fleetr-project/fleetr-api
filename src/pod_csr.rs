@@ -21,11 +21,12 @@
 //! but it is not replicated between members and revocation
 //! distribution to agents/Pods is a later child; the one-hour leaf
 //! validity ([`POD_LEAF_VALIDITY`]) bounds what a lost registry can
-//! leave unrevoked. The host does not install an issuer yet
-//! ([`crate::http::Server::set_pod_csr_issuer`]), so no Pod leaf is
-//! issued for real traffic until the agent-injection child enables it
-//! (the precondition in `docs/pod-mtls.md`: no Pod networking, no
-//! leaves).
+//! leave unrevoked. The revoked set ([`PodCsrIssuer::revoke`]) is
+//! not yet in the snapshot either, so a restart loses it and the
+//! one-hour validity remains the bound until the persistence
+//! follow-up. The integration host installs an issuer when it has
+//! CA credentials (fleetr#306), so Pod leaves are issued for real
+//! traffic in that configuration.
 
 use crate::types::Pod;
 use fleetr_pki::{Ca, PodIdentity, PodLeafCert};
@@ -59,6 +60,20 @@ pub struct IssuedPodLeaf {
     /// The agent identity (Node name) the leaf was issued to.
     pub node: String,
     /// When the leaf expires; records are pruned once past this.
+    pub not_after: SystemTime,
+}
+
+/// One revoked Pod leaf: the serial, the Pod incarnation it was
+/// issued for, and when it expires. Records are pruned once expired,
+/// like issued records, so the revoked set is bounded by leaf
+/// validity and cannot grow without bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedPodLeaf {
+    /// The revoked leaf's serial.
+    pub serial: u128,
+    /// The Pod incarnation the leaf was issued for.
+    pub identity: PodIdentity,
+    /// When the leaf expires; the record is pruned once past this.
     pub not_after: SystemTime,
 }
 
@@ -208,6 +223,7 @@ impl std::error::Error for PodCsrError {}
 pub struct PodCsrIssuer {
     ca: Ca,
     issued: Mutex<BTreeMap<PodIdentity, Vec<IssuedPodLeaf>>>,
+    revoked: Mutex<Vec<RevokedPodLeaf>>,
 }
 
 impl PodCsrIssuer {
@@ -215,6 +231,7 @@ impl PodCsrIssuer {
         PodCsrIssuer {
             ca,
             issued: Mutex::new(BTreeMap::new()),
+            revoked: Mutex::new(Vec::new()),
         }
     }
 
@@ -328,11 +345,66 @@ impl PodCsrIssuer {
             .unwrap_or_default()
     }
 
+    /// Revoke every unexpired leaf issued for one Pod incarnation:
+    /// move its issued records into the revoked set and return the
+    /// revoked serials in issuance order. Expired records are pruned
+    /// first and are not returned (an expired leaf needs no
+    /// revocation). Revoking an unknown or already-revoked
+    /// incarnation is a no-op returning empty, never an error. A
+    /// revoked serial stays revoked even if the same identity is
+    /// issued a fresh leaf afterwards (the reschedule/recreate
+    /// path); the fresh leaf's serial is not revoked.
+    pub fn revoke(&self, identity: &PodIdentity, now: SystemTime) -> Vec<u128> {
+        let leaves = {
+            let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired(&mut issued, now);
+            issued.remove(identity).unwrap_or_default()
+        };
+        let serials: Vec<u128> = leaves.iter().map(|leaf| leaf.serial).collect();
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
+        revoked.extend(leaves.into_iter().map(|leaf| RevokedPodLeaf {
+            serial: leaf.serial,
+            identity: identity.clone(),
+            not_after: leaf.not_after,
+        }));
+        serials
+    }
+
+    /// Every unexpired revoked record, in revocation order (issuance
+    /// order within one revoke): what revocation distribution
+    /// distributes. Expired records are pruned on access.
+    pub fn revoked(&self, now: SystemTime) -> Vec<RevokedPodLeaf> {
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
+        revoked.clone()
+    }
+
+    /// The serials of every unexpired revoked leaf, in the same
+    /// order as [`PodCsrIssuer::revoked`]. Expired records are
+    /// pruned on access.
+    pub fn revoked_serials(&self, now: SystemTime) -> Vec<u128> {
+        self.revoked(now)
+            .into_iter()
+            .map(|leaf| leaf.serial)
+            .collect()
+    }
+
+    /// Whether `serial` names an unexpired revoked leaf. Expired
+    /// records are pruned on access, so an expired revoked leaf
+    /// reports `false`: it can no longer be presented anyway.
+    pub fn is_revoked(&self, serial: u128, now: SystemTime) -> bool {
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
+        revoked.iter().any(|leaf| leaf.serial == serial)
+    }
+
     /// Every unexpired registry record as plain data, grouped by
     /// incarnation (in incarnation order, issuance order within
     /// one), for the shell to persist. Expired records are pruned
     /// first, so the snapshot never carries a leaf that can no
-    /// longer be presented.
+    /// longer be presented. The revoked set is not part of the
+    /// snapshot (see the module docs).
     pub fn snapshot(&self, now: SystemTime) -> Vec<IssuedLeafSnapshot> {
         let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut issued, now);
@@ -367,9 +439,17 @@ impl PodCsrIssuer {
     ) -> Result<(), RegistryRestoreError> {
         let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut issued, now);
+        // A revoked serial counts as held: restoring it as issued
+        // would resurrect a revoked leaf in the registry.
+        let revoked_serials = {
+            let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+            prune_revoked(&mut revoked, now);
+            revoked.iter().map(|leaf| leaf.serial).collect::<Vec<_>>()
+        };
         let mut serials: BTreeSet<u128> = issued
             .values()
             .flat_map(|leaves| leaves.iter().map(|leaf| leaf.serial))
+            .chain(revoked_serials)
             .collect();
         let mut counts: BTreeMap<PodIdentity, usize> = issued
             .iter()
@@ -404,9 +484,19 @@ impl PodCsrIssuer {
     /// Drop every record whose leaf has expired by `now` (a leaf is
     /// expired at its `not_after`), and identities left with none.
     fn prune(&self, now: SystemTime) {
-        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
-        prune_expired(&mut issued, now);
+        {
+            let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+            prune_expired(&mut issued, now);
+        }
+        let mut revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
+        prune_revoked(&mut revoked, now);
     }
+}
+
+/// Drop every revoked record whose leaf has expired by `now` from
+/// an already-locked revoked set.
+fn prune_revoked(revoked: &mut Vec<RevokedPodLeaf>, now: SystemTime) {
+    revoked.retain(|leaf| leaf.not_after > now);
 }
 
 /// Drop every record whose leaf has expired by `now`, and identities
@@ -854,5 +944,110 @@ mod tests {
         );
         assert!(issuer.issued_serials(&identity).is_empty());
         assert_eq!(issuer.issued_serials(&other), vec![100]);
+    }
+
+    #[test]
+    fn revoke_records_live_serials_and_reissue_is_not_revoked() {
+        let (issuer, _trust) = issuer();
+        let web = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let db = pod("db-0", Some("agent-a"), 7);
+        let other = PodIdentity::new("db-0", 7).unwrap();
+        let request = csr("pod.web-0.r42");
+        let first = issuer
+            .issue("agent-a", true, Some(&web), 42, &request, t0())
+            .unwrap();
+        let second = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&web),
+                42,
+                &request,
+                t0() + Duration::from_secs(60),
+            )
+            .unwrap();
+        let other_leaf = issuer
+            .issue("agent-a", true, Some(&db), 7, &request, t0())
+            .unwrap();
+
+        // Revoke returns exactly the live serials in issuance order
+        // and records them: a revoke that only deleted the issued
+        // records would leave is_revoked/revoked_serials empty here.
+        let now = t0() + Duration::from_secs(120);
+        assert_eq!(
+            issuer.revoke(&identity, now),
+            vec![first.serial, second.serial]
+        );
+        assert!(issuer.issued_serials(&identity).is_empty());
+        assert!(issuer.is_revoked(first.serial, now));
+        assert!(issuer.is_revoked(second.serial, now));
+        assert!(!issuer.is_revoked(other_leaf.serial, now));
+        assert_eq!(
+            issuer.revoked_serials(now),
+            vec![first.serial, second.serial]
+        );
+        let records = issuer.revoked(now);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].identity, identity);
+        assert_eq!(records[0].not_after, first.not_after);
+        assert_eq!(records[1].not_after, second.not_after);
+        // The other incarnation is untouched.
+        assert_eq!(issuer.issued_serials(&other), vec![other_leaf.serial]);
+
+        // Double revoke and revoking an unknown incarnation are
+        // empty no-ops, and the revoked set does not grow.
+        assert!(issuer.revoke(&identity, now).is_empty());
+        let unknown = PodIdentity::new("nope-0", 1).unwrap();
+        assert!(issuer.revoke(&unknown, now).is_empty());
+        assert_eq!(issuer.revoked_serials(now).len(), 2);
+
+        // Re-issuing for the same identity (recreate path) mints a
+        // fresh leaf that is not revoked, while the old serials
+        // stay revoked.
+        let fresh = issuer
+            .issue("agent-a", true, Some(&web), 42, &request, now)
+            .unwrap();
+        assert!(!issuer.is_revoked(fresh.serial, now));
+        assert!(issuer.is_revoked(first.serial, now));
+        assert_eq!(issuer.issued_serials(&identity), vec![fresh.serial]);
+        assert_eq!(
+            issuer.revoked_serials(now),
+            vec![first.serial, second.serial]
+        );
+    }
+
+    #[test]
+    fn revoke_prunes_expired_records_and_revoked_set_expires() {
+        let (issuer, _trust) = issuer();
+        let web = pod("web-0", Some("agent-a"), 42);
+        let identity = PodIdentity::new("web-0", 42).unwrap();
+        let request = csr("pod.web-0.r42");
+        let early = issuer
+            .issue("agent-a", true, Some(&web), 42, &request, t0())
+            .unwrap();
+        let late = issuer
+            .issue(
+                "agent-a",
+                true,
+                Some(&web),
+                42,
+                &request,
+                t0() + Duration::from_secs(1800),
+            )
+            .unwrap();
+        // At the early leaf's expiry only the late leaf is live:
+        // revoke returns it alone and the expired serial is neither
+        // returned nor recorded as revoked.
+        let at_expiry = t0() + POD_LEAF_VALIDITY;
+        assert_eq!(issuer.revoke(&identity, at_expiry), vec![late.serial]);
+        assert!(!issuer.is_revoked(early.serial, at_expiry));
+        assert!(issuer.is_revoked(late.serial, at_expiry));
+        // Once the revoked leaf itself expires, the record is pruned
+        // on access: the set cannot grow without bound.
+        let after = late.not_after;
+        assert!(issuer.revoked_serials(after).is_empty());
+        assert!(!issuer.is_revoked(late.serial, after));
+        assert!(issuer.revoked(after).is_empty());
     }
 }
